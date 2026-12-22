@@ -8,6 +8,31 @@ pub fn bin(op: Bin, ty: Type, a: u64, b: u64) -> u64 {
     let (sa, sb) = (ty.signed(a), ty.signed(b));
     let w = ty.bits();
     let n = (b % u64::from(w)) as u32;
+    if let Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv = op {
+        let r = match ty {
+            Type::I32 => {
+                let (a, b) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+                let r = match op {
+                    Bin::FAdd => a + b,
+                    Bin::FSub => a - b,
+                    Bin::FMul => a * b,
+                    _ => a / b,
+                };
+                r.to_bits().into()
+            }
+            _ => {
+                let (a, b) = (f64::from_bits(a), f64::from_bits(b));
+                let r = match op {
+                    Bin::FAdd => a + b,
+                    Bin::FSub => a - b,
+                    Bin::FMul => a * b,
+                    _ => a / b,
+                };
+                r.to_bits()
+            }
+        };
+        return fix_nan(ty, a, b, r);
+    }
     ty.cut(match op {
         Bin::Add => a.wrapping_add(b),
         Bin::Sub => a.wrapping_sub(b),
@@ -28,15 +53,49 @@ pub fn bin(op: Bin, ty: Type, a: u64, b: u64) -> u64 {
         Bin::ShrU => a >> n,
         Bin::Rotr if n == 0 => a,
         Bin::Rotr => (a >> n) | (a << (w - n)),
+        Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv => unreachable!(),
     })
+}
+
+/// Exponent bits and the quiet bit of a floating-point format.
+fn format(ty: Type) -> (u64, u64) {
+    if ty == Type::I32 { (0x7f80_0000, 1 << 22) } else { (0x7ff0 << 48, 1 << 51) }
+}
+
+fn is_nan(ty: Type, x: u64) -> bool {
+    x & (ty.cut(u64::MAX) >> 1) > format(ty).0
+}
+
+/// `r`, computed from `a` and `b`, unless it is NaN: Rust does not promise which NaN an operation gives.
+fn fix_nan(ty: Type, a: u64, b: u64, r: u64) -> u64 {
+    let (exponent, quiet) = format(ty);
+    match () {
+        () if is_nan(ty, a) => a | quiet,
+        () if is_nan(ty, b) => b | quiet,
+        () if is_nan(ty, r) => 1 << (ty.bits() - 1) | exponent | quiet,
+        () => r,
+    }
 }
 
 /// `op a` in type `ty`.
 pub fn un(op: Un, ty: Type, a: u64) -> u64 {
+    if let Un::FSqrt | Un::FNearest | Un::FTrunc | Un::FCeil | Un::FFloor = op {
+        // Single precision is exact in double, and none of these round differently there.
+        let x = if ty == Type::I32 { f32::from_bits(a as u32).into() } else { f64::from_bits(a) };
+        let r = match op {
+            Un::FSqrt => x.sqrt(),
+            Un::FNearest => x.round_ties_even(),
+            Un::FTrunc => x.trunc(),
+            Un::FCeil => x.ceil(),
+            _ => x.floor(),
+        };
+        return fix_nan(ty, a, a, if ty == Type::I32 { (r as f32).to_bits().into() } else { r.to_bits() });
+    }
     ty.cut(match op {
         Un::Clz => u64::from(a.leading_zeros() - (64 - ty.bits())),
         Un::SExt8 => a as i8 as u64,
         Un::SExt16 => a as i16 as u64,
+        _ => unreachable!(),
     })
 }
 
@@ -46,11 +105,26 @@ pub fn cast(op: Cast, from: Type, to: Type, a: u64) -> u64 {
         Cast::ZExt => a,
         Cast::SExt => to.cut(from.signed(a) as u64),
         Cast::Trunc => to.cut(a),
+        Cast::FToF if is_nan(from, a) => {
+            // The sign and the upper payload bits stay.
+            let (sign, payload) = (a >> (from.bits() - 1), a & ((format(from).0 & format(from).0.wrapping_neg()) - 1));
+            let payload = if from == Type::I32 { payload << 29 } else { payload >> 29 };
+            sign << (to.bits() - 1) | format(to).0 | format(to).1 | payload
+        }
+        Cast::FToF if from == Type::I32 => f64::from(f32::from_bits(a as u32)).to_bits(),
+        Cast::FToF => (f64::from_bits(a) as f32).to_bits().into(),
+        Cast::SToF if to == Type::I32 => (from.signed(a) as f32).to_bits().into(),
+        Cast::SToF => (from.signed(a) as f64).to_bits(),
+        Cast::FToS => {
+            let x = if from == Type::I32 { f32::from_bits(a as u32).into() } else { f64::from_bits(a) };
+            to.cut(if to == Type::I32 { x as i32 as u64 } else { x as i64 as u64 })
+        }
     }
 }
 
 /// Whether `a op b` holds for values of type `ty`.
 pub fn cmp(op: Cmp, ty: Type, a: u64, b: u64) -> bool {
+    let float = |x| if ty == Type::I32 { f32::from_bits(x as u32).into() } else { f64::from_bits(x) };
     match op {
         Cmp::Eq => a == b,
         Cmp::Ne => a != b,
@@ -58,5 +132,9 @@ pub fn cmp(op: Cmp, ty: Type, a: u64, b: u64) -> bool {
         Cmp::SLe => ty.signed(a) <= ty.signed(b),
         Cmp::ULt => a < b,
         Cmp::ULe => a <= b,
+        Cmp::FEq => float(a) == float(b),
+        Cmp::FLt => float(a) < float(b),
+        Cmp::FLe => float(a) <= float(b),
+        Cmp::FUn => is_nan(ty, a) || is_nan(ty, b),
     }
 }

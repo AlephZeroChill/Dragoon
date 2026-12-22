@@ -184,11 +184,36 @@ impl<'g> Builder<'g> {
 
     /// `a` converted to `ty`.
     pub fn cast(&mut self, op: Cast, ty: Type, a: Value) -> Value {
+        // Guests with registers wider than most of their arithmetic extend every result and cut it again.
+        if let (Cast::Trunc, Op::Cast(Cast::ZExt | Cast::SExt, narrow)) = (op, self.f.inst(a).op)
+            && self.ty(narrow) == ty
+        {
+            return narrow;
+        }
         self.push(Op::Cast(op, a), Some(ty))
     }
 
     /// Whether `a op b`.
     pub fn cmp(&mut self, op: Cmp, a: Value, b: Value) -> Value {
+        // Guests without conditions keep them in registers and compare those with 0.
+        if let (Cmp::Eq | Cmp::Ne, Op::Cast(Cast::ZExt, c), Op::Const(0)) = (op, self.f.inst(a).op, self.f.inst(b).op)
+            && self.ty(c) == Type::I1
+        {
+            return match (op, self.f.inst(c).op) {
+                (Cmp::Ne, _) => c,
+                (_, Op::Cmp(Cmp::Eq, x, y)) => self.cmp(Cmp::Ne, x, y),
+                (_, Op::Cmp(Cmp::Ne, x, y)) => self.cmp(Cmp::Eq, x, y),
+                (_, Op::Cmp(Cmp::SLt, x, y)) => self.cmp(Cmp::SLe, y, x),
+                (_, Op::Cmp(Cmp::SLe, x, y)) => self.cmp(Cmp::SLt, y, x),
+                (_, Op::Cmp(Cmp::ULt, x, y)) => self.cmp(Cmp::ULe, y, x),
+                (_, Op::Cmp(Cmp::ULe, x, y)) => self.cmp(Cmp::ULt, y, x),
+                // Not less is not the same as greater or equal if a number is NaN.
+                _ => {
+                    let no = self.iconst(Type::I1, 0);
+                    self.push(Op::Cmp(Cmp::Eq, c, no), Some(Type::I1))
+                }
+            };
+        }
         self.push(Op::Cmp(op, a, b), Some(Type::I1))
     }
 

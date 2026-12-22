@@ -11,7 +11,7 @@ cranelift-codegen = "=0.138.2"
 cranelift-frontend = "=0.138.2"
 cranelift-native = "=0.138.2"
 dragoon-ir = { path = "../dragoon-ir" }
-libc = "0.2"
+dragoon-runtime = { path = "../dragoon-runtime" }
 
 [lints]
 workspace = true

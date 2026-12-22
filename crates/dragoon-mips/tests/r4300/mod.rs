@@ -3,10 +3,10 @@
 
 #![allow(dead_code)]
 
-use dragoon_cranelift::*;
 use dragoon_ir::guest::Guest;
 use dragoon_ir::ir::{Access, Leave};
-use dragoon_mips::{INTERPRET, RDRAM_SIZE, Shape, guest, lift};
+use dragoon_mips::{INTERPRET, Offsets, RDRAM_SIZE, Shape, guest, lift};
+use dragoon_runtime::*;
 use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::LazyLock;
@@ -18,10 +18,14 @@ pub const KSEG0: u64 = 0xffff_ffff_8000_0000;
 pub const KSEG1: u64 = 0xffff_ffff_a000_0000;
 const HI: usize = 32;
 const LO: usize = 33;
+const STATUS: usize = 12;
 
 #[repr(C, align(64))]
 pub struct State {
     pub regs: [u64; 34],
+    pub fpr: [u64; 32],
+    pub fcr31: u64,
+    pub cop0: [u64; 32],
     pub cycles: u64,
     pub deadline: u64,
     pub pc: u64,
@@ -35,6 +39,14 @@ pub struct State {
 }
 
 const LINKS: Links = Links { table: offset_of!(State, links) as i32, bits: 14, shift: 2 };
+const OFFSETS: Offsets = Offsets {
+    regs: offset_of!(State, regs) as u32,
+    fpr: offset_of!(State, fpr) as u32,
+    fcr31: offset_of!(State, fcr31) as u32,
+    status: offset_of!(State, cop0) as u32 + STATUS as u32 * 8,
+    dirty: offset_of!(State, dirty) as u32,
+    protect: offset_of!(State, protect) as u32,
+};
 const EMPTY: Link = Link { pc: 1, code: 0 };
 
 static LAYOUT: LazyLock<Layout> = LazyLock::new(|| Layout {
@@ -91,6 +103,11 @@ impl State {
         let (s, t) = (self.regs[rs] as i64, self.regs[rt] as i64);
         let ea = s.wrapping_add(imm) as u64;
         let word = |x: i64| Some(i64::from(x as i32));
+        let usable = self.cop0[STATUS] >> 29 & 1 != 0;
+        // With 16 double registers, an odd number means the upper half of the even one before.
+        let halves = self.cop0[STATUS] >> 26 & 1 == 0;
+        let half = |r: usize| if halves { (r & !1, 32 * (r as u32 & 1)) } else { (r, 0) };
+        let pair = |r: usize| if halves { r & !1 } else { r };
 
         // Branches first. (taken, target, likely, register to link in)
         let near = (pc as i64 + 4 + imm * 4) as u64;
@@ -116,6 +133,16 @@ impl State {
             (0o25, ..) => Some((s != t, near, true, 0)),
             (0o26, ..) => Some((s <= 0, near, true, 0)),
             (0o27, ..) => Some((s > 0, near, true, 0)),
+            (0o21, 0..4, _) if rs == 8 && usable => {
+                Some(((self.fcr31 >> 23 & 1) == (rt & 1) as u64, near, rt & 2 != 0, 0))
+            }
+            // eret
+            (0o20, _, 0o30) if rs >= 16 => {
+                self.cop0[STATUS] &= !2;
+                self.pc = self.cop0[14];
+                self.cycles += 1;
+                return self.cycles > self.deadline;
+            }
             _ => None,
         };
         if let Some((taken, target, likely, link)) = flow {
@@ -265,6 +292,74 @@ impl State {
                     })
                     .map(|()| 0)
             }
+            0o57 => {
+                to = 0;
+                Some(0)
+            }
+            // Coprocessor 0: its registers are only storage here, except the counter.
+            0o20 if rs == 0 => word(if rd == 9 { (self.cycles >> 1) as i64 } else { self.cop0[rd] as i64 }),
+            0o20 if rs == 4 && !matches!(rd, 9 | 11) => {
+                self.cop0[rd] = t as u32 as u64;
+                to = 0;
+                Some(0)
+            }
+            0o21 | 0o61 | 0o65 | 0o71 | 0o75 if !usable => None,
+            0o61 => self.load(ea, 4).map(|x| {
+                let (r, shift) = half(rt);
+                self.fpr[r] = self.fpr[r] & !(0xffff_ffff << shift) | x << shift;
+                to = 0;
+                0
+            }),
+            0o65 => self.load(ea, 8).map(|x| {
+                self.fpr[pair(rt)] = x;
+                to = 0;
+                0
+            }),
+            0o71 => {
+                to = 0;
+                let (r, shift) = half(rt);
+                self.store(ea, 4, self.fpr[r] >> shift).map(|()| 0)
+            }
+            0o75 => {
+                to = 0;
+                self.store(ea, 8, self.fpr[pair(rt)]).map(|()| 0)
+            }
+            0o21 => match rs {
+                0 => {
+                    let (r, shift) = half(rd);
+                    word((self.fpr[r] >> shift) as i64)
+                }
+                1 => Some(self.fpr[pair(rd)] as i64),
+                2 if rd == 31 => word(self.fcr31 as i64),
+                4 => {
+                    let (r, shift) = half(rd);
+                    self.fpr[r] = self.fpr[r] & !(0xffff_ffff << shift) | (t as u32 as u64) << shift;
+                    to = 0;
+                    Some(0)
+                }
+                5 => {
+                    self.fpr[pair(rd)] = t as u64;
+                    to = 0;
+                    Some(0)
+                }
+                // Only the plain values: a write that raises an exception is not something this can do.
+                6 if rd == 31 && t & 0x3f000 == 0 => {
+                    self.fcr31 = t as u64 & 0x183_ffff;
+                    to = 0;
+                    Some(0)
+                }
+                16..=21 => match self.float(rs, self.fpr[pair(rd)], self.fpr[rt], funct) {
+                    Some(x) => {
+                        if let Ok(x) = x {
+                            self.fpr[sa] = x;
+                        }
+                        to = 0;
+                        Some(0)
+                    }
+                    None => self.unknown(w, &mut to),
+                },
+                _ => self.unknown(w, &mut to),
+            },
             _ => self.unknown(w, &mut to),
         };
         match result {
@@ -274,6 +369,90 @@ impl State {
         }
         self.cycles += 1;
         slot && self.cycles > self.deadline
+    }
+
+    /// Floating-point arithmetic on whole registers: `Ok` is the new value of `fd`, `Err` a comparison's result, which is
+    /// already in FCR31.
+    fn float(&mut self, format: usize, a: u64, b: u64, funct: usize) -> Option<Result<u64, bool>> {
+        // What x86-64 gives if the result is not a number.
+        fn single(a: f32, b: f32, r: f32) -> u64 {
+            let bits = if a.is_nan() { a.to_bits() } else { b.to_bits() };
+            u64::from(if !r.is_nan() {
+                r.to_bits()
+            } else if a.is_nan() || b.is_nan() {
+                bits | 0x40_0000
+            } else {
+                0xffc0_0000
+            })
+        }
+        fn double(a: f64, b: f64, r: f64) -> u64 {
+            let bits = if a.is_nan() { a.to_bits() } else { b.to_bits() };
+            if !r.is_nan() {
+                r.to_bits()
+            } else if a.is_nan() || b.is_nan() {
+                bits | 1 << 51
+            } else {
+                0xfff8 << 48
+            }
+        }
+        let (sa, sb) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+        let (da, db) = (f64::from_bits(a), f64::from_bits(b));
+        let whole = |x: f64| match funct & 3 {
+            0 => x.round_ties_even(),
+            1 => x.trunc(),
+            2 => x.ceil(),
+            _ => x.floor(),
+        } as i64;
+        Some(Ok(match (format, funct) {
+            (16, 0) => single(sa, sb, sa + sb),
+            (16, 1) => single(sa, sb, sa - sb),
+            (16, 2) => single(sa, sb, sa * sb),
+            (16, 3) => single(sa, sb, sa / sb),
+            (16, 4) => single(sa, sa, sa.sqrt()),
+            (16, 5) => a & 0x7fff_ffff,
+            (16 | 17, 6) => a,
+            (16, 7) => (a ^ 0x8000_0000) & 0xffff_ffff,
+            (17, 0) => double(da, db, da + db),
+            (17, 1) => double(da, db, da - db),
+            (17, 2) => double(da, db, da * db),
+            (17, 3) => double(da, db, da / db),
+            (17, 4) => double(da, da, da.sqrt()),
+            (17, 5) => a & !(1 << 63),
+            (17, 7) => a ^ 1 << 63,
+            (16, 8..=11) => whole(sa.into()) as u64,
+            (16, 12..=15) => whole(sa.into()) as u64 & 0xffff_ffff,
+            (17, 8..=11) => whole(da) as u64,
+            (17, 12..=15) => whole(da) as u64 & 0xffff_ffff,
+            (16, 33) if sa.is_nan() => (a >> 31 & 1) << 63 | 0x7ff8 << 48 | (a & 0x3f_ffff) << 29,
+            (16, 33) => f64::from(sa).to_bits(),
+            (17, 32) if da.is_nan() => (a >> 63) << 31 | 0x7fc0_0000 | (a >> 29 & 0x3f_ffff),
+            (17, 32) => (da as f32).to_bits().into(),
+            // cvt.w and cvt.l round as FCR31 says.
+            (16 | 17, 36 | 37) => {
+                let x = if format == 16 { sa.into() } else { da };
+                let x = match self.fcr31 & 3 {
+                    0 => x.round_ties_even(),
+                    1 => x.trunc(),
+                    2 => x.ceil(),
+                    _ => x.floor(),
+                } as i64 as u64;
+                if funct == 36 { x & 0xffff_ffff } else { x }
+            }
+            (20, 32) => (a as i32 as f32).to_bits().into(),
+            (20, 33) => f64::from(a as i32).to_bits(),
+            (21, 32) => (a as i64 as f32).to_bits().into(),
+            (21, 33) => (a as i64 as f64).to_bits(),
+            (16 | 17, 48..=63) => {
+                let order = if format == 16 { sa.partial_cmp(&sb) } else { da.partial_cmp(&db) };
+                let holds = match order {
+                    None => funct & 1 != 0,
+                    Some(o) => o.is_eq() && funct & 2 != 0 || o.is_lt() && funct & 4 != 0,
+                };
+                self.fcr31 = self.fcr31 & !(1 << 23) | u64::from(holds) << 23;
+                return Some(Err(holds));
+            }
+            _ => return None,
+        }))
     }
 
     /// Stands in for everything the decoder leaves to the emulator.
@@ -317,22 +496,38 @@ fn bytes(exit: *const Exit) -> u64 {
 pub struct Totals {
     pub regions: usize,
     pub lift: Duration,
-    pub lower: Duration,
-    pub codegen: Duration,
     pub ir: usize,
-    pub clif: usize,
-    pub bytes: usize,
+    pub cost: Cost,
 }
 
 impl Totals {
     pub fn add(&mut self, o: &Self) {
         self.regions += o.regions;
         self.lift += o.lift;
-        self.lower += o.lower;
-        self.codegen += o.codegen;
         self.ir += o.ir;
-        self.clif += o.clif;
-        self.bytes += o.bytes;
+        self.cost += o.cost;
+    }
+
+    pub fn time(&self) -> Duration {
+        self.lift + self.cost.lower + self.cost.codegen
+    }
+}
+
+/// A backend and its settings.
+#[derive(Clone, Copy, Debug)]
+pub enum How {
+    Cranelift(dragoon_cranelift::Tuning),
+    X64(dragoon_x64::Tuning),
+}
+
+impl How {
+    fn backend(self) -> Box<dyn Backend> {
+        let handlers = Handlers { load: slow_load, store: slow_store, helpers: vec![] };
+        let setup = Setup { guest: guest(OFFSETS), layout: LAYOUT.clone(), handlers };
+        match self {
+            How::Cranelift(t) => Box::new(dragoon_cranelift::Compiler::new(setup, t)),
+            How::X64(t) => Box::new(dragoon_x64::Compiler::new(setup, t)),
+        }
     }
 }
 
@@ -340,8 +535,7 @@ impl Totals {
 pub struct Jit {
     guest: Guest,
     shape: Shape,
-    compiler: Compiler,
-    handlers: Handlers,
+    compiler: Box<dyn Backend>,
     memory: Memory,
     entry: Entry,
     regions: HashMap<u64, Box<Region>>,
@@ -358,18 +552,13 @@ pub struct Jit {
 }
 
 impl Jit {
-    pub fn new(shape: Shape, tuning: Tuning, linked: bool, code: std::ops::Range<u64>) -> Self {
-        let (mut compiler, mut memory) = (Compiler::new(tuning), Memory::new(16 << 20));
+    pub fn new(shape: Shape, how: How, linked: bool, code: std::ops::Range<u64>) -> Self {
+        let (mut compiler, mut memory) = (how.backend(), Memory::new(16 << 20));
         Self {
-            guest: guest(
-                offset_of!(State, regs) as u32,
-                offset_of!(State, dirty) as u32,
-                offset_of!(State, protect) as u32,
-            ),
+            guest: guest(OFFSETS),
             shape,
             entry: compiler.entry(&mut memory),
             compiler,
-            handlers: Handlers { load: slow_load, store: slow_store, helpers: vec![] },
             memory,
             regions: HashMap::new(),
             recent: vec![(1, std::ptr::null()); 1 << LINKS.bits],
@@ -395,20 +584,17 @@ impl Jit {
             let fetch = |pc| if code.contains(&pc) { s.load(pc, 4).map(|w| w as u32) } else { None };
             let f = lift(&self.guest, &fetch, pc, self.shape);
             self.totals.lift += start.elapsed();
-            let r = self.compiler.compile(&self.guest, &f, &LAYOUT, &self.handlers, &mut self.memory);
+            let r = self.compiler.compile(&f, &mut self.memory);
             let t = &mut self.totals;
             t.regions += 1;
-            t.lower += r.cost.lower;
-            t.codegen += r.cost.codegen;
             t.ir += f.blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>();
-            t.clif += r.cost.clif;
-            t.bytes += r.cost.bytes;
+            t.cost += r.cost;
             self.regions.insert(pc, Box::new(r));
         }
         let r = &raw const *self.regions[&pc];
         self.recent[LINKS.index(pc)] = (pc, r);
         if self.linked {
-            self.links[LINKS.index(pc)] = Link { pc, code: self.regions[&pc].address() };
+            self.links[LINKS.index(pc)] = Link { pc, code: self.regions[&pc].address };
         }
         r
     }
@@ -421,7 +607,7 @@ impl Jit {
                 let (pc, r) = self.recent[LINKS.index(s.pc)];
                 let r = if pc == s.pc { r } else { self.compile(s, s.pc) };
                 self.entered += 1;
-                match unsafe { self.entry.run(&*r, (&raw mut *s).cast(), &LAYOUT) }.why {
+                match unsafe { self.entry.run(&*r, (&raw mut *s).cast(), &LAYOUT) } {
                     Why::Deadline => return,
                     Why::Left(Leave::Stop(INTERPRET)) | Why::Guard | Why::Slow(_) => {}
                     Why::Left(_) => continue,
@@ -439,6 +625,8 @@ impl Jit {
 /// An emulator: its state and its memory.
 pub struct Emu {
     pub s: Box<State>,
+    /// The code that may be compiled.
+    pub code: std::ops::Range<u64>,
     ram: Vec<u64>,
 }
 
@@ -447,8 +635,11 @@ impl Emu {
         let mut ram = vec![0u64; RDRAM_SIZE as usize / 8];
         let s = State {
             regs: [0; 34],
+            fpr: [0; 32],
+            fcr31: 0,
+            cop0: [0; 32],
             cycles: 0,
-            deadline: u64::MAX,
+            deadline: i64::MAX as u64,
             pc: 0,
             next: NO_NEXT,
             ram: ram.as_mut_ptr().cast(),
@@ -457,7 +648,7 @@ impl Emu {
             dirty: [0; 2048],
             protect: [0; 2048],
         };
-        Self { s: Box::new(s), ram }
+        Self { s: Box::new(s), code: KSEG0..KSEG0 + RDRAM_SIZE, ram }
     }
 
     /// Runs with the interpreter until the deadline passes or the pc is [`HALT`].
@@ -472,16 +663,30 @@ impl Emu {
         }
     }
 
+    /// Fills RDRAM from its start, as host words.
+    pub fn fill(&mut self, ram: &[u64]) {
+        self.ram[..ram.len()].copy_from_slice(ram);
+    }
+
     /// Panics if the two differ. Memory is compared in full.
     pub fn compare(&self, other: &Self, what: &dyn std::fmt::Display) {
         let (a, b) = (&*self.s, &*other.s);
         for i in 0..34 {
             assert!(a.regs[i] == b.regs[i], "{what}: register {i} is {:#x} and {:#x}", a.regs[i], b.regs[i]);
         }
-        let rest = |s: &State| (s.pc, s.next, s.cycles, s.deadline, s.odd);
+        for i in 0..32 {
+            assert!(a.fpr[i] == b.fpr[i], "{what}: f{i} is {:#x} and {:#x}", a.fpr[i], b.fpr[i]);
+        }
+        assert!(a.cop0 == b.cop0, "{what}: coprocessor 0 differs");
+        let rest = |s: &State| (s.pc, s.next, s.cycles, s.deadline, s.odd, s.fcr31);
         assert!(rest(a) == rest(b), "{what}: {:x?} and {:x?}", rest(a), rest(b));
         assert!(a.dirty == b.dirty, "{what}: dirty pages differ");
         assert!(self.ram == other.ram, "{what}: memory differs");
+    }
+
+    /// Becomes the same as `other`.
+    pub fn copy(&mut self, other: &Self) {
+        self.restore(other, 0..2048);
     }
 
     /// Copies the pages `other` wrote, and the state.

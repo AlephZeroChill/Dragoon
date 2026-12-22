@@ -7,8 +7,8 @@
   [memory-ordering.md](memory-ordering.md#rounds-parallel-cores-with-rollback).
 - **How to keep guest memory order on AArch64** if cores run freely instead.
 - **Tail calls or host return prediction.** See [below](#one-entry-convention).
-- **Which registers stay live across blocks.** Little is gained on a modern x86-64 CPU. Game code and a second CPU decide. See
-  [registers.md](registers.md#what-follows).
+- **Which NaN an operation gives on AArch64.** The [IR's rule](ir.md#floating-point) is x86-64's. Step 6 decides whether
+  other hosts can keep it cheaply.
 
 ## Made
 
@@ -33,9 +33,9 @@ See [Architecture](proposal.md#architecture). C waits until the IR settles, so t
 
 ### The evaluator defines the meaning
 
-`dragoon-ir`'s evaluator is written for reading. The C interpreter, both compile levels and every pass are tested against
-it. The interpreter should run the same IR as the compilers, so that a decoder is written once and the ways of running a
-guest cannot drift apart. The cost to watch is that code must be decoded to IR before its first run.
+`dragoon-ir`'s evaluator is written for reading. The C interpreter, both compile levels and every pass are tested
+against it. The interpreter should run the same IR as the compilers, so that a decoder is written once and the ways of
+running a guest cannot drift apart. The cost to watch is that code must be decoded to IR before its first run.
 
 ### Timing never changes results
 
@@ -44,6 +44,20 @@ Three choices in the [IR](ir.md) carry this:
 - Polls belong to the guest's path, never to region shape or compile level.
 - Slow paths see exact state and cycle counts.
 - A store that changes compiled code leaves the region.
+
+### Our own backend instead of Cranelift
+
+The proposal's condition was a clear improvement. On Smash Remix's code it is 12 times faster to compile, and the code
+takes 46% fewer cycles ([x64.md](x64.md)). Cranelift stays as a second implementation to test against.
+
+- **Exits are tables, not code.** They made compiling slow in Cranelift, up to 65% of it, and cost next to nothing now.
+- **x86-64-v3 is required.** One code path to test, and `MOVBE` reads big-endian memory in one instruction. An older
+  processor would need Cranelift or an interpreter.
+
+### Registers go back to the state at block boundaries
+
+Keeping them in host registers across a region made game code 15% slower and compiling 2.4 times as long
+([registers.md](registers.md)). The IR still does both, because an AArch64 core may answer differently.
 
 ### One entry convention
 
@@ -54,17 +68,17 @@ calling convention per host, so that changing level costs one jump.
   macOS (Clang 23.1.6). Rust's own guaranteed tail calls are still unstable (1.100).
 - Clang says the ABI of `preserve_none` [may change](https://clang.llvm.org/docs/AttributeReference.html#preserve-none),
   so the build must test which registers it uses instead of assuming.
-- Cranelift 0.138.2 has no matching convention. The prototype's regions use its own tail-call convention, which needs
-  frame pointers, and one compiled adapter to enter from Rust.
+- The own backend's regions share fixed registers and one stack frame, so a link is one comparison and one jump.
 - The next region is found in a table indexed by guest pc. One table entry is cleared to unlink a region, however many
-  others jump to it. This made the prototype's code [24% faster](registers.md).
+  others jump to it. Without links, game code runs [4.7 times slower](registers.md).
 
-**Open question:** jumping everywhere gives up the host's return prediction, which Poyo gets from real calls and returns.
-`leave call` and `leave return` keep both choices open until it can be measured.
+**Open question:** jumping everywhere gives up the host's return prediction, which Poyo gets from real calls and
+returns. `leave call` and `leave return` keep both choices open until it can be measured.
 
 ### The cycle counter lives in a host register
 
-In memory it made code 9 to 16% slower. See [registers.md](registers.md#where-the-rest-of-the-cost-is).
+In memory it made code 9 to 16% slower. The own backend keeps it minus the deadline, so that a poll is one comparison.
+Both must therefore stay below 2^63.
 
 ### Beat the improved Greedent64
 
@@ -73,13 +87,14 @@ version. Otherwise part of the gain would be a configuration fix.
 
 ## Evidence for and against
 
-The main claim is that keeping guest registers live across a region makes code faster. The references disagree. The
-prototype's first answer is **2 to 4%**, for a third more compile time ([registers.md](registers.md)).
+The main claim was that keeping guest registers live across a region makes code faster. The references disagree, and
+Dragoon's own answer is **no**: it is [15% slower](registers.md) on game code. What does pay off is compiling several
+blocks together, by 16%, and a backend that knows it is compiling for an emulator, by 46%.
 
 - **For: Poyo.** It optimizes whole regions in SSA form. Its author measured 0.710 times Dolphin's time over 30 CPU
   workloads, and 9.6% less time per update than static recompilation in Project+ (`DESIGN.md`).
 - **Against: Emissary.** It built region compilation and kept guest registers in host registers across a region. Neither
-  gained anything on its benchmark (`docs/jit-design.md`).
+  gained anything on its benchmark (`docs/jit-design.md`). Dragoon agrees about the registers but not about regions.
 
 Other lessons taken from them:
 

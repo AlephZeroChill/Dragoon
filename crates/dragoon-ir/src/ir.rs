@@ -48,6 +48,9 @@ pub struct Block(pub u32);
 pub struct Snap(pub u32);
 
 /// Two-operand arithmetic. No operation has undefined results.
+///
+/// Floating-point values are IEEE 754 bit patterns: single precision in an `i32`, double in an `i64`. Results are rounded
+/// to nearest, ties to even. A NaN result is the first operand that is NaN, made quiet, or else the negative default NaN.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[allow(missing_docs)]
 pub enum Bin {
@@ -74,6 +77,10 @@ pub enum Bin {
     ShrS,
     ShrU,
     Rotr,
+    FAdd,
+    FSub,
+    FMul,
+    FDiv,
 }
 
 /// One-operand operations that keep the type.
@@ -86,6 +93,12 @@ pub enum Un {
     SExt8,
     /// Sign-extends the low 16 bits.
     SExt16,
+    FSqrt,
+    /// Rounds to a whole number: to nearest with ties to even, towards zero, up or down.
+    FNearest,
+    FTrunc,
+    FCeil,
+    FFloor,
 }
 
 /// Conversions between types.
@@ -95,6 +108,12 @@ pub enum Cast {
     ZExt,
     SExt,
     Trunc,
+    /// Between single and double precision.
+    FToF,
+    /// A signed integer to floating point.
+    SToF,
+    /// Floating point to a signed integer, towards zero. The closest one if it does not fit; 0 for NaN.
+    FToS,
 }
 
 /// Comparisons, giving an [`Type::I1`].
@@ -107,6 +126,12 @@ pub enum Cmp {
     SLe,
     ULt,
     ULe,
+    /// These three are false if either operand is NaN.
+    FEq,
+    FLt,
+    FLe,
+    /// Whether either operand is NaN.
+    FUn,
 }
 
 /// The shape of a guest memory access.

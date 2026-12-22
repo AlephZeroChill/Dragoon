@@ -1,0 +1,124 @@
+//! Step 5's backend: Dragoon IR to x86-64 machine code, with registers from `regalloc2`.
+//!
+//! Its regions are not functions. They share fixed registers for the state structure, the first memory space and the cycle
+//! counter, need no code to begin, and jump straight to each other. Whatever makes a region stop, or needs the emulator's
+//! help, is described in a table instead of compiled: see `exits`.
+//!
+//! It needs a processor of level x86-64-v3, which has AVX2, BMI, LZCNT and MOVBE.
+
+// Generated code is called through raw pointers.
+#![allow(unsafe_code)]
+
+mod asm;
+mod emit;
+mod exits;
+mod lower;
+
+use dragoon_ir::Function;
+use dragoon_runtime::{Backend, Cost, Entry, Memory, Region, Setup};
+use exits::Tables;
+use regalloc2::{Algorithm, MachineEnv, PReg, PRegSet, RegClass, RegallocOptions};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// How to compile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Tuning {
+    /// Use the thorough register allocator instead of the fast one.
+    pub thorough_registers: bool,
+}
+
+/// Compiles to x86-64.
+pub struct Compiler {
+    setup: Arc<Setup>,
+    env: MachineEnv,
+    options: RegallocOptions,
+    /// The stub that regions leave through.
+    stub: usize,
+    code: lower::Code,
+    scratch: lower::Scratch,
+    registers: regalloc2::Ctx,
+}
+
+impl Compiler {
+    /// A compiler for this machine. Panics if it is too old.
+    pub fn new(setup: Setup, tuning: Tuning) -> Self {
+        let new = is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("bmi1")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("lzcnt")
+            && is_x86_feature_detected!("movbe");
+        assert!(new, "this processor is not x86-64-v3");
+        assert!(setup.guest.spaces.len() <= 8, "too many memory spaces");
+        let set = |class, regs: &[u8]| regs.iter().fold(PRegSet::empty(), |s, &r| s.with(PReg::new(r.into(), class)));
+        let none = PRegSet::empty();
+        let env = MachineEnv {
+            // The first ones make for shorter code.
+            preferred_regs_by_class: [
+                set(RegClass::Int, &[0, 1, 2, 6, 7]),
+                set(RegClass::Float, &[0, 1, 2, 3, 4, 5, 6, 7]),
+                none,
+            ],
+            non_preferred_regs_by_class: [
+                set(RegClass::Int, &[8, 9, 10, 12, 13, 14]),
+                set(RegClass::Float, &[8, 9, 10, 11, 12, 13, 14]),
+                none,
+            ],
+            scratch_by_class: [
+                Some(PReg::new(exits::TEMP.into(), RegClass::Int)),
+                Some(PReg::new(exits::FTEMP.into(), RegClass::Float)),
+                None,
+            ],
+            fixed_stack_slots: vec![],
+        };
+        let algorithm = if tuning.thorough_registers { Algorithm::Ion } else { Algorithm::Fastalloc };
+        let options = RegallocOptions { verbose_log: false, validate_ssa: cfg!(debug_assertions), algorithm };
+        Self {
+            setup: Arc::new(setup),
+            env,
+            options,
+            stub: 0,
+            code: Default::default(),
+            scratch: Default::default(),
+            registers: Default::default(),
+        }
+    }
+}
+
+impl Backend for Compiler {
+    fn entry(&mut self, memory: &mut Memory) -> Entry {
+        let bias = lower::bias(&self.setup).unwrap_or(0);
+        let (entry, stub) = exits::stubs(&self.setup, bias, memory);
+        self.stub = stub;
+        entry
+    }
+
+    fn compile(&mut self, f: &Function, memory: &mut Memory) -> Region {
+        assert_ne!(self.stub, 0, "the memory has no entry yet");
+        let start = Instant::now();
+        lower::lower(&self.setup, f, &mut self.code, &mut self.scratch);
+        let lowered = Instant::now();
+        let places = match regalloc2::run_with_ctx(&self.code, &self.env, &self.options, &mut self.registers) {
+            Ok(places) => places,
+            Err(e) => panic!("{e}\n{}\n{:?}", f.display(&self.setup.guest), self.code),
+        };
+        let registers = lowered.elapsed();
+        let emit::Emitted { mut asm, cold, map, constants, pointer, stub, extra } =
+            emit::emit(&self.setup, f, &self.code, places);
+
+        let code = memory.next();
+        let tables = Box::new(Tables { setup: self.setup.clone(), cold, map, constants, code, extra });
+        asm.patch(stub, self.stub.wrapping_sub(code));
+        asm.code[pointer..pointer + 8].copy_from_slice(&(&raw const *tables as u64).to_le_bytes());
+        memory.add(&asm.code);
+        let cost = Cost {
+            lower: lowered - start,
+            codegen: lowered.elapsed(),
+            registers,
+            insts: self.code.insts.len(),
+            bytes: asm.code.len(),
+            tables: tables.size(),
+        };
+        Region { address: code, assumptions: f.assumptions.clone(), cost, tables }
+    }
+}

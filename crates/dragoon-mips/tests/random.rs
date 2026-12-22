@@ -4,8 +4,9 @@
 
 mod r4300;
 
-use dragoon_cranelift::{NO_NEXT, Tuning};
+use dragoon_cranelift::Tuning;
 use dragoon_mips::Shape;
+use dragoon_runtime::NO_NEXT;
 use r4300::*;
 
 const CODE: u64 = 0x1000;
@@ -26,7 +27,8 @@ impl Rng {
     fn pick(&mut self, from: &[u32]) -> u32 {
         from[self.below(from.len() as u64) as usize]
     }
-    /// Mostly the first registers, so that instructions depend on each other. 8 to 11 and 30 hold addresses: only read.
+    /// Mostly the first registers, so that instructions depend on each other. 8 to 11 and 30 hold addresses, 24 and 25
+    /// modes: only read.
     fn reg(&mut self) -> u32 {
         match self.below(10) {
             0 => 31,
@@ -38,7 +40,7 @@ impl Rng {
     fn target(&mut self) -> u32 {
         loop {
             let r = self.reg();
-            if !(8..12).contains(&r) && r != 30 {
+            if !matches!(r, 8..12 | 24 | 25 | 30) {
                 return r;
             }
         }
@@ -56,8 +58,46 @@ impl Rng {
     }
 }
 
+/// Two floating-point registers' worth of bits: singles of ordinary size, a double, or anything.
+fn float(rng: &mut Rng) -> u64 {
+    let small = |rng: &mut Rng| (rng.below(4000) as f32 - 2000.0) / [1.0, 2.0, 16.0, 100.0][rng.below(4) as usize];
+    match rng.below(8) {
+        0 => rng.next(),
+        1 => rng.pick(&[0x7fc0_0001, 0x7f80_0001, 0xff80_0000, 0x7f80_0000, 0x8000_0000]).into(),
+        2 | 3 => f64::from(small(rng)).to_bits(),
+        _ => u64::from(small(rng).to_bits()) << 32 | u64::from(small(rng).to_bits()),
+    }
+}
+
+/// A floating-point instruction, or one that moves such values, that is not a branch.
+fn cop1(rng: &mut Rng) -> u32 {
+    let even = |rng: &mut Rng| rng.below(5) as u32 * 2;
+    let (fd, fs, ft, any) = (even(rng), even(rng), even(rng), rng.below(10) as u32);
+    let fmt = if rng.below(3) == 0 { 17 } else { 16 };
+    let op = |fmt: u32, funct: u32| 17 << 26 | fmt << 21 | ft << 16 | fs << 11 | fd << 6 | funct;
+    match rng.below(16) {
+        0..=4 => op(fmt, rng.pick(&[0, 1, 2, 3, 0, 1, 2, 4, 5, 6, 7])),
+        5 => op(fmt, 8 + rng.below(8) as u32),
+        6 | 7 => 17 << 26 | fmt << 21 | ft << 16 | fs << 11 | (48 + rng.below(16) as u32),
+        8 => rng.pick(&[op(16, 33), op(17, 32), op(20, 32), op(20, 33), op(21, 32), op(21, 33)]),
+        // Moves to and from general registers, and now and then a change of mode or a control register.
+        9 => 17 << 26 | rng.pick(&[0, 0, 1]) << 21 | rng.target() << 16 | any << 11,
+        10 => 17 << 26 | rng.pick(&[4, 4, 5]) << 21 | rng.reg() << 16 | any << 11,
+        11 if rng.below(3) == 0 => rng.pick(&[17 << 26 | 2 << 21, 17 << 26 | 6 << 21]) | rng.target() << 16 | 31 << 11,
+        12 if rng.below(3) == 0 => 16 << 26 | 4 << 21 | rng.pick(&[24, 24, 25, 0]) << 16 | 12 << 11,
+        _ => {
+            let base = 8 + rng.pick(&[0, 0, 0, 1, 2, 3]);
+            let odd = if rng.below(20) == 0 { 4 } else { 0 };
+            rng.pick(&[49, 49, 53, 57, 57, 61]) << 26 | base << 21 | any << 16 | (rng.below(32) as u32 * 8 + odd)
+        }
+    }
+}
+
 /// An instruction that is not a branch.
 fn plain(rng: &mut Rng) -> u32 {
+    if rng.below(3) == 0 {
+        return cop1(rng);
+    }
     let (rs, rt, rd) = (rng.reg(), rng.reg(), rng.target());
     let imm = |rng: &mut Rng| if rng.below(2) == 0 { rng.below(64) as u32 } else { rng.below(1 << 16) as u32 };
     match rng.below(20) {
@@ -101,7 +141,8 @@ fn program(rng: &mut Rng) -> Vec<u32> {
         let to = rng.below(n);
         let near = (to.wrapping_sub(at + 1) & 0xffff) as u32;
         let (rs, rt) = (rng.reg(), rng.reg());
-        code.push(match rng.below(8) {
+        code.push(match rng.below(9) {
+            8 => 17 << 26 | 8 << 21 | (rng.below(4) as u32) << 16 | near,
             0 => rng.pick(&[2, 3]) << 26 | (CODE / 4 + to) as u32,
             1 => 1 << 26 | rs << 21 | rng.pick(&[0, 1, 2, 3, 16, 17, 18, 19]) << 16 | near,
             // Through r30, which the test points at the code.
@@ -116,7 +157,7 @@ fn program(rng: &mut Rng) -> Vec<u32> {
     code
 }
 
-fn programs(tuning: Tuning, seeds: std::ops::Range<u64>) {
+fn programs(how: How, seeds: std::ops::Range<u64>) {
     let (mut start, mut want, mut got) = (Emu::new(), Emu::new(), Emu::new());
     let (mut entered, mut stepped) = (0, 0);
     for seed in seeds {
@@ -133,6 +174,10 @@ fn programs(tuning: Tuning, seeds: std::ops::Range<u64>) {
         start.s.regs[9] = KSEG0 + 0x5000 + rng.below(16) * 8;
         start.s.regs[10] = KSEG1 + 0x5800 + rng.below(4) * 4;
         start.s.regs[11] = KSEG0 + 0x6000 + rng.below(8);
+        // Status with the floating-point unit on, in the usual mode and the other.
+        (start.s.regs[24], start.s.regs[25]) = (1 << 29, 1 << 29 | 1 << 26);
+        start.s.cop0[12] = start.s.regs[24 + usize::from(rng.below(8) == 0)];
+        start.s.fpr = std::array::from_fn(|_| float(&mut rng));
         start.s.regs[30] = KSEG0 + CODE + rng.below(code.len() as u64 / 2) * 4;
         (start.s.pc, start.s.next, start.s.cycles, start.s.odd) = (KSEG0 + CODE, NO_NEXT, 0, 0);
         start.s.protect[5] = rng.below(2) as u8;
@@ -147,7 +192,7 @@ fn programs(tuning: Tuning, seeds: std::ops::Range<u64>) {
         ] {
             want.restore(&start, 0..8);
             got.restore(&start, 0..8);
-            let mut jit = Jit::new(Shape { size, follow, sync }, tuning, linked, KSEG0 + all.start..KSEG0 + all.end);
+            let mut jit = Jit::new(Shape { size, follow, sync }, how, linked, KSEG0 + all.start..KSEG0 + all.end);
             let mut rng = Rng(seed ^ 77);
             for stop in 0..10 {
                 let deadline = want.s.cycles + rng.below(200);
@@ -155,6 +200,8 @@ fn programs(tuning: Tuning, seeds: std::ops::Range<u64>) {
                 for _ in 0..4 {
                     let (r, x) = (1 + rng.below(7) as usize, rng.value());
                     (want.s.regs[r], got.s.regs[r]) = (x, x);
+                    let (r, x) = (rng.below(10) as usize, float(&mut rng));
+                    (want.s.fpr[r], got.s.fpr[r]) = (x, x);
                 }
                 want.interpret();
                 jit.run(&mut got.s);
@@ -172,11 +219,21 @@ fn programs(tuning: Tuning, seeds: std::ops::Range<u64>) {
 }
 
 #[test]
-fn plainly() {
-    programs(Tuning { optimize: false, thorough_registers: false }, 0..100);
+fn cranelift_plain() {
+    programs(How::Cranelift(Tuning { optimize: false, thorough_registers: false }), 0..100);
 }
 
 #[test]
-fn optimized() {
-    programs(Tuning { optimize: true, thorough_registers: true }, 100..200);
+fn cranelift_optimized() {
+    programs(How::Cranelift(Tuning { optimize: true, thorough_registers: true }), 100..200);
+}
+
+#[test]
+fn x64_quick() {
+    programs(How::X64(dragoon_x64::Tuning { thorough_registers: false }), 200..400);
+}
+
+#[test]
+fn x64_thorough() {
+    programs(How::X64(dragoon_x64::Tuning { thorough_registers: true }), 400..600);
 }

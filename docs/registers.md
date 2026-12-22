@@ -1,85 +1,66 @@
 # Does keeping guest registers live pay off?
 
-Step 4's first question. Greedent64 writes changed registers back at every guest block boundary and reads them again in
-the next block. Dragoon was designed to keep them in host registers across a whole region. Poyo's results speak for that
-and Emissary's against it.
+Greedent64 writes changed registers back at every guest block boundary and reads them again in the next block. Dragoon
+was designed to keep them in host registers across a whole region. Poyo's results speak for that and Emissary's against
+it.
 
-**Answer so far: a little. 2 to 4% faster code for a third more compile time**, on one CPU and eight small programs.
-Two other things matter more:
+**Answer: not across blocks.** On real game code it makes Dragoon's code 15% slower and takes 2.4 times as long to
+compile. On small programs it makes no difference. So registers are written back at block boundaries (**sync**), and
+stay in host registers only within a block.
 
-- **Links between regions:** 24% faster.
-- **The code for leaving the fast path:** two thirds of the compile time.
+**Regions still pay off:** compiling several blocks together is 16% faster than one at a time, even though each block
+reads its registers again.
 
-## What was compared
+## Results
 
-`crates/dragoon-mips/kernels` holds integer C code of the kinds games contain, compiled by Clang for the R4300: a
-checksum, copies, LZ decompression, sorting, fixed-point matrices, an object list, a command list and a script
-interpreter. Everything except the row's difference is the same: decoder, checks, polls and backend.
+With the [own backend](x64.md), in CPU cycles per guest instruction:
 
-| Way of compiling | Cycles per guest instruction | Compile time |
-| --- | --- | --- |
-| **live**: registers stay in host registers | 1.251 (±1.5%) | 43.2 ms |
-| **sync**: written back and read again at every block boundary | 1.304 (±1.7%) | 32.7 ms |
-| **block**: one region per basic block | 1.485 (±1.6%) | 34.9 ms |
-| live, without links | 1.646 (±1.6%) | 43.3 ms |
-| sync, without links | 1.722 (±1.7%) | 33.4 ms |
-| live, Cranelift's optimizer on | 1.214 (±1.7%) | 65.0 ms |
-| sync, Cranelift's optimizer on | 1.244 (±1.7%) | 49.2 ms |
-| live, fast register allocator | 2.393 (±1.6%) | 19.1 ms |
-| sync, fast register allocator | 2.610 (±1.9%) | 16.7 ms |
+| Way of compiling | Smash Remix | Compile time | Small programs | Compile time |
+| --- | --- | --- | --- | --- |
+| **live**: registers stay in host registers | 1.707 | 450 ms | 0.845 (±0.1%) | 9.8 ms |
+| **sync**: written back and read again at every block boundary | **1.484** | 190 ms | 0.844 (±0.3%) | 6.3 ms |
+| **block**: one region per basic block | 1.776 | 87 ms | 0.898 (±0.3%) | 3.6 ms |
 
-Geometric means over the kernels, on a modern x86-64 CPU. ± is two standard errors over 48 code and data
-layouts. Two more runs put live 1.8% and 2.9% ahead of sync. Compile time is for all eight kernels together.
+Geometric means on a modern x86-64 CPU, over 24 code and data layouts for the game and 32 for the programs. ± is
+two standard errors. [x64.md](x64.md#results) says what the game code is and how to repeat this.
 
-- **Live helps in tight loops**, such as copies and LZ. It does nothing, or loses, where regions are short: every
-  register a region might need is read at its entry, and every exit has more registers to store.
-- **The optimizer** makes code 3 to 5% faster for 50% more compile time. The [profile](profile-greedent64.md) found the
-  same in Greedent64.
+- **Live won on none of the eight pieces of game code.** It lost five by 9 to 32%. The other three were within 4%, and
+  repeated runs put them on either side.
+- **On small programs it can go either way:** live was 14% faster in a copy loop and 19% slower in LZ decompression.
+- **Why:** in game code a region is mostly blocks that run once, with calls and exits between them. Live reads every
+  register the region might need at its entry, and keeps more values than the host has registers.
+- **Not Cranelift's fault.** The first measurements used Cranelift, whose exit code punished live registers. Exits are
+  now tables, which cost nothing until they are taken, and the answer got clearer.
 
-## Where the rest of the cost is
+One thing could still change it: every exit counts as a use of each register it lists, so the allocator tries hard to
+keep those in registers. Telling it that these uses are free would help live more than sync. That is worth trying only
+together with something else that needs it.
 
-The same measurement with parts left out, which would be wrong in an emulator:
+## How large should regions be?
 
-| Left out (from sync) | Cycles | Compile time |
-| --- | --- | --- |
-| nothing | 1.226 | 29.4 ms |
-| address checks | 1.100 (-10%) | 20.7 ms (-30%) |
-| dirty and protection tables | 1.123 (-8%) | 27.9 ms (-5%) |
-| polls | 1.175 (-4%) | 25.7 ms (-12%) |
-| all three | 0.909 (-26%) | 10.2 ms (-65%) |
+Smash Remix, by the most guest instructions a region may have:
 
-So the exits are what makes compiling slow. Every access has its own cold path that stores registers, calls the emulator,
-and may leave.
+| Limit | sync | Compile time | live | Compile time |
+| --- | --- | --- | --- | --- |
+| 16 | 1.668 | 119 ms | 1.690 | 159 ms |
+| 32 | 1.492 | 149 ms | 1.667 | 281 ms |
+| **64** | **1.469** | 191 ms | 1.669 | 439 ms |
+| 128 | 1.448 | 236 ms | 1.798 | 733 ms |
 
-They also cause most of what live registers cost. With all three left out, live takes 12.5 ms to compile and sync 10.2 ms:
-2.3 ms apart instead of 9.6 ms. Speed barely changes: live leads by 2.2%, against 2.9% in the same run with everything in.
+64 is the best trade so far. 32 is almost as fast, and a better choice where compiling must be quick. This table and the
+one above come from different runs, which explains the small differences between them. It used 12 layouts.
 
-The cycle counter belongs in a register. Keeping it in memory made exits smaller and saved 4 to 7% of compile time, but
-the code ran 9 to 16% slower.
+## What the first measurements were good for
 
-## What follows
+Step 4 measured the small programs with Cranelift: live was 2 to 4% faster for a third more compile time. Two findings
+from then still hold:
 
-1. **Describe exits in tables instead of code.** This helps smoothness most. It needs to know where the register allocator
-   put each value, which Cranelift does not tell, so it is the first job of the own backend (step 5). Improving exits
-   inside Cranelift would be thrown away.
-2. **Links are not optional.** They come before any other optimization.
-3. **Merged address checks** can gain at most 10%, and only shorten compiling if they also remove cold paths.
-4. **Keep both ways of passing registers** until step 5. Most of what live registers cost is Cranelift's exit code, so
-   judging them now would judge the wrong backend. The IR does both, chosen per region.
+- **Links between regions are not optional.** Without them game code runs 4.7 times slower, which includes the test
+  emulator's own search for the next region.
+- **The cycle counter belongs in a register.** In memory it made code 9 to 16% slower.
 
 ## Limits
 
 - **One CPU, and one that favors sync.** Recent x86-64 CPUs pass a stored value to a following load almost for free. Older
-  x86-64 and small AArch64 cores may not, so live registers could be worth more there.
-- **Not game code.** The kernels are small and have no floating point. Smash Remix's own code comes next.
-- **Not compared with Greedent64 itself.** *sync* copies its strategy, not its code.
-
-## Measuring it again
-
-```
-cargo run --release --example bench    # needs Clang and LLD; about 40 seconds
-```
-
-The benchmark counts CPU cycles, because the clock speed changed by up to 80% between runs. It also compiles
-everything again in 48 places: the same code ran up to twice as fast depending on where it and its data landed. Before
-that, single runs showed differences of 10% and more that were not there.
+  x86-64 and small AArch64 cores may not, so step 6 measures this again. The IR does both, chosen per region.
+- **One game.** See [x64.md](x64.md#limits).

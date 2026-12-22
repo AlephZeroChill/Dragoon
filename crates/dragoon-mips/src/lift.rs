@@ -1,4 +1,4 @@
-use crate::{HI, INTERPRET, LO, RDRAM};
+use crate::{FCR31, FPR, HI, INTERPRET, LO, RDRAM, STATUS};
 use dragoon_ir::guest::Reg;
 use dragoon_ir::ir::*;
 use dragoon_ir::{Builder, Function, Guest};
@@ -66,8 +66,15 @@ impl Word {
             21 => branch(Test::Ne, true, false),
             22 => branch(Test::Lez, true, false),
             23 => branch(Test::Gtz, true, false),
+            // bc1f, bc1t, bc1fl, bc1tl
+            17 if self.rs() == 8 && self.rt() < 4 => branch(Test::Flag(self.rt() & 1 != 0), self.rt() & 2 != 0, false),
             _ => Flow::Next,
         }
+    }
+
+    /// Whether it needs the floating-point unit.
+    fn floats(self) -> bool {
+        matches!(self.op(), 17 | 49 | 53 | 57 | 61)
     }
 
     /// Whether [`Lift::plain`] can decode it.
@@ -79,6 +86,18 @@ impl Word {
                     && self.funct() != 41
             }
             8..=15 | 24 | 25 | 32..=43 | 46 | 55 | 63 => true,
+            // cache: code changes are noticed when they are stored
+            47 | 49 | 53 | 57 | 61 => true,
+            17 => match self.rs() {
+                0 | 1 | 4 | 5 => true,
+                2 => self.rd() == 31,
+                // Odd registers are the upper halves of even ones, so arithmetic on them makes no sense.
+                fmt @ 16..=21 if (self.rt() | self.rd() | self.sa() as u16) & 1 == 0 => matches!(
+                    (fmt, self.funct()),
+                    (16 | 17, 0..=15 | 48..=63) | (16, 33) | (17, 32) | (20 | 21, 32 | 33)
+                ),
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -87,6 +106,7 @@ impl Word {
     fn exits(self) -> bool {
         match self.op() {
             0 => matches!(self.funct(), 32 | 34 | 44 | 46),
+            47 => false,
             8 | 24 | 32.. => true,
             _ => false,
         }
@@ -101,6 +121,8 @@ enum Test {
     Gtz,
     Ltz,
     Gez,
+    /// The floating-point condition.
+    Flag(bool),
 }
 
 enum Flow {
@@ -141,18 +163,28 @@ pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, pc: u64, shape: Shape
     }
 
     let mut b = Builder::new(g, pc);
+    let floats = |at: &u64| word(*at).is_some_and(Word::floats) || slot(*at).is_some_and(Word::floats);
+    if inside.iter().any(floats) {
+        b.at(pc);
+        let status = b.read(Reg(STATUS));
+        let mode = b.bin_imm(Bin::And, status, CU1 | FR);
+        let usual = b.iconst(Type::I32, CU1);
+        let ok = b.cmp(Cmp::Eq, mode, usual);
+        b.guard(ok);
+    }
     let blocks: BTreeMap<u64, Block> = heads.iter().filter(|h| inside.contains(h)).map(|&h| (h, b.block())).collect();
     let mut first = vec![(pc, Block(0))];
     if let Some(&again) = blocks.get(&pc) {
         b.jump(again);
         first.clear();
     }
-    let mut l = Lift { b, blocks, sync: shape.sync };
+    let mut l = Lift { b, blocks, sync: shape.sync, flag: None };
     for (head, block) in first.into_iter().chain(l.blocks.clone()) {
         if block != Block(0) {
             l.b.switch(block);
         }
         let mut at = head;
+        l.flag = None;
         loop {
             l.b.at(at);
             let Some(w) = word(at).filter(|_| inside.contains(&at)) else {
@@ -187,7 +219,15 @@ struct Lift<'g> {
     b: Builder<'g>,
     blocks: BTreeMap<u64, Block>,
     sync: bool,
+    /// The floating-point condition, if this block set it.
+    flag: Option<Value>,
 }
+
+/// Bits of Status: the floating-point unit may be used, and it has 32 registers of 64 bits.
+const CU1: u64 = 1 << 29;
+const FR: u64 = 1 << 26;
+/// The bit of FCR31 that comparisons set.
+const FLAG: u32 = 23;
 
 impl Lift<'_> {
     fn get(&mut self, r: u16) -> Value {
@@ -276,10 +316,22 @@ impl Lift<'_> {
                     Test::Gtz => (Cmp::SLt, true),
                     Test::Ltz => (Cmp::SLt, false),
                     Test::Gez => (Cmp::SLe, true),
+                    Test::Flag(set) => (if set { Cmp::Ne } else { Cmp::Eq }, false),
                 };
-                let x = self.get(w.rs());
-                let y =
-                    if matches!(cond, Test::Eq | Test::Ne) { self.get(w.rt()) } else { self.b.iconst(Type::I64, 0) };
+                let (x, y) = match cond {
+                    Test::Eq | Test::Ne => (self.get(w.rs()), self.get(w.rt())),
+                    Test::Flag(_) => {
+                        let x = match self.flag {
+                            Some(flag) => self.b.cast(Cast::ZExt, Type::I32, flag),
+                            None => {
+                                let x = self.b.read(Reg(FCR31));
+                                self.b.bin_imm(Bin::And, x, 1 << FLAG)
+                            }
+                        };
+                        (x, self.b.iconst(Type::I32, 0))
+                    }
+                    _ => (self.get(w.rs()), self.b.iconst(Type::I64, 0)),
+                };
                 let cond = if flip { self.b.cmp(cmp, y, x) } else { self.b.cmp(cmp, x, y) };
                 if link {
                     let v = self.b.iconst(Type::I64, after);
@@ -302,6 +354,127 @@ impl Lift<'_> {
                 }
             }
         }
+    }
+
+    fn single(&mut self, r: u16) -> Value {
+        self.b.read(Reg(FPR + r))
+    }
+
+    /// The upper half becomes zero.
+    fn set_single(&mut self, r: u16, v: Value) {
+        self.b.write(Reg(FPR + r), v);
+        let zero = self.b.iconst(Type::I32, 0);
+        self.b.write(Reg(FPR + r + 1), zero);
+    }
+
+    fn double(&mut self, r: u16) -> Value {
+        let [low, high] = [r & !1, r | 1].map(|r| {
+            let v = self.single(r);
+            self.b.cast(Cast::ZExt, Type::I64, v)
+        });
+        let high = self.b.bin_imm(Bin::Shl, high, 32);
+        self.b.bin(Bin::Or, low, high)
+    }
+
+    fn set_double(&mut self, r: u16, v: Value) {
+        let low = self.b.cast(Cast::Trunc, Type::I32, v);
+        self.b.write(Reg(FPR + (r & !1)), low);
+        let high = self.b.bin_imm(Bin::ShrU, v, 32);
+        let high = self.b.cast(Cast::Trunc, Type::I32, high);
+        self.b.write(Reg(FPR + (r | 1)), high);
+    }
+
+    /// Floating-point instructions other than loads, stores and branches.
+    fn cop1(&mut self, w: Word) {
+        let (rt, ft, fs, fd) = (w.rt(), w.rt(), w.rd(), w.sa() as u16);
+        let wide = match w.rs() {
+            // mfc1, dmfc1, cfc1, mtc1, dmtc1
+            0 => {
+                let v = self.single(fs);
+                return self.set32(rt, v);
+            }
+            1 => {
+                let v = self.double(fs);
+                return self.set(rt, v);
+            }
+            2 => {
+                let v = self.b.read(Reg(FCR31));
+                return self.set32(rt, v);
+            }
+            4 => {
+                let v = self.get32(rt);
+                return self.b.write(Reg(FPR + fs), v);
+            }
+            5 => {
+                let v = self.get(rt);
+                return self.set_double(fs, v);
+            }
+            fmt => fmt & 1 != 0,
+        };
+        let operand = |l: &mut Self, r| if wide { l.double(r) } else { l.single(r) };
+        let a = operand(self, fs);
+        let v = match w.funct() {
+            // cvt.s, cvt.d
+            f @ (32 | 33) => {
+                let op = if w.rs() < 18 { Cast::FToF } else { Cast::SToF };
+                let v = self.b.cast(op, if f == 32 { Type::I32 } else { Type::I64 }, a);
+                return if f == 32 { self.set_single(fd, v) } else { self.set_double(fd, v) };
+            }
+            f @ 0..=3 => {
+                let b = operand(self, ft);
+                self.b.bin([Bin::FAdd, Bin::FSub, Bin::FMul, Bin::FDiv][f as usize], a, b)
+            }
+            4 => self.b.un(Un::FSqrt, a),
+            // abs, mov, neg
+            f @ (5..=7) => {
+                let sign = 1 << (if wide { 63 } else { 31 });
+                match f {
+                    5 => self.b.bin_imm(Bin::And, a, sign - 1),
+                    7 => self.b.bin_imm(Bin::Xor, a, sign),
+                    // A move copies both halves, whatever its format.
+                    _ => {
+                        let high = self.single(fs + 1);
+                        let low = self.single(fs);
+                        self.b.write(Reg(FPR + fd), low);
+                        return self.b.write(Reg(FPR + fd + 1), high);
+                    }
+                }
+            }
+            // round, trunc, ceil, floor: to 64 bits, then to 32
+            f @ 8..=15 => {
+                let v = self.b.un([Un::FNearest, Un::FTrunc, Un::FCeil, Un::FFloor][f as usize & 3], a);
+                let v = self.b.cast(Cast::FToS, Type::I64, v);
+                if f < 12 {
+                    return self.set_double(fd, v);
+                }
+                let v = self.b.cast(Cast::Trunc, Type::I32, v);
+                return self.set_single(fd, v);
+            }
+            // c.*: any of unordered, equal and less
+            f => {
+                let b = operand(self, ft);
+                let main = match f & 6 {
+                    0 => None,
+                    2 => Some(self.b.cmp(Cmp::FEq, a, b)),
+                    4 => Some(self.b.cmp(Cmp::FLt, a, b)),
+                    _ => Some(self.b.cmp(Cmp::FLe, a, b)),
+                };
+                let unordered = (f & 1 != 0).then(|| self.b.cmp(Cmp::FUn, a, b));
+                let c = match (main, unordered) {
+                    (Some(x), Some(y)) => self.b.bin(Bin::Or, x, y),
+                    (Some(x), None) | (None, Some(x)) => x,
+                    (None, None) => self.b.iconst(Type::I1, 0),
+                };
+                self.flag = Some(c);
+                let old = self.b.read(Reg(FCR31));
+                let old = self.b.bin_imm(Bin::And, old, !(1 << FLAG));
+                let bit = self.b.cast(Cast::ZExt, Type::I32, c);
+                let bit = self.b.bin_imm(Bin::Shl, bit, FLAG.into());
+                let v = self.b.bin(Bin::Or, old, bit);
+                return self.b.write(Reg(FCR31), v);
+            }
+        };
+        if wide { self.set_double(fd, v) } else { self.set_single(fd, v) }
     }
 
     fn mem(bytes: u8, signed: bool) -> Access {
@@ -334,6 +507,29 @@ impl Lift<'_> {
         let imm = i64::from(w.imm()) as u64;
         match w.op() {
             0 => self.special(w),
+            17 => self.cop1(w),
+            47 => {}
+            // lwc1, ldc1, swc1, sdc1
+            49 | 57 => {
+                let a = self.get(rs);
+                if w.op() == 49 {
+                    let v = self.b.load(Self::mem(4, false), Type::I32, a, w.imm());
+                    self.b.write(Reg(FPR + rt), v);
+                } else {
+                    let v = self.single(rt);
+                    self.b.store(Self::mem(4, false), a, w.imm(), v);
+                }
+            }
+            53 | 61 => {
+                let a = self.get(rs);
+                if w.op() == 53 {
+                    let v = self.b.load(Self::mem(8, false), Type::I64, a, w.imm());
+                    self.set_double(rt, v);
+                } else {
+                    let v = self.double(rt);
+                    self.b.store(Self::mem(8, false), a, w.imm(), v);
+                }
+            }
             // addi
             8 => {
                 let a = self.get32(rs);

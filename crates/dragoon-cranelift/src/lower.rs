@@ -1,13 +1,13 @@
 //! Dragoon IR to Cranelift IR, one instruction at a time.
 
-use crate::{Exit, Handlers, Layout};
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{self as clif, AbiParam, InstBuilder, MemFlagsData, SigRef, types};
 use cranelift_codegen::isa::{CallConv, TargetIsa};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use dragoon_ir::Guest;
 use dragoon_ir::guest::{Reg, Space, Storage};
 use dragoon_ir::ir::{Access, Bin, Block, Cast, Cmp, Edge, Function, Leave, Op, Pc, Snap, Term, Type, Un, Value};
+use dragoon_runtime::{Exit, Handlers, Layout, Setup};
 
 struct Lower<'a, 'b> {
     fb: FunctionBuilder<'b>,
@@ -19,6 +19,7 @@ struct Lower<'a, 'b> {
     state: clif::Value,
     /// Pointers to the memory spaces the region uses.
     bases: Vec<Option<clif::Value>>,
+    /// In integer or floating-point form, whichever defined them.
     values: Vec<Option<clif::Value>>,
     blocks: Vec<clif::Block>,
     sigs: [SigRef; 3],
@@ -57,17 +58,15 @@ pub(crate) fn entry(func: &mut clif::Function, ctx: &mut FunctionBuilderContext,
     fb.finalize(isa.frontend_config());
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn lower(
     func: &mut clif::Function,
     ctx: &mut FunctionBuilderContext,
     isa: &dyn TargetIsa,
-    g: &Guest,
     f: &Function,
-    layout: &Layout,
-    handlers: &Handlers,
+    setup: &Setup,
     exits: &[Exit],
 ) {
+    let Setup { guest: g, layout, handlers } = setup;
     let cc = isa.default_call_conv();
     func.signature = region();
     let mut fb = FunctionBuilder::new(func, ctx);
@@ -138,13 +137,31 @@ fn ty(t: Type) -> clif::Type {
     }
 }
 
+fn float(t: Type) -> clif::Type {
+    if t == Type::I32 { types::F32 } else { types::F64 }
+}
+
 fn sized(bytes: u8) -> clif::Type {
     clif::Type::int(u16::from(bytes) * 8).unwrap()
 }
 
 impl Lower<'_, '_> {
-    fn v(&self, v: Value) -> clif::Value {
+    /// The value in either form, for uses that do not care.
+    fn any(&self, v: Value) -> clif::Value {
         self.values[v.0 as usize].expect("used before it is defined")
+    }
+
+    /// The value as an integer.
+    fn v(&mut self, v: Value) -> clif::Value {
+        let x = self.any(v);
+        let t = self.fb.func.dfg.value_type(x);
+        if t.is_float() { self.fb.ins().bitcast(t.as_int(), MemFlagsData::new(), x) } else { x }
+    }
+
+    /// The value as floating point.
+    fn f(&mut self, v: Value) -> clif::Value {
+        let (x, t) = (self.any(v), float(self.ty(v)));
+        if self.fb.func.dfg.value_type(x) == t { x } else { self.fb.ins().bitcast(t, MemFlagsData::new(), x) }
     }
 
     fn ty(&self, v: Value) -> Type {
@@ -187,7 +204,7 @@ impl Lower<'_, '_> {
         }
     }
 
-    fn edge(&self, e: &Edge) -> (clif::Block, Vec<clif::BlockArg>) {
+    fn edge(&mut self, e: &Edge) -> (clif::Block, Vec<clif::BlockArg>) {
         let Block(to) = e.to;
         (self.blocks[to as usize], e.args.iter().map(|&a| self.v(a).into()).collect())
     }
@@ -195,7 +212,7 @@ impl Lower<'_, '_> {
     /// Writes the dirty registers back.
     fn registers(&mut self, s: Snap) {
         for &(Reg(r), v) in self.f.snap(s).1 {
-            let v = self.v(v);
+            let v = self.any(v);
             self.put(v, self.g.regs[r as usize].offset as i32);
         }
     }
@@ -352,7 +369,29 @@ impl Lower<'_, '_> {
             Op::Param => unreachable!(),
             Op::Const(x) => self.iconst(result.unwrap(), x),
             Op::Assumed(i) => self.iconst(result.unwrap(), self.f.assumptions[i as usize].value),
-            Op::Bin(op, a, b) => self.bin(op, self.ty(a), self.v(a), self.v(b)),
+            Op::Bin(op @ (Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv), a, b) => {
+                let (a, b) = (self.f(a), self.f(b));
+                match op {
+                    Bin::FAdd => self.fb.ins().fadd(a, b),
+                    Bin::FSub => self.fb.ins().fsub(a, b),
+                    Bin::FMul => self.fb.ins().fmul(a, b),
+                    _ => self.fb.ins().fdiv(a, b),
+                }
+            }
+            Op::Bin(op, a, b) => {
+                let (t, a, b) = (self.ty(a), self.v(a), self.v(b));
+                self.bin(op, t, a, b)
+            }
+            Op::Un(op @ (Un::FSqrt | Un::FNearest | Un::FTrunc | Un::FCeil | Un::FFloor), a) => {
+                let a = self.f(a);
+                match op {
+                    Un::FSqrt => self.fb.ins().sqrt(a),
+                    Un::FNearest => self.fb.ins().nearest(a),
+                    Un::FTrunc => self.fb.ins().trunc(a),
+                    Un::FCeil => self.fb.ins().ceil(a),
+                    _ => self.fb.ins().floor(a),
+                }
+            }
             Op::Un(op, a) => {
                 let (t, a) = (ty(self.ty(a)), self.v(a));
                 let mut low = |t2| {
@@ -363,6 +402,15 @@ impl Lower<'_, '_> {
                     Un::Clz => self.fb.ins().clz(a),
                     Un::SExt8 => low(types::I8),
                     Un::SExt16 => low(types::I16),
+                    _ => unreachable!(),
+                }
+            }
+            Op::Cast(op @ (Cast::FToF | Cast::FToS), a) => {
+                let (to, a) = (result.unwrap(), self.f(a));
+                match op {
+                    Cast::FToS => self.fb.ins().fcvt_to_sint_sat(ty(to), a),
+                    _ if to == Type::I32 => self.fb.ins().fdemote(types::F32, a),
+                    _ => self.fb.ins().fpromote(types::F64, a),
                 }
             }
             Op::Cast(op, a) => {
@@ -374,11 +422,23 @@ impl Lower<'_, '_> {
                         self.fb.ins().ineg(x)
                     }
                     Cast::SExt => self.fb.ins().sextend(to, a),
+                    Cast::SToF => self.fb.ins().fcvt_from_sint(float(result.unwrap()), a),
+                    Cast::FToF | Cast::FToS => unreachable!(),
                     Cast::Trunc => {
                         let x = self.fb.ins().ireduce(to, a);
                         if to == types::I8 { self.fb.ins().band_imm_s(x, 1) } else { x }
                     }
                 }
+            }
+            Op::Cmp(op @ (Cmp::FEq | Cmp::FLt | Cmp::FLe | Cmp::FUn), a, b) => {
+                let cc = match op {
+                    Cmp::FEq => FloatCC::Equal,
+                    Cmp::FLt => FloatCC::LessThan,
+                    Cmp::FLe => FloatCC::LessThanOrEqual,
+                    _ => FloatCC::Unordered,
+                };
+                let (a, b) = (self.f(a), self.f(b));
+                self.fb.ins().fcmp(cc, a, b)
             }
             Op::Cmp(op, a, b) => {
                 let cc = match op {
@@ -388,6 +448,7 @@ impl Lower<'_, '_> {
                     Cmp::SLe => IntCC::SignedLessThanOrEqual,
                     Cmp::ULt => IntCC::UnsignedLessThan,
                     Cmp::ULe => IntCC::UnsignedLessThanOrEqual,
+                    _ => unreachable!(),
                 };
                 let (a, b) = (self.v(a), self.v(b));
                 self.fb.ins().icmp(cc, a, b)
@@ -557,6 +618,7 @@ impl Lower<'_, '_> {
             Bin::ShrS => self.fb.ins().sshr(a, b),
             Bin::ShrU => self.fb.ins().ushr(a, b),
             Bin::Rotr => self.fb.ins().rotr(a, b),
+            Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv => unreachable!(),
             Bin::DivS | Bin::DivU | Bin::RemS | Bin::RemU => {
                 let (d, zero) = divisor(self, matches!(op, Bin::DivS | Bin::RemS));
                 let x = match op {

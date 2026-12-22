@@ -39,16 +39,83 @@ impl Rng {
     }
 }
 
+/// Values that some operation treats specially, as 32 and as 64 bits: small numbers, the ends of the integers, and zeros,
+/// halves, infinities, NaNs and the smallest numbers that are not integers any more.
+pub const AWKWARD: ([u32; 26], [u64; 26]) = {
+    let f = [1.0, 1.5, 2.5, -2.5, 0.5, 3e9, -3e9, 1e19, f64::INFINITY, f64::NEG_INFINITY, 0.1];
+    let narrow: [u32; 15] = [
+        0,
+        1,
+        2,
+        7,
+        31,
+        33,
+        0x7fff_ffff,
+        1 << 31,
+        (1 << 31) + 1,
+        !0,
+        !1,
+        0x7fc1_2345,
+        0xff81_2345,
+        0x7f7f_ffff,
+        0x8080,
+    ];
+    let wide: [u64; 15] = [
+        0,
+        1,
+        2,
+        7,
+        63,
+        65,
+        !0 >> 1,
+        1 << 63,
+        (1 << 63) + 1,
+        !0,
+        !1,
+        0x7ff8_1234_5678_9abc,
+        0xfff0_1234_5678_9abc,
+        0xffff_ffff,
+        1 << 31,
+    ];
+    let (mut a, mut b, mut i) = ([0; 26], [0; 26], 0);
+    while i < 26 {
+        (a[i], b[i]) = if i < 15 { (narrow[i], wide[i]) } else { ((f[i - 15] as f32).to_bits(), f[i - 15].to_bits()) };
+        i += 1;
+    }
+    (a, b)
+};
+
+/// A value of the type of register `r`, often one that some operation treats specially.
+fn value(rng: &mut Rng, r: usize) -> u64 {
+    let any = rng.next() >> (rng.below(8) * 8);
+    let k = rng.below(16);
+    // NaNs with something in them, infinities, and numbers around the edges.
+    let (narrow, wide) = match k {
+        0 => (0x7fc0_0000 | any as u32 >> 12, 0x7ff8 << 48 | any >> 16),
+        1 => (0xff80_0000 | any as u32 >> 12 | 1, 0xfff0 << 48 | any >> 16 | 1),
+        2 => (0x7f80_0000, 0x7ff0 << 48),
+        3 => (0x8000_0000, 1 << 63),
+        4 => (u32::MAX, u64::MAX),
+        5 => (any as u32 & 3, any & 3),
+        _ => (any as u32, any),
+    };
+    if ty(r) == Type::I32 { narrow.into() } else { wide }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Insn {
+    Const(u8, u64),
     Alu(Bin, u8, u8, u8),
     AddI(u8, u8, i32),
     Un(Un, u8, u8),
     Widen(u8, u8, bool),
     Narrow(u8, u8),
+    /// To or from floating point, or between its formats.
+    Convert(Cast, u8, u8),
     /// 1 if the comparison holds, or all ones for a mask.
     Set(Cmp, bool, u8, u8, u8),
-    Pick(u8, u8, u8, u8),
+    /// The first or the second register, by a comparison of two others.
+    Pick(Cmp, u8, [u8; 2], u8, u8),
     /// Adds the mode.
     AddMode(u8, u8),
     SetMode(u32),
@@ -135,7 +202,11 @@ fn cost(at: usize) -> u32 {
     1 + at as u32 % 3
 }
 
-const BINS: [Bin; 16] = [
+pub const BINS: [Bin; 20] = [
+    Bin::FAdd,
+    Bin::FSub,
+    Bin::FMul,
+    Bin::FDiv,
     Bin::Add,
     Bin::Sub,
     Bin::Mul,
@@ -153,7 +224,9 @@ const BINS: [Bin; 16] = [
     Bin::ShrU,
     Bin::Rotr,
 ];
-const CMPS: [Cmp; 6] = [Cmp::Eq, Cmp::Ne, Cmp::SLt, Cmp::SLe, Cmp::ULt, Cmp::ULe];
+pub const CMPS: [Cmp; 10] =
+    [Cmp::Eq, Cmp::Ne, Cmp::SLt, Cmp::SLe, Cmp::ULt, Cmp::ULe, Cmp::FEq, Cmp::FLt, Cmp::FLe, Cmp::FUn];
+pub const UNS: [Un; 8] = [Un::Clz, Un::SExt8, Un::SExt16, Un::FSqrt, Un::FNearest, Un::FTrunc, Un::FCeil, Un::FFloor];
 
 /// A random program. n6 usually points at memory and n7 at the device.
 pub fn program(rng: &mut Rng) -> Vec<Insn> {
@@ -172,21 +245,32 @@ fn insn(rng: &mut Rng, len: u64) -> Insn {
     let reg = if bytes == 8 || rng.below(3) == 0 { w(rng) } else { nd(rng) };
     let aligned = if rng.below(40) == 0 { 1 } else { u64::from(bytes) };
     let offset = (rng.below(256) / aligned * aligned) as i32 - if rng.below(4) == 0 { 128 } else { 0 };
-    let base = if rng.below(5) == 0 { 7 } else { 6 };
+    let base = if rng.below(20) == 0 { n(rng) } else { 6 + u8::from(rng.below(5) == 0) };
     let signed = rng.below(2) == 0;
-    match rng.below(42) {
+    match rng.below(45) {
         0..=6 => Insn::Alu(rng.pick(&BINS), nd(rng), n(rng), n(rng)),
         7..=10 => Insn::Alu(rng.pick(&BINS), w(rng), w(rng), w(rng)),
         11..=13 => {
             let d = nd(rng);
             Insn::AddI(d, if d >= 6 { d } else { n(rng) }, rng.below(64) as i32 * 8 - 256)
         }
-        14 => Insn::Un(rng.pick(&[Un::Clz, Un::SExt8, Un::SExt16]), nd(rng), n(rng)),
-        15 => Insn::Un(rng.pick(&[Un::Clz, Un::SExt8, Un::SExt16]), w(rng), w(rng)),
-        16 => Insn::Widen(w(rng), n(rng), signed),
+        14 => Insn::Un(rng.pick(&UNS), nd(rng), n(rng)),
+        15 => Insn::Un(rng.pick(&UNS), w(rng), w(rng)),
+        16 if signed => match rng.below(6) {
+            0 => Insn::Convert(Cast::FToF, w(rng), n(rng)),
+            1 => Insn::Convert(Cast::FToF, nd(rng), w(rng)),
+            k => {
+                let (d, a) = (rng.below(12) as u8, rng.below(12) as u8);
+                Insn::Convert(if k < 4 { Cast::SToF } else { Cast::FToS }, d, a)
+            }
+        },
+        16 => Insn::Widen(w(rng), n(rng), rng.below(2) == 0),
         17 => Insn::Narrow(nd(rng), w(rng)),
-        18 => Insn::Set(rng.pick(&CMPS), signed, nd(rng), n(rng), n(rng)),
-        19 => Insn::Pick(nd(rng), n(rng), n(rng), n(rng)),
+        18 => {
+            let d = if rng.below(2) == 0 { nd(rng) } else { w(rng) };
+            Insn::Set(rng.pick(&CMPS), signed, d, n(rng), n(rng))
+        }
+        19 => Insn::Pick(rng.pick(&CMPS), nd(rng), [n(rng), n(rng)], n(rng), n(rng)),
         20 => Insn::AddMode(nd(rng), n(rng)),
         21 if rng.below(3) == 0 => Insn::SetMode(rng.below(3) as u32),
         21..=25 => Insn::Load { d: reg, base, offset, bytes, signed },
@@ -199,6 +283,10 @@ fn insn(rng: &mut Rng, len: u64) -> Insn {
         34..=37 => Insn::Br(rng.pick(&CMPS), n(rng), n(rng), to(rng)),
         38 if rng.below(2) == 0 => Insn::Jmp(to(rng)),
         38 => Insn::Call(to(rng)),
+        42..=44 => {
+            let d = if signed { nd(rng) } else { w(rng) };
+            Insn::Const(d, value(rng, d.into()))
+        }
         39..=40 => Insn::Swap(rng.below(6) as u8, rng.below(6) as u8),
         _ => Insn::Ret,
     }
@@ -215,15 +303,16 @@ pub struct World {
 }
 
 impl World {
-    fn look(&mut self, m: &Machine) -> u64 {
-        for x in m.regs.iter().chain([&m.pc, &m.cycles]) {
+    /// Takes note of the state, and of what the guest asks for.
+    fn look(&mut self, m: &Machine, asked: &[u64]) -> u64 {
+        for x in m.regs.iter().chain([&m.pc, &m.cycles]).chain(asked) {
             self.seen = (self.seen ^ x).wrapping_mul(0x0100_0000_01b3).rotate_left(23);
         }
         self.seen
     }
 
     fn fault(&mut self, m: &mut Machine, cause: u64) {
-        self.look(m);
+        self.look(m, &[cause]);
         m.regs[EPC] = m.pc;
         m.regs[CAUSE] = cause;
         m.cycles += 5;
@@ -241,7 +330,7 @@ impl Host for World {
             self.fault(m, 1);
             return Slow::Leave;
         }
-        let x = self.look(m) ^ self.latch;
+        let x = self.look(m, &[addr]) ^ self.latch;
         m.cycles += 3;
         Slow::Resume(x >> (64 - u32::from(acc.bytes) * 8))
     }
@@ -251,7 +340,7 @@ impl Host for World {
             self.fault(m, 2);
             return Slow::Leave;
         }
-        self.look(m);
+        self.look(m, &[addr, value]);
         if acc.space == RAM && is_ram(addr) {
             let at = (addr & 0xfff) as usize;
             m.spaces[0].protect[at >> 8] = 0;
@@ -266,7 +355,7 @@ impl Host for World {
     }
 
     fn call(&mut self, m: &mut Machine, _: HelperId, args: &[u64]) -> u64 {
-        let x = self.look(m);
+        let x = self.look(m, args);
         m.regs[1] = x >> 40;
         m.regs[W as usize] = x.rotate_left(9);
         m.cycles += 11;
@@ -299,10 +388,23 @@ fn extend(raw: u64, bytes: u8, signed: bool) -> u64 {
 }
 
 macro_rules! alu {
-    ($name:ident, $u:ty, $s:ty, $uu:ty, $ss:ty) => {
+    ($name:ident, $u:ty, $s:ty, $uu:ty, $ss:ty, $f:ty) => {
         fn $name(op: Bin, a: $u, b: $u) -> $u {
             let (sa, sb) = (a as $s, b as $s);
+            // Floating point. The sign bit and the exponent are the top bits; the next one makes a NaN quiet.
+            let (fa, fb) = (<$f>::from_bits(a), <$f>::from_bits(b));
+            let quiet = |x: $u| x | 1 << (<$f>::MANTISSA_DIGITS - 2);
+            let nan = |r: $f| match (fa.is_nan(), fb.is_nan()) {
+                (true, _) => quiet(a),
+                (_, true) => quiet(b),
+                _ if r.is_nan() => quiet((-<$f>::INFINITY).to_bits()),
+                _ => r.to_bits(),
+            };
             match op {
+                Bin::FAdd => nan(fa + fb),
+                Bin::FSub => nan(fa - fb),
+                Bin::FMul => nan(fa * fb),
+                Bin::FDiv => nan(fa / fb),
                 Bin::Add => a.wrapping_add(b),
                 Bin::Sub => a.wrapping_sub(b),
                 Bin::Mul => a.wrapping_mul(b),
@@ -347,8 +449,8 @@ macro_rules! alu {
         }
     };
 }
-alu!(alu32, u32, i32, u64, i64);
-alu!(alu64, u64, i64, u128, i128);
+alu!(alu32, u32, i32, u64, i64, f32);
+alu!(alu64, u64, i64, u128, i128, f64);
 
 fn holds(op: Cmp, a: u32, b: u32) -> bool {
     match op {
@@ -358,6 +460,61 @@ fn holds(op: Cmp, a: u32, b: u32) -> bool {
         Cmp::SLe => a as i32 <= b as i32,
         Cmp::ULt => a < b,
         Cmp::ULe => a <= b,
+        _ => {
+            let order = f32::from_bits(a).partial_cmp(&f32::from_bits(b));
+            match op {
+                Cmp::FEq => order.is_some_and(|o| o.is_eq()),
+                Cmp::FLt => order.is_some_and(|o| o.is_lt()),
+                Cmp::FLe => order.is_some_and(|o| o.is_le()),
+                _ => order.is_none(),
+            }
+        }
+    }
+}
+
+/// A one-operand floating-point operation. Written differently from `sem`, which goes through double precision.
+fn float32(op: Un, a: u32) -> u32 {
+    let x = f32::from_bits(a);
+    match op {
+        _ if x.is_nan() => a | 0x40_0000,
+        Un::FSqrt if x < 0.0 => 0xffc0_0000,
+        Un::FSqrt => x.sqrt().to_bits(),
+        Un::FNearest => x.round_ties_even().to_bits(),
+        Un::FTrunc => x.trunc().to_bits(),
+        Un::FCeil => x.ceil().to_bits(),
+        _ => x.floor().to_bits(),
+    }
+}
+
+fn float64(op: Un, a: u64) -> u64 {
+    let x = f64::from_bits(a);
+    match op {
+        _ if x.is_nan() => a | 8 << 48,
+        Un::FSqrt if x < 0.0 => 0xfff8 << 48,
+        Un::FSqrt => x.sqrt().to_bits(),
+        Un::FNearest => x.round_ties_even().to_bits(),
+        Un::FTrunc => x.trunc().to_bits(),
+        Un::FCeil => x.ceil().to_bits(),
+        _ => x.floor().to_bits(),
+    }
+}
+
+/// `a` converted from 32 or 64 bits (`narrow.0`) to 32 or 64 bits (`narrow.1`).
+fn convert(op: Cast, narrow: (bool, bool), a: u64) -> u64 {
+    let (s, d) = (f32::from_bits(a as u32), f64::from_bits(a));
+    match (op, narrow) {
+        (Cast::FToF, (true, _)) if s.is_nan() => (a >> 31) << 63 | 0x7ff8 << 48 | (a & 0x7f_ffff) << 29,
+        (Cast::FToF, (true, _)) => f64::from(s).to_bits(),
+        (Cast::FToF, _) if d.is_nan() => (a >> 63) << 31 | 0x7fc0_0000 | a << 12 >> 41,
+        (Cast::FToF, _) => (d as f32).to_bits().into(),
+        (Cast::SToF, (true, true)) => (a as i32 as f32).to_bits().into(),
+        (Cast::SToF, (true, false)) => f64::from(a as i32).to_bits(),
+        (Cast::SToF, (false, true)) => (a as i64 as f32).to_bits().into(),
+        (Cast::SToF, (false, false)) => (a as i64 as f64).to_bits(),
+        (_, (true, true)) => (s as i32 as u32).into(),
+        (_, (true, false)) => s as i64 as u64,
+        (_, (false, true)) => (d as i32 as u32).into(),
+        (_, (false, false)) => d as i64 as u64,
     }
 }
 
@@ -397,7 +554,7 @@ pub struct Emu<'a> {
 
 impl<'a> Emu<'a> {
     pub fn new(code: &'a [Insn], rng: &mut Rng) -> Self {
-        let mut regs: Vec<u64> = (0..16).map(|r| ty(r).cut(rng.next() >> (rng.below(8) * 8))).collect();
+        let mut regs: Vec<u64> = (0..16).map(|r| value(rng, r)).collect();
         regs[6] = RAM_BASE + 0x400;
         regs[7] = DEVICE << 28;
         regs[LINK] = rng.below(code.len() as u64) * 4;
@@ -441,15 +598,21 @@ impl<'a> Emu<'a> {
                     (Un::SExt8, false) => x as i8 as u64,
                     (Un::SExt16, true) => (x as i16 as u32).into(),
                     (Un::SExt16, false) => x as i16 as u64,
+                    (_, true) => float32(op, x as u32).into(),
+                    (_, false) => float64(op, x),
                 }
             }
             Insn::Widen(d, a, s) => m.regs[d as usize] = extend(n(m, a).into(), 4, s),
             Insn::Narrow(d, a) => m.regs[d as usize] = n(m, a).into(),
+            Insn::Convert(op, d, a) => m.regs[d as usize] = convert(op, (a < W, d < W), m.regs[a as usize]),
             Insn::Set(op, mask, d, a, b) => {
-                let one = if mask { u64::from(u32::MAX) } else { 1 };
+                let one = if mask { ty(d.into()).cut(u64::MAX) } else { 1 };
                 m.regs[d as usize] = if holds(op, n(m, a), n(m, b)) { one } else { 0 };
             }
-            Insn::Pick(d, c, a, b) => m.regs[d as usize] = n(m, if n(m, c) != 0 { a } else { b }).into(),
+            Insn::Const(d, x) => m.regs[d as usize] = x,
+            Insn::Pick(op, d, [x, y], a, b) => {
+                m.regs[d as usize] = n(m, if holds(op, n(m, x), n(m, y)) { a } else { b }).into()
+            }
             Insn::AddMode(d, a) => m.regs[d as usize] = n(m, a).wrapping_add(m.regs[MODE] as u32).into(),
             Insn::SetMode(x) => {
                 m.regs[MODE] = x.into();
@@ -669,6 +832,11 @@ pub fn lift(g: &Guest, code: &[Insn], pc: u64, mode: u64, shape: Shape) -> Funct
                     let v = b.cast(if signed { Cast::SExt } else { Cast::ZExt }, Type::I64, a);
                     b.write(r(d), v);
                 }
+                Insn::Convert(op, d, a) => {
+                    let a = b.read(r(a));
+                    let v = b.cast(op, if d < W { Type::I32 } else { Type::I64 }, a);
+                    b.write(r(d), v);
+                }
                 Insn::Narrow(d, a) => {
                     let a = b.read(r(a));
                     let v = b.cast(Cast::Trunc, Type::I32, a);
@@ -677,13 +845,17 @@ pub fn lift(g: &Guest, code: &[Insn], pc: u64, mode: u64, shape: Shape) -> Funct
                 Insn::Set(op, mask, d, x, y) => {
                     let (x, y) = (b.read(r(x)), b.read(r(y)));
                     let c = b.cmp(op, x, y);
-                    let v = b.cast(if mask { Cast::SExt } else { Cast::ZExt }, Type::I32, c);
+                    let v = b.cast(if mask { Cast::SExt } else { Cast::ZExt }, ty(d.into()), c);
                     b.write(r(d), v);
                 }
-                Insn::Pick(d, c, x, y) => {
-                    let (c, x, y) = (b.read(r(c)), b.read(r(x)), b.read(r(y)));
-                    let zero = b.iconst(Type::I32, 0);
-                    let c = b.cmp(Cmp::Ne, c, zero);
+                Insn::Const(d, x) => {
+                    let v = b.iconst(ty(d.into()), x);
+                    b.write(r(d), v);
+                }
+                Insn::Pick(op, d, c, x, y) => {
+                    let c = c.map(|c| b.read(r(c)));
+                    let (x, y) = (b.read(r(x)), b.read(r(y)));
+                    let c = b.cmp(op, c[0], c[1]);
                     let v = b.select(c, x, y);
                     b.write(r(d), v);
                 }
@@ -741,6 +913,13 @@ pub fn lift(g: &Guest, code: &[Insn], pc: u64, mode: u64, shape: Shape) -> Funct
                     let (x, y) = (b.read(r(x)), b.read(r(y)));
                     let c = b.cmp(op, x, y);
                     b.cycles(cost(at));
+                    // Straight to both, if nothing has to happen on the way. Unlike in the general case below, the blocks may
+                    // have other predecessors.
+                    let near = [to as usize, at + 1].map(|t| blocks.get(&t).filter(|_| t > at && !shape.sync));
+                    if let [Some(&yes), Some(&no)] = near {
+                        b.branch(c, yes, no);
+                        break;
+                    }
                     let (yes, no) = (b.block(), b.block());
                     b.branch(c, yes, no);
                     b.switch(yes);
@@ -789,4 +968,47 @@ fn pad_addr(b: &mut Builder, base: Reg, offset: i32, bytes: u8) -> (Value, i32) 
     }
     let a = b.bin_imm(Bin::Add, a, offset as u64);
     (b.bin_imm(Bin::And, a, !(u64::from(bytes) - 1)), 0)
+}
+
+/// Whether the operations mean the same in `sem` as in the interpreter above, which was written separately.
+#[allow(dead_code)]
+pub fn check_operations() {
+    use dragoon_ir::sem;
+    let (narrow, wide) = AWKWARD;
+    let i32s = narrow.map(u64::from);
+    let same = |op: &dyn std::fmt::Debug, args: &[u64], x: u64, y: u64| {
+        assert!(x == y, "{op:?} {args:x?} is {x:#x} and {y:#x}");
+    };
+    for (i, j) in (0..26).flat_map(|i| (0..26).map(move |j| (i, j))) {
+        for op in BINS {
+            let x = sem::bin(op, Type::I32, i32s[i], i32s[j]);
+            same(&op, &[i32s[i], i32s[j]], x, alu32(op, narrow[i], narrow[j]).into());
+            same(&op, &[wide[i], wide[j]], sem::bin(op, Type::I64, wide[i], wide[j]), alu64(op, wide[i], wide[j]));
+        }
+        for op in CMPS {
+            let x = sem::cmp(op, Type::I32, i32s[i], i32s[j]);
+            same(&op, &[i32s[i], i32s[j]], x.into(), holds(op, narrow[i], narrow[j]).into());
+        }
+    }
+    for op in &UNS[3..] {
+        (0..26).for_each(|i| same(op, &[i32s[i]], sem::un(*op, Type::I32, i32s[i]), float32(*op, narrow[i]).into()));
+        (0..26).for_each(|i| same(op, &[wide[i]], sem::un(*op, Type::I64, wide[i]), float64(*op, wide[i])));
+    }
+    for (op, from, to) in conversions().filter(|c| matches!(c.0, Cast::FToF | Cast::SToF | Cast::FToS)) {
+        for a in if from == Type::I32 { i32s } else { wide } {
+            let y = convert(op, (from == Type::I32, to == Type::I32), a);
+            same(&(op, from, to), &[a], sem::cast(op, from, to, a), y);
+        }
+    }
+}
+
+/// Every conversion between numbers.
+#[allow(dead_code)]
+pub fn conversions() -> impl Iterator<Item = (Cast, Type, Type)> {
+    use Type::{I32, I64};
+    let floats = [Cast::SToF, Cast::FToS].into_iter().flat_map(|op| {
+        [(I32, I32), (I32, I64), (I64, I32), (I64, I64)].into_iter().map(move |(from, to)| (op, from, to))
+    });
+    let widths = [(Cast::ZExt, I32, I64), (Cast::SExt, I32, I64), (Cast::Trunc, I64, I32)];
+    floats.chain(widths).chain([(Cast::FToF, I32, I64), (Cast::FToF, I64, I32)])
 }

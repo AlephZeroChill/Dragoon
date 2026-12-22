@@ -3,8 +3,43 @@
 mod toy;
 
 use dragoon_ir::eval::run;
+use dragoon_ir::guest::Reg;
+use dragoon_ir::ir::{Cast, Cmp, Leave, Type};
+use dragoon_ir::{Builder, sem};
 use std::collections::HashMap;
 use toy::*;
+
+#[test]
+fn operations_on_awkward_values() {
+    check_operations();
+}
+
+/// The builder turns "this condition, kept in a register, is 0" back into a condition.
+#[test]
+fn conditions_kept_in_registers() {
+    let (g, (numbers, _)) = (guest(), AWKWARD);
+    for (op, eq, ty) in CMPS
+        .iter()
+        .flat_map(|&op| [true, false].map(|eq| (op, eq)))
+        .flat_map(|(op, eq)| [Type::I32, Type::I64].map(|ty| (op, eq, ty)))
+    {
+        let mut b = Builder::new(&g, 0);
+        let (x, y) = (b.read(Reg(0)), b.read(Reg(1)));
+        let c = b.cmp(op, x, y);
+        let (kept, zero) = (b.cast(Cast::ZExt, ty, c), b.iconst(ty, 0));
+        let c = b.cmp(if eq { Cmp::Eq } else { Cmp::Ne }, kept, zero);
+        let v = b.cast(Cast::ZExt, Type::I32, c);
+        b.write(Reg(2), v);
+        b.leave(Leave::Jump);
+        let f = b.finish();
+        for (x, y) in numbers.iter().flat_map(|&x| numbers.map(|y| (u64::from(x), u64::from(y)))) {
+            let mut m = Emu::new(&[Insn::Ret], &mut Rng(1)).m;
+            (m.regs[0], m.regs[1]) = (x, y);
+            run(&g, &f, &mut m, &mut World::default());
+            assert_eq!(m.regs[2] != 0, sem::cmp(op, Type::I32, x, y) != eq, "{op:?} {x:#x} {y:#x} {eq}");
+        }
+    }
+}
 
 #[test]
 fn regions_match_the_interpreter() {

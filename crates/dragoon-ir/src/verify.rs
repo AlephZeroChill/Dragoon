@@ -174,7 +174,13 @@ impl<'a> Verifier<'a> {
             }
             Op::Cast(op, x) => {
                 let (from, to) = (ty(x)?.bits(), i.ty.map_or(0, Type::bits));
-                check!(if op == Cast::Trunc { to != 0 && to < from } else { to > from }, "bad conversion");
+                let ok = match op {
+                    Cast::ZExt | Cast::SExt => to > from,
+                    Cast::Trunc => to != 0 && to < from,
+                    Cast::FToF => to != from && to > 1 && from > 1,
+                    Cast::SToF | Cast::FToS => to > 1 && from > 1,
+                };
+                check!(ok, "bad conversion");
                 i.ty
             }
             Op::Cmp(op, x, y) => {

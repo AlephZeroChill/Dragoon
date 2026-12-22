@@ -1,0 +1,774 @@
+//! An x86-64 encoder with only the instructions the backend uses. It needs x86-64-v3 (AVX2, BMI, MOVBE and LZCNT).
+//!
+//! Registers are hardware numbers: 0 to 15 for both the general-purpose and the vector registers.
+
+pub(crate) const RAX: u8 = 0;
+pub(crate) const RCX: u8 = 1;
+pub(crate) const RDX: u8 = 2;
+pub(crate) const RBX: u8 = 3;
+pub(crate) const RSP: u8 = 4;
+pub(crate) const RBP: u8 = 5;
+pub(crate) const RSI: u8 = 6;
+pub(crate) const RDI: u8 = 7;
+pub(crate) const R11: u8 = 11;
+pub(crate) const R12: u8 = 12;
+pub(crate) const R13: u8 = 13;
+pub(crate) const R14: u8 = 14;
+pub(crate) const R15: u8 = 15;
+
+/// `[base + index + disp]`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Mem {
+    pub base: u8,
+    pub index: Option<u8>,
+    pub disp: i32,
+}
+
+/// The operand that can be a register or memory.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Rm {
+    R(u8),
+    M(Mem),
+}
+use Rm::{M, R};
+
+/// Two-operand arithmetic; the value is the `/n` of the immediate form and selects the opcode of the others.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Alu {
+    Add = 0,
+    Or = 1,
+    And = 4,
+    Sub = 5,
+    Xor = 6,
+    Cmp = 7,
+}
+
+/// Shifts; the value is the `/n`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Shift {
+    Ror = 1,
+    Shl = 4,
+    Shr = 5,
+    Sar = 7,
+}
+
+/// Conditions, by number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Cc {
+    O = 0,
+    NO = 1,
+    /// Unsigned less.
+    B = 2,
+    AE = 3,
+    E = 4,
+    NE = 5,
+    BE = 6,
+    A = 7,
+    P = 10,
+    NP = 11,
+    /// Signed less.
+    L = 12,
+    GE = 13,
+    LE = 14,
+    G = 15,
+}
+
+impl Cc {
+    /// The opposite.
+    pub fn not(self) -> Self {
+        use Cc::*;
+        match self {
+            O => NO,
+            NO => O,
+            B => AE,
+            AE => B,
+            E => NE,
+            NE => E,
+            BE => A,
+            A => BE,
+            P => NP,
+            NP => P,
+            L => GE,
+            GE => L,
+            LE => G,
+            G => LE,
+        }
+    }
+}
+
+/// Scalar floating-point arithmetic, by opcode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Fp {
+    Add = 0x58,
+    Mul = 0x59,
+    Sub = 0x5c,
+    Div = 0x5e,
+    Sqrt = 0x51,
+}
+
+/// Bytes being assembled.
+#[derive(Default, Debug)]
+pub(crate) struct Asm {
+    pub code: Vec<u8>,
+}
+
+/// No mandatory prefix.
+const NONE: u8 = 0;
+const M0F: u8 = 1;
+const M0F38: u8 = 2;
+const M0F3A: u8 = 3;
+
+impl Asm {
+    fn b(&mut self, x: u8) {
+        self.code.push(x);
+    }
+
+    fn d(&mut self, x: i32) {
+        self.code.extend(x.to_le_bytes());
+    }
+
+    pub fn here(&self) -> usize {
+        self.code.len()
+    }
+
+    /// The ModRM byte and what follows it.
+    fn modrm(&mut self, reg: u8, rm: Rm) {
+        let reg = (reg & 7) << 3;
+        match rm {
+            R(r) => self.b(0xc0 | reg | (r & 7)),
+            M(Mem { base, index, disp }) => {
+                // rbp and r13 as a base always need a displacement.
+                let mode = match disp {
+                    0 if base & 7 != RBP => 0,
+                    -128..=127 => 0x40,
+                    _ => 0x80,
+                };
+                if index.is_some() || base & 7 == RSP {
+                    let index = index.unwrap_or(RSP);
+                    self.b(mode | reg | 4);
+                    self.b((index & 7) << 3 | (base & 7));
+                } else {
+                    self.b(mode | reg | (base & 7));
+                }
+                match mode {
+                    0 => {}
+                    0x40 => self.b(disp as u8),
+                    _ => self.d(disp),
+                }
+            }
+        }
+    }
+
+    fn rex_bits(reg: u8, rm: Rm) -> u8 {
+        let (x, b) = match rm {
+            R(r) => (0, r),
+            M(m) => {
+                debug_assert!(m.index != Some(RSP));
+                (m.index.unwrap_or(0), m.base)
+            }
+        };
+        (reg >> 3) << 2 | (x >> 3) << 1 | b >> 3
+    }
+
+    /// A legacy instruction. `bytes` says whether a register is used as a byte, which needs a REX prefix for some.
+    #[allow(clippy::too_many_arguments)]
+    fn op(&mut self, prefix: u8, wide: bool, map: u8, opcode: u8, reg: u8, rm: Rm, bytes: bool) {
+        if prefix != NONE {
+            self.b(prefix);
+        }
+        let low = |r: u8| (4..8).contains(&r);
+        let byte = bytes && (low(reg) || matches!(rm, R(r) if low(r)));
+        let rex = u8::from(wide) << 3 | Self::rex_bits(reg, rm);
+        if rex != 0 || byte {
+            self.b(0x40 | rex);
+        }
+        match map {
+            NONE => {}
+            M0F => self.b(0x0f),
+            M0F38 => self.code.extend([0x0f, 0x38]),
+            _ => unreachable!(),
+        }
+        self.b(opcode);
+        self.modrm(reg, rm);
+    }
+
+    /// A VEX instruction on scalars or 128 bits. `prefix` is the legacy prefix it stands for.
+    #[allow(clippy::too_many_arguments)]
+    fn vex(&mut self, prefix: u8, map: u8, wide: bool, opcode: u8, reg: u8, v: u8, rm: Rm) {
+        let pp = match prefix {
+            NONE => 0,
+            0x66 => 1,
+            0xf3 => 2,
+            _ => 3,
+        };
+        let rex = !Self::rex_bits(reg, rm);
+        let v = (!v & 15) << 3 | pp;
+        if map == M0F && !wide && rex & 3 == 3 {
+            self.b(0xc5);
+            self.b((rex & 4) << 5 | v);
+        } else {
+            self.b(0xc4);
+            self.b((rex & 7) << 5 | map);
+            self.b(u8::from(wide) << 7 | v);
+        }
+        self.b(opcode);
+        self.modrm(reg, rm);
+    }
+
+    // Moves.
+
+    pub fn mov(&mut self, wide: bool, to: u8, from: u8) {
+        self.op(NONE, wide, NONE, 0x8b, to, R(from), false);
+    }
+
+    pub fn load(&mut self, wide: bool, to: u8, from: Mem) {
+        self.op(NONE, wide, NONE, 0x8b, to, M(from), false);
+    }
+
+    /// Loads 1 or 2 bytes, extended; or 4, sign-extended to 64 bits.
+    pub fn load_extend(&mut self, bytes: u8, signed: bool, wide: bool, to: u8, from: Rm) {
+        match (bytes, signed) {
+            (1, false) => self.op(NONE, false, M0F, 0xb6, to, from, matches!(from, R(_))),
+            (2, false) => self.op(NONE, false, M0F, 0xb7, to, from, false),
+            (1, true) => self.op(NONE, wide, M0F, 0xbe, to, from, matches!(from, R(_))),
+            (2, true) => self.op(NONE, wide, M0F, 0xbf, to, from, false),
+            _ => self.op(NONE, true, NONE, 0x63, to, from, false),
+        }
+    }
+
+    pub fn store(&mut self, bytes: u8, to: Mem, from: u8) {
+        match bytes {
+            1 => self.op(NONE, false, NONE, 0x88, from, M(to), true),
+            2 => self.op(0x66, false, NONE, 0x89, from, M(to), false),
+            _ => self.op(NONE, bytes == 8, NONE, 0x89, from, M(to), false),
+        }
+    }
+
+    /// Stores a constant. Eight bytes only take one that fits in 32 bits with a sign.
+    pub fn store_imm(&mut self, bytes: u8, to: Mem, x: i32) {
+        let prefix = if bytes == 2 { 0x66 } else { NONE };
+        self.op(prefix, bytes == 8, NONE, if bytes == 1 { 0xc6 } else { 0xc7 }, 0, M(to), false);
+        match bytes {
+            1 => self.b(x as u8),
+            2 => self.code.extend((x as i16).to_le_bytes()),
+            _ => self.d(x),
+        }
+    }
+
+    /// Loads or stores 2, 4 or 8 bytes in the other byte order. A 2-byte load keeps the rest of the register.
+    pub fn movbe(&mut self, bytes: u8, store: bool, reg: u8, mem: Mem) {
+        let prefix = if bytes == 2 { 0x66 } else { NONE };
+        self.op(prefix, bytes == 8, M0F38, 0xf0 | u8::from(store), reg, M(mem), false);
+    }
+
+    /// The shortest way to a constant. Changes the flags for 0.
+    pub fn imm(&mut self, to: u8, x: u64) {
+        if x == 0 {
+            self.alu(Alu::Xor, false, to, to);
+        } else if x >> 32 == 0 || x as i64 == i64::from(x as i32) {
+            let wide = x >> 32 != 0;
+            if wide {
+                self.op(NONE, true, NONE, 0xc7, 0, R(to), false);
+            } else {
+                if to > 7 {
+                    self.b(0x41);
+                }
+                self.b(0xb8 | (to & 7));
+            }
+            self.d(x as i32);
+        } else {
+            self.b(0x48 | to >> 3);
+            self.b(0xb8 | (to & 7));
+            self.code.extend(x.to_le_bytes());
+        }
+    }
+
+    // Integer arithmetic.
+
+    pub fn alu(&mut self, op: Alu, wide: bool, to: u8, b: u8) {
+        self.alu_rm(op, wide, to, R(b));
+    }
+
+    pub fn alu_rm(&mut self, op: Alu, wide: bool, to: u8, b: Rm) {
+        self.op(NONE, wide, NONE, (op as u8) << 3 | 3, to, b, false);
+    }
+
+    pub fn alu_imm(&mut self, op: Alu, wide: bool, to: Rm, x: i32) {
+        let short = i32::from(x as i8) == x;
+        self.op(NONE, wide, NONE, if short { 0x83 } else { 0x81 }, op as u8, to, false);
+        if short { self.b(x as u8) } else { self.d(x) }
+    }
+
+    /// Compares a byte in memory with a constant.
+    pub fn cmp_byte(&mut self, a: Mem, x: u8) {
+        self.op(NONE, false, NONE, 0x80, 7, M(a), false);
+        self.b(x);
+    }
+
+    pub fn test(&mut self, wide: bool, a: u8, b: u8) {
+        self.op(NONE, wide, NONE, 0x85, b, R(a), false);
+    }
+
+    pub fn test_imm(&mut self, wide: bool, a: u8, x: i32) {
+        if (0..128).contains(&x) {
+            self.op(NONE, false, NONE, 0xf6, 0, R(a), a > 3);
+            self.b(x as u8);
+        } else {
+            self.op(NONE, wide, NONE, 0xf7, 0, R(a), false);
+            self.d(x);
+        }
+    }
+
+    pub fn lea(&mut self, wide: bool, to: u8, m: Mem) {
+        self.op(NONE, wide, NONE, 0x8d, to, M(m), false);
+    }
+
+    pub fn neg(&mut self, wide: bool, a: u8) {
+        self.op(NONE, wide, NONE, 0xf7, 3, R(a), false);
+    }
+
+    pub fn imul(&mut self, wide: bool, to: u8, b: u8) {
+        self.op(NONE, wide, M0F, 0xaf, to, R(b), false);
+    }
+
+    pub fn imul_imm(&mut self, wide: bool, to: u8, a: u8, x: i32) {
+        self.op(NONE, wide, NONE, 0x69, to, R(a), false);
+        self.d(x);
+    }
+
+    /// `rdx:rax = rax * a`, signed.
+    pub fn imul_high(&mut self, wide: bool, a: u8) {
+        self.op(NONE, wide, NONE, 0xf7, 5, R(a), false);
+    }
+
+    /// `high:low = rdx * a`, unsigned. No flags.
+    pub fn mulx(&mut self, wide: bool, high: u8, low: u8, a: u8) {
+        self.vex(0xf2, M0F38, wide, 0xf6, high, low, R(a));
+    }
+
+    /// Divides `rdx:rax`: the quotient goes to rax, the remainder to rdx.
+    pub fn div(&mut self, wide: bool, signed: bool, by: u8) {
+        self.op(NONE, wide, NONE, 0xf7, if signed { 7 } else { 6 }, R(by), false);
+    }
+
+    /// Fills rdx with rax's sign.
+    pub fn cqo(&mut self, wide: bool) {
+        if wide {
+            self.b(0x48);
+        }
+        self.b(0x99);
+    }
+
+    pub fn shift_imm(&mut self, op: Shift, wide: bool, a: u8, n: u8) {
+        self.op(NONE, wide, NONE, 0xc1, op as u8, R(a), false);
+        self.b(n);
+    }
+
+    /// Rotates right by cl.
+    pub fn ror_cl(&mut self, wide: bool, a: u8) {
+        self.op(NONE, wide, NONE, 0xd3, Shift::Ror as u8, R(a), false);
+    }
+
+    /// Shifts by the low bits of a register. No flags.
+    pub fn shift(&mut self, op: Shift, wide: bool, to: u8, a: u8, n: u8) {
+        let prefix = match op {
+            Shift::Shl => 0x66,
+            Shift::Sar => 0xf3,
+            Shift::Shr => 0xf2,
+            Shift::Ror => unreachable!("rotates have no such form"),
+        };
+        self.vex(prefix, M0F38, wide, 0xf7, to, n, R(a));
+    }
+
+    /// Rotates right by a constant. No flags.
+    pub fn rorx(&mut self, wide: bool, to: u8, a: Rm, n: u8) {
+        self.vex(0xf2, M0F3A, wide, 0xf0, to, 0, a);
+        self.b(n);
+    }
+
+    pub fn lzcnt(&mut self, wide: bool, to: u8, a: u8) {
+        self.op(0xf3, wide, M0F, 0xbd, to, R(a), false);
+    }
+
+    pub fn setcc(&mut self, cc: Cc, to: u8) {
+        self.op(NONE, false, M0F, 0x90 | cc as u8, 0, R(to), to > 3);
+    }
+
+    pub fn cmov(&mut self, cc: Cc, wide: bool, to: u8, from: u8) {
+        self.op(NONE, wide, M0F, 0x40 | cc as u8, to, R(from), false);
+    }
+
+    // Floating point. `double` chooses the format.
+
+    fn scalar(double: bool) -> u8 {
+        if double { 0xf2 } else { 0xf3 }
+    }
+
+    pub fn fp(&mut self, op: Fp, double: bool, to: u8, a: u8, b: u8) {
+        self.vex(Self::scalar(double), M0F, false, op as u8, to, a, R(b));
+    }
+
+    /// Rounds to a whole number: 0 to nearest, 1 down, 2 up, 3 towards zero.
+    pub fn round(&mut self, mode: u8, double: bool, to: u8, a: u8) {
+        self.vex(0x66, M0F3A, false, 0x0a | u8::from(double), to, a, R(a));
+        self.b(8 | mode);
+    }
+
+    pub fn ucomis(&mut self, double: bool, a: u8, b: u8) {
+        self.vex(if double { 0x66 } else { NONE }, M0F, false, 0x2e, a, 0, R(b));
+    }
+
+    /// From the other format to the one `double` says.
+    pub fn convert(&mut self, double: bool, to: u8, a: u8) {
+        self.vex(Self::scalar(!double), M0F, false, 0x5a, to, a, R(a));
+    }
+
+    /// `upper` gives the bits above the result.
+    pub fn cvt_from_int(&mut self, wide: bool, double: bool, to: u8, upper: u8, a: u8) {
+        self.vex(Self::scalar(double), M0F, wide, 0x2a, to, upper, R(a));
+    }
+
+    /// Towards zero. The most negative number if it does not fit.
+    pub fn cvt_to_int(&mut self, wide: bool, double: bool, to: u8, a: u8) {
+        self.vex(Self::scalar(double), M0F, wide, 0x2c, to, 0, R(a));
+    }
+
+    pub fn fzero(&mut self, to: u8) {
+        self.vex(NONE, M0F, false, 0x57, to, to, R(to));
+    }
+
+    /// The whole register.
+    pub fn fmov(&mut self, to: u8, from: u8) {
+        self.vex(NONE, M0F, false, 0x28, to, 0, R(from));
+    }
+
+    pub fn fload(&mut self, double: bool, to: u8, from: Mem) {
+        self.vex(Self::scalar(double), M0F, false, 0x10, to, 0, M(from));
+    }
+
+    pub fn fstore(&mut self, double: bool, to: Mem, from: u8) {
+        self.vex(Self::scalar(double), M0F, false, 0x11, from, 0, M(to));
+    }
+
+    /// The bits of a general-purpose register to a vector register.
+    pub fn mov_to_vector(&mut self, wide: bool, to: u8, from: u8) {
+        self.vex(0x66, M0F, wide, 0x6e, to, 0, R(from));
+    }
+
+    pub fn mov_from_vector(&mut self, wide: bool, to: u8, from: u8) {
+        self.vex(0x66, M0F, wide, 0x7e, from, 0, R(to));
+    }
+
+    /// Swaps the lowest two 32-bit words.
+    pub fn fswap(&mut self, to: u8, from: Rm) {
+        self.vex(0x66, M0F, false, 0x70, to, 0, from);
+        self.b(0xe1);
+    }
+
+    // Control flow. Targets are filled in with `patch`.
+
+    pub fn push(&mut self, r: u8) {
+        if r > 7 {
+            self.b(0x41);
+        }
+        self.b(0x50 | (r & 7));
+    }
+
+    pub fn push_imm(&mut self, x: i32) {
+        if x == i32::from(x as i8) {
+            self.b(0x6a);
+            self.b(x as u8);
+        } else {
+            self.b(0x68);
+            self.d(x);
+        }
+    }
+
+    pub fn pop(&mut self, r: u8) {
+        if r > 7 {
+            self.b(0x41);
+        }
+        self.b(0x58 | (r & 7));
+    }
+
+    pub fn ret(&mut self) {
+        self.b(0xc3);
+    }
+
+    pub fn jmp_rm(&mut self, to: Rm) {
+        self.op(NONE, false, NONE, 0xff, 4, to, false);
+    }
+
+    pub fn call_rm(&mut self, to: Rm) {
+        self.op(NONE, false, NONE, 0xff, 2, to, false);
+    }
+
+    /// Jumps to a place further on. Gives where its 32-bit distance is.
+    pub fn jcc(&mut self, cc: Cc) -> usize {
+        self.b(0x0f);
+        self.b(0x80 | cc as u8);
+        self.d(0);
+        self.here() - 4
+    }
+
+    pub fn jmp(&mut self) -> usize {
+        self.b(0xe9);
+        self.d(0);
+        self.here() - 4
+    }
+
+    /// Fills in a 32-bit distance.
+    pub fn patch(&mut self, at: usize, to: usize) {
+        let distance = (to as i64 - (at as i64 + 4)) as i32;
+        self.code[at..at + 4].copy_from_slice(&distance.to_le_bytes());
+    }
+
+    /// Jumps back to `to`, with a short jump if it is near.
+    pub fn back(&mut self, cc: Option<Cc>, to: usize) {
+        let near = to as i64 - (self.here() as i64 + 2);
+        if near >= -128 {
+            self.b(cc.map_or(0xeb, |cc| 0x70 | cc as u8));
+            self.b(near as u8);
+        } else {
+            let at = match cc {
+                Some(cc) => self.jcc(cc),
+                None => self.jmp(),
+            };
+            self.patch(at, to);
+        }
+    }
+
+    /// Jumps a little ahead, to where `land` gets the result.
+    pub fn skip(&mut self, cc: Option<Cc>) -> usize {
+        self.b(cc.map_or(0xeb, |cc| 0x70 | cc as u8));
+        self.b(0);
+        self.here()
+    }
+
+    pub fn land(&mut self, from: usize) {
+        let distance = self.here() - from;
+        assert!(distance < 128, "too far for a short jump");
+        self.code[from - 1] = distance as u8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter};
+
+    const Q: [&str; 16] =
+        ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+    const D: [&str; 16] = [
+        "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d",
+        "r15d",
+    ];
+    const W: [&str; 16] =
+        ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w"];
+    const B: [&str; 16] = [
+        "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b",
+        "r15b",
+    ];
+
+    /// The one instruction `f` assembles, as another project's disassembler sees it.
+    fn text(f: impl FnOnce(&mut Asm)) -> String {
+        let mut a = Asm::default();
+        f(&mut a);
+        let mut d = Decoder::with_ip(64, &a.code, 0, DecoderOptions::NONE);
+        let i = d.decode();
+        assert!(!i.is_invalid() && i.len() == a.code.len(), "{:x?}", a.code);
+        let mut out = String::new();
+        let mut f = IntelFormatter::new();
+        let o = f.options_mut();
+        o.set_space_after_operand_separator(false);
+        o.set_hex_prefix("0x");
+        o.set_hex_suffix("");
+        o.set_uppercase_hex(false);
+        o.set_branch_leading_zeros(false);
+        o.set_small_hex_numbers_in_decimal(false);
+        o.set_memory_size_options(iced_x86::MemorySizeOptions::Never);
+        o.set_rip_relative_addresses(true);
+        o.set_show_branch_size(false);
+        f.format(&i, &mut out);
+        out
+    }
+
+    fn mem(m: Mem) -> String {
+        let index = m.index.map_or(String::new(), |i| format!("+{}", Q[i as usize]));
+        let disp = match m.disp {
+            0 => String::new(),
+            d if d < 0 => format!("-{:#x}", -i64::from(d)),
+            d => format!("+{d:#x}"),
+        };
+        format!("[{}{index}{disp}]", Q[m.base as usize])
+    }
+
+    fn g(wide: bool, r: u8) -> &'static str {
+        if wide { Q[r as usize] } else { D[r as usize] }
+    }
+
+    /// Every pair of registers.
+    fn pairs(mut f: impl FnMut(u8, u8)) {
+        (0..16).for_each(|a| (0..16).for_each(|b| f(a, b)));
+    }
+
+    /// Every shape of memory operand, with a register.
+    fn mems(mut f: impl FnMut(u8, Mem)) {
+        for base in 0..16 {
+            for index in (0..16).map(Some).chain([None]).filter(|i| *i != Some(RSP)) {
+                for disp in [0, 1, -128, 127, 128, -129, i32::MIN, i32::MAX] {
+                    f((base * 7 + index.unwrap_or(0) * 3 + disp as u8 % 5) % 16, Mem { base, index, disp });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integers() {
+        for wide in [false, true] {
+            pairs(|a, b| {
+                let (x, y) = (g(wide, a), g(wide, b));
+                assert_eq!(text(|s| s.mov(wide, a, b)), format!("mov {x},{y}"));
+                for (op, name) in [Alu::Add, Alu::Or, Alu::And, Alu::Sub, Alu::Xor, Alu::Cmp]
+                    .into_iter()
+                    .zip(["add", "or", "and", "sub", "xor", "cmp"])
+                {
+                    assert_eq!(text(|s| s.alu(op, wide, a, b)), format!("{name} {x},{y}"));
+                    assert_eq!(text(|s| s.alu_imm(op, wide, R(a), 5)), format!("{name} {x},0x5"));
+                    assert_eq!(text(|s| s.alu_imm(op, wide, R(a), 0x1234)), format!("{name} {x},0x1234"));
+                }
+                assert_eq!(text(|s| s.test(wide, a, b)), format!("test {x},{y}"));
+                assert_eq!(text(|s| s.imul(wide, a, b)), format!("imul {x},{y}"));
+                let both = if a == b { x.to_owned() } else { format!("{x},{y}") };
+                assert_eq!(text(|s| s.imul_imm(wide, a, b, 0x55)), format!("imul {both},0x55"));
+                assert_eq!(text(|s| s.lzcnt(wide, a, b)), format!("lzcnt {x},{y}"));
+                assert_eq!(text(|s| s.rorx(wide, a, R(b), 7)), format!("rorx {x},{y},0x7"));
+                assert_eq!(text(|s| s.cmov(Cc::L, wide, a, b)), format!("cmovl {x},{y}"));
+                assert_eq!(text(|s| s.shift(Shift::Shl, wide, a, b, 9)), format!("shlx {x},{y},{}", g(wide, 9)));
+                assert_eq!(text(|s| s.shift(Shift::Shr, wide, a, b, 9)), format!("shrx {x},{y},{}", g(wide, 9)));
+                assert_eq!(text(|s| s.shift(Shift::Sar, wide, 9, b, a)), format!("sarx {},{y},{x}", g(wide, 9)));
+                assert_eq!(text(|s| s.mulx(wide, a, 11, b)), format!("mulx {x},{},{y}", g(wide, 11)));
+                let (b8, w16) = (B[b as usize], W[b as usize]);
+                assert_eq!(text(|s| s.load_extend(1, true, wide, a, R(b))), format!("movsx {x},{b8}"));
+                assert_eq!(text(|s| s.load_extend(2, true, wide, a, R(b))), format!("movsx {x},{w16}"));
+                assert_eq!(text(|s| s.load_extend(1, false, wide, a, R(b))), format!("movzx {},{b8}", g(false, a)));
+                assert_eq!(
+                    text(|s| s.load_extend(4, true, wide, a, R(b))),
+                    format!("movsxd {},{}", g(true, a), g(false, b))
+                );
+            });
+            for a in 0..16 {
+                let x = g(wide, a);
+                assert_eq!(text(|s| s.neg(wide, a)), format!("neg {x}"));
+                assert_eq!(text(|s| s.imul_high(wide, a)), format!("imul {x}"));
+                assert_eq!(text(|s| s.div(wide, false, a)), format!("div {x}"));
+                assert_eq!(text(|s| s.div(wide, true, a)), format!("idiv {x}"));
+                assert_eq!(text(|s| s.ror_cl(wide, a)), format!("ror {x},cl"));
+                assert_eq!(text(|s| s.shift_imm(Shift::Shl, wide, a, 3)), format!("shl {x},0x3"));
+                assert_eq!(text(|s| s.shift_imm(Shift::Shr, wide, a, 3)), format!("shr {x},0x3"));
+                assert_eq!(text(|s| s.shift_imm(Shift::Sar, wide, a, 3)), format!("sar {x},0x3"));
+                assert_eq!(text(|s| s.test_imm(wide, a, 1)), format!("test {},0x1", B[a as usize]));
+                assert_eq!(text(|s| s.test_imm(wide, a, 0x80)), format!("test {x},0x80"));
+                assert_eq!(text(|s| s.setcc(Cc::BE, a)), format!("setbe {}", B[a as usize]));
+                assert_eq!(text(|s| s.push(a)), format!("push {}", Q[a as usize]));
+                assert_eq!(text(|s| s.pop(a)), format!("pop {}", Q[a as usize]));
+                assert_eq!(text(|s| s.imm(a, 0x8000_0000)), format!("mov {},0x80000000", D[a as usize]));
+                assert_eq!(text(|s| s.imm(a, 1 << 40)), format!("mov {},0x10000000000", Q[a as usize]));
+                assert_eq!(text(|s| s.imm(a, u64::MAX)), format!("mov {},0xffffffffffffffff", Q[a as usize]));
+                assert_eq!(text(|s| s.imm(a, 0)), format!("xor {0},{0}", D[a as usize]));
+            }
+        }
+        assert_eq!(text(|s| s.cqo(false)), "cdq");
+        assert_eq!(text(|s| s.cqo(true)), "cqo");
+        assert_eq!(text(|s| s.ret()), "ret");
+    }
+
+    #[test]
+    fn memory() {
+        mems(|r, m| {
+            let at = mem(m);
+            let [q, d, w, b] = [Q, D, W, B].map(|n| n[r as usize]);
+            assert_eq!(text(|s| s.load(true, r, m)), format!("mov {q},{at}"));
+            assert_eq!(text(|s| s.load(false, r, m)), format!("mov {d},{at}"));
+            for (bytes, name) in [(8, q), (4, d), (2, w), (1, b)] {
+                assert_eq!(text(|s| s.store(bytes, m, r)), format!("mov {at},{name}"));
+                assert_eq!(text(|s| s.store_imm(bytes, m, 0x12)), format!("mov {at},0x12"));
+                if bytes > 1 {
+                    assert_eq!(text(|s| s.movbe(bytes, false, r, m)), format!("movbe {name},{at}"));
+                    assert_eq!(text(|s| s.movbe(bytes, true, r, m)), format!("movbe {at},{name}"));
+                }
+            }
+            assert_eq!(text(|s| s.load_extend(1, false, true, r, M(m))), format!("movzx {d},{at}"));
+            assert_eq!(text(|s| s.load_extend(2, false, true, r, M(m))), format!("movzx {d},{at}"));
+            assert_eq!(text(|s| s.load_extend(1, true, true, r, M(m))), format!("movsx {q},{at}"));
+            assert_eq!(text(|s| s.load_extend(2, true, false, r, M(m))), format!("movsx {d},{at}"));
+            assert_eq!(text(|s| s.load_extend(4, true, true, r, M(m))), format!("movsxd {q},{at}"));
+            assert_eq!(text(|s| s.alu_rm(Alu::Add, true, r, M(m))), format!("add {q},{at}"));
+            assert_eq!(text(|s| s.alu_imm(Alu::Cmp, true, M(m), 3)), format!("cmp {at},0x3"));
+            assert_eq!(text(|s| s.cmp_byte(m, 0)), format!("cmp {at},0x0"));
+            assert_eq!(text(|s| s.lea(true, r, m)), format!("lea {q},{at}"));
+            assert_eq!(text(|s| s.lea(false, r, m)), format!("lea {d},{at}"));
+            assert_eq!(text(|s| s.rorx(true, r, M(m), 32)), format!("rorx {q},{at},0x20"));
+            assert_eq!(text(|s| s.jmp_rm(M(m))), format!("jmp {at}"));
+            assert_eq!(text(|s| s.call_rm(M(m))), format!("call {at}"));
+            assert_eq!(text(|s| s.fload(false, r, m)), format!("vmovss xmm{r},{at}"));
+            assert_eq!(text(|s| s.fload(true, r, m)), format!("vmovsd xmm{r},{at}"));
+            assert_eq!(text(|s| s.fstore(false, m, r)), format!("vmovss {at},xmm{r}"));
+            assert_eq!(text(|s| s.fstore(true, m, r)), format!("vmovsd {at},xmm{r}"));
+        });
+    }
+
+    #[test]
+    fn floats() {
+        pairs(|a, b| {
+            for (op, name) in [Fp::Add, Fp::Mul, Fp::Sub, Fp::Div, Fp::Sqrt]
+                .into_iter()
+                .zip(["vadds", "vmuls", "vsubs", "vdivs", "vsqrts"])
+            {
+                assert_eq!(text(|s| s.fp(op, false, a, 9, b)), format!("{name}s xmm{a},xmm9,xmm{b}"));
+                assert_eq!(text(|s| s.fp(op, true, 9, a, b)), format!("{name}d xmm9,xmm{a},xmm{b}"));
+            }
+            assert_eq!(text(|s| s.round(3, false, a, b)), format!("vroundss xmm{a},xmm{b},xmm{b},0xb"));
+            assert_eq!(text(|s| s.round(0, true, a, b)), format!("vroundsd xmm{a},xmm{b},xmm{b},0x8"));
+            assert_eq!(text(|s| s.ucomis(false, a, b)), format!("vucomiss xmm{a},xmm{b}"));
+            assert_eq!(text(|s| s.ucomis(true, a, b)), format!("vucomisd xmm{a},xmm{b}"));
+            assert_eq!(text(|s| s.convert(true, a, b)), format!("vcvtss2sd xmm{a},xmm{b},xmm{b}"));
+            assert_eq!(text(|s| s.convert(false, a, b)), format!("vcvtsd2ss xmm{a},xmm{b},xmm{b}"));
+            assert_eq!(text(|s| s.fmov(a, b)), format!("vmovaps xmm{a},xmm{b}"));
+            assert_eq!(text(|s| s.fswap(a, R(b))), format!("vpshufd xmm{a},xmm{b},0xe1"));
+            for wide in [false, true] {
+                let (x, y) = (g(wide, a), g(wide, b));
+                assert_eq!(text(|s| s.cvt_from_int(wide, false, a, 15, b)), format!("vcvtsi2ss xmm{a},xmm15,{y}"));
+                assert_eq!(text(|s| s.cvt_from_int(wide, true, a, 15, b)), format!("vcvtsi2sd xmm{a},xmm15,{y}"));
+                assert_eq!(text(|s| s.cvt_to_int(wide, false, a, b)), format!("vcvttss2si {x},xmm{b}"));
+                assert_eq!(text(|s| s.cvt_to_int(wide, true, a, b)), format!("vcvttsd2si {x},xmm{b}"));
+                let name = if wide { "vmovq" } else { "vmovd" };
+                assert_eq!(text(|s| s.mov_to_vector(wide, a, b)), format!("{name} xmm{a},{y}"));
+                assert_eq!(text(|s| s.mov_from_vector(wide, a, b)), format!("{name} {x},xmm{b}"));
+            }
+        });
+        assert_eq!(text(|s| s.fzero(15)), "vxorps xmm15,xmm15,xmm15");
+    }
+
+    #[test]
+    fn jumps() {
+        use Cc::*;
+        let names = ["o", "no", "b", "ae", "e", "ne", "be", "a", "p", "np", "l", "ge", "le", "g"];
+        for (cc, name) in [O, NO, B, AE, E, NE, BE, A, P, NP, L, GE, LE, G].into_iter().zip(names) {
+            let far = text(|s| {
+                let at = s.jcc(cc);
+                s.patch(at, 0x1000);
+            });
+            assert_eq!(far, format!("j{name} 0x1000"));
+            assert_eq!(cc as u8 ^ 1, cc.not() as u8);
+        }
+        assert_eq!(text(|s| s.back(None, 0)), "jmp 0x0");
+        assert_eq!(text(|s| s.push_imm(127)), "push 0x7f");
+        assert_eq!(text(|s| s.push_imm(128)), "push 0x80");
+        assert_eq!(text(|s| s.back(Some(NE), 0)), "jne 0x0");
+        let mut a = Asm::default();
+        a.code.resize(200, 0x90);
+        a.back(Some(G), 0);
+        assert_eq!(a.code[200..], [0x0f, 0x8f, 0x32, 0xff, 0xff, 0xff]);
+    }
+}

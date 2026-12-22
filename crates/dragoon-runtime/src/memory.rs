@@ -18,6 +18,11 @@ impl Memory {
         Self { start: start.cast(), size, used: 0 }
     }
 
+    /// Where the next [`Self::add`] will put its code.
+    pub fn next(&self) -> usize {
+        self.start as usize + self.used
+    }
+
     /// Copies `code` in and gives its address. For code from elsewhere, or to move what follows.
     pub fn add(&mut self, code: &[u8]) -> *const u8 {
         assert!(self.used + code.len() <= self.size, "out of code memory");

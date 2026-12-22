@@ -1,0 +1,235 @@
+//! What compiled regions, the emulator and Dragoon's backends share.
+//!
+//! A compiled region is code that works on the emulator's state structure. It either jumps to the region that comes next,
+//! if the emulator's [`Links`] have it, or leaves through one of its exits. Exits are plain data.
+
+// Generated code is called through raw pointers.
+#![allow(unsafe_code)]
+
+mod memory;
+
+use dragoon_ir::ir::{Access, Assumption, Leave};
+use dragoon_ir::{Function, Guest};
+pub use memory::Memory;
+use std::any::Any;
+use std::mem::MaybeUninit;
+use std::time::Duration;
+
+/// Where the emulator keeps things, as byte offsets from its state structure. Guest registers and the dirty and
+/// protection tables have theirs in [`Guest`].
+#[derive(Clone, Debug)]
+pub struct Layout {
+    /// The cycle counter, 64 bits. It stays below 2^63.
+    pub cycles: i32,
+    /// The deadline, 64 bits. It is below 2^63 as well: "never" is the highest such number.
+    pub deadline: i32,
+    /// The guest pc, 64 bits. Compiled code writes it only if it had to be computed.
+    pub pc: i32,
+    /// Where the guest goes after `pc`, 64 bits, or [`NO_NEXT`]. Written like the pc.
+    pub next: i32,
+    /// For each memory space, a pointer to its bytes.
+    pub bases: Vec<i32>,
+    /// How regions find each other, if they may.
+    pub links: Option<Links>,
+}
+
+/// A table of [`Link`]s that regions look the next pc up in. A pc has one place: `(pc >> shift) % 2^bits`.
+///
+/// The emulator fills it. Whatever is in it may run at any time, so an entry must go before its region stops being valid:
+/// when its code changes or one of its assumptions no longer holds.
+#[derive(Clone, Copy, Debug)]
+pub struct Links {
+    /// Offset in the state structure of a pointer to the table.
+    pub table: i32,
+    /// The number of entries, as a power of two.
+    pub bits: u8,
+    /// Low pc bits that are always zero.
+    pub shift: u8,
+}
+
+impl Links {
+    /// Where `pc` belongs.
+    pub fn index(&self, pc: u64) -> usize {
+        (pc >> self.shift) as usize & ((1 << self.bits) - 1)
+    }
+}
+
+/// An entry of the table. A `pc` that never occurs marks it empty.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Link {
+    /// The guest pc.
+    pub pc: u64,
+    /// [`Region::address`].
+    pub code: usize,
+}
+
+/// In [`Layout::next`]: the guest simply continues after the instruction at the pc.
+pub const NO_NEXT: u64 = u64::MAX;
+
+/// What a slow load gives back to compiled code.
+#[repr(C)]
+#[derive(Debug)]
+pub struct Loaded {
+    /// The raw value, zero-extended.
+    pub value: u64,
+    /// Nonzero to leave the region.
+    pub leave: u64,
+}
+
+/// The emulator's functions. Each gets its state structure and the exit. It must call [`Exit::apply`] first, which makes
+/// the state exact, and may then do what `docs/ir.md` allows. Unless it leaves the region, it must call [`Exit::resume`]
+/// last.
+#[derive(Clone, Debug)]
+pub struct Handlers {
+    /// A load that missed the fast path: `(state, exit, address)`.
+    pub load: unsafe extern "C" fn(*mut u8, *const Exit, u64) -> Loaded,
+    /// A store that missed the fast path: `(state, exit, address, value)`. Nonzero to leave the region.
+    pub store: unsafe extern "C" fn(*mut u8, *const Exit, u64, u64) -> u64,
+    /// The guest's helpers, in order: `(state, exit, arguments)`.
+    pub helpers: Vec<unsafe extern "C" fn(*mut u8, *const Exit, u64, u64, u64, u64) -> u64>,
+}
+
+/// Why compiled code may leave at a point.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Why {
+    /// The region ended.
+    Left(Leave),
+    /// The deadline has passed.
+    Deadline,
+    /// A guard failed.
+    Guard,
+    /// A memory access took the slow path.
+    Slow(Access),
+    /// A helper call. The region never leaves here.
+    Call,
+}
+
+/// How a region was left, or may be.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Exit {
+    /// The reason.
+    pub why: Why,
+    /// The pc, unless compiled code wrote it.
+    pub pc: Option<u64>,
+    /// What follows the pc, unless compiled code wrote it.
+    pub next: Option<u64>,
+    /// Cycles not yet in the counter.
+    pub cycles: u32,
+}
+
+impl Exit {
+    /// Completes the state after compiled code has written the registers and the counter.
+    ///
+    /// # Safety
+    /// `state` must be the structure `layout` describes.
+    pub unsafe fn apply(&self, state: *mut u8, layout: &Layout) {
+        let at = |offset: i32| unsafe { &mut *state.offset(offset as isize).cast::<u64>() };
+        if let Some(pc) = self.pc {
+            *at(layout.pc) = pc;
+        }
+        if let Some(next) = self.next {
+            *at(layout.next) = next;
+        }
+        *at(layout.cycles) += u64::from(self.cycles);
+    }
+
+    /// Takes back the cycles that compiled code will add itself.
+    ///
+    /// # Safety
+    /// As for [`Self::apply`].
+    pub unsafe fn resume(&self, state: *mut u8, layout: &Layout) {
+        unsafe { *state.offset(layout.cycles as isize).cast::<u64>() -= u64::from(self.cycles) };
+    }
+}
+
+/// Everything about the emulator that compiled code depends on.
+#[derive(Clone, Debug)]
+pub struct Setup {
+    /// The guest.
+    pub guest: Guest,
+    /// Where its state is.
+    pub layout: Layout,
+    /// The emulator's functions.
+    pub handlers: Handlers,
+}
+
+/// What one compile cost and produced.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Cost {
+    /// Choosing instructions.
+    pub lower: Duration,
+    /// Everything after that, allocating registers included.
+    pub codegen: Duration,
+    /// Of that, allocating registers, if the backend can tell.
+    pub registers: Duration,
+    /// The backend's own instructions.
+    pub insts: usize,
+    /// Machine code size.
+    pub bytes: usize,
+    /// Size of the exit tables.
+    pub tables: usize,
+}
+
+impl std::ops::AddAssign for Cost {
+    fn add_assign(&mut self, o: Self) {
+        self.lower += o.lower;
+        self.codegen += o.codegen;
+        self.registers += o.registers;
+        self.insts += o.insts;
+        self.bytes += o.bytes;
+        self.tables += o.tables;
+    }
+}
+
+/// A compiled region.
+#[derive(Debug)]
+pub struct Region {
+    /// Where the code starts, for [`Link`]s and profilers.
+    pub address: usize,
+    /// What must hold whenever the region is entered.
+    pub assumptions: Vec<Assumption>,
+    /// What it cost.
+    pub cost: Cost,
+    /// The exit tables. Compiled code points into them.
+    pub tables: Box<dyn Any + Send + Sync>,
+}
+
+/// The way into compiled code. Regions use a calling convention of their backend's, which Rust does not know.
+///
+/// Its function gets the state, the region's code and room for an exit. It returns 0 if the state is exact and the exit
+/// written. Otherwise the result points to the exit, which still has to be applied unless the lowest bit is set.
+#[derive(Clone, Copy, Debug)]
+pub struct Entry(pub unsafe extern "C" fn(*mut u8, usize, *mut MaybeUninit<Exit>) -> usize);
+
+impl Entry {
+    /// Runs a region, and those it links to. The state is exact afterwards. Tells why it came back, which may be another
+    /// region's doing.
+    ///
+    /// # Safety
+    /// `state` must be the structure the region was compiled for, with its pc at the region's entry. The [`Memory`] this
+    /// belongs to and all regions in it must still exist.
+    pub unsafe fn run(self, region: &Region, state: *mut u8, layout: &Layout) -> Why {
+        let mut exit = MaybeUninit::uninit();
+        match unsafe { (self.0)(state, region.address, &raw mut exit) } {
+            0 => unsafe { exit.assume_init_ref().why },
+            at => {
+                // A slow path has already applied its exit, and may have changed the state since.
+                let exit = unsafe { &*((at & !1) as *const Exit) };
+                if at & 1 == 0 {
+                    unsafe { exit.apply(state, layout) };
+                }
+                exit.why
+            }
+        }
+    }
+}
+
+/// A compiler for one [`Setup`]. Reuse it: it keeps its working memory.
+pub trait Backend {
+    /// The way into regions in `memory`. Call this once for each memory, before compiling into it.
+    fn entry(&mut self, memory: &mut Memory) -> Entry;
+
+    /// Compiles `f` into `memory`.
+    fn compile(&mut self, f: &Function, memory: &mut Memory) -> Region;
+}

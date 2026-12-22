@@ -1,0 +1,294 @@
+//! Leaving compiled code, for whatever reason.
+//!
+//! A region has almost no code for its exits. Whatever cannot go on jumps to the region's end, where about five bytes per
+//! exit push its number. They all go on to one stub, which saves every register and calls [`slow`]. That reads from the
+//! exit's table where every guest register is, makes the state exact, and does what the exit is for.
+//!
+//! A call would be the obvious way to tell exits apart. But the processor predicts returns by counting calls, so calls
+//! that never return made it mispredict two or three returns per exit, which cost more than everything else here.
+
+use crate::asm::*;
+use dragoon_ir::Type;
+use dragoon_ir::ir::{Access, Leave};
+use dragoon_runtime::{Entry, Exit, Memory, NO_NEXT, Setup, Why};
+use std::mem::{MaybeUninit, offset_of};
+use std::sync::Arc;
+
+/// Holds the state structure's address plus [`STATE_BIAS`].
+pub(crate) const STATE: u8 = RBP;
+/// So that the first 256 bytes of the state are within reach of a one-byte displacement.
+pub(crate) const STATE_BIAS: i32 = 128;
+/// Holds the pointer to the first memory space.
+pub(crate) const RAM: u8 = RBX;
+/// Holds the cycle counter minus the deadline.
+pub(crate) const COUNT: u8 = R15;
+/// Free for any one instruction, and for moves between them. So is its vector counterpart.
+pub(crate) const TEMP: u8 = R11;
+pub(crate) const FTEMP: u8 = 15;
+
+/// Stack space for spilled registers that every region has without asking. One that needs more makes room itself.
+pub(crate) const FRAME: i32 = 512;
+/// What compiled code keeps for whoever called it. An even number leaves the stack aligned.
+const SAVED: [u8; 6] = [RBP, RBX, R12, R13, R14, R15];
+
+/// Where a value is at an exit: a general-purpose register, a vector register, a spill slot or one of the region's
+/// constants.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Place(pub u16);
+
+impl Place {
+    pub const NONE: Self = Self(u16::MAX);
+    const CONST: u16 = 0x8000;
+
+    pub fn int(r: u8) -> Self {
+        Self(r.into())
+    }
+    pub fn float(r: u8) -> Self {
+        Self(16 + u16::from(r))
+    }
+    pub fn slot(i: usize) -> Self {
+        assert!(i < 0x7000, "too many spilled registers");
+        Self(32 + i as u16)
+    }
+    pub fn constant(i: usize) -> Self {
+        assert!(i < 0x7fff, "too many constants");
+        Self(Self::CONST | i as u16)
+    }
+}
+
+/// What an exit is for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Kind {
+    Jump,
+    /// And where the guest is expected to return to.
+    Call(Place),
+    Return,
+    Stop(u32),
+    Deadline,
+    Guard,
+    Load {
+        acc: Access,
+        to: Type,
+        base: Place,
+        offset: i32,
+        result: Place,
+    },
+    Store {
+        acc: Access,
+        base: Place,
+        offset: i32,
+        value: Place,
+    },
+    /// Arguments follow the exit's registers in its map.
+    Helper {
+        helper: u16,
+        n: u8,
+        ret: Option<(Type, Place)>,
+    },
+}
+
+/// One exit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cold {
+    pub kind: Kind,
+    /// Its registers in [`Tables::map`].
+    pub map: u32,
+    pub n: u16,
+    pub pc: Place,
+    /// [`Place::NONE`] if the guest simply continues after the pc.
+    pub next: Place,
+    pub cycles: u32,
+    /// Where to continue, from the start of the region.
+    pub resume: u32,
+}
+
+/// Everything a region's exits need.
+#[derive(Debug)]
+pub(crate) struct Tables {
+    pub setup: Arc<Setup>,
+    pub cold: Vec<Cold>,
+    /// Guest registers and where they are.
+    pub map: Vec<(u16, Place)>,
+    pub constants: Vec<u64>,
+    /// Where the region starts.
+    pub code: usize,
+    /// Stack space beyond [`FRAME`].
+    pub extra: i32,
+}
+
+impl Tables {
+    /// Memory used, in bytes.
+    pub fn size(&self) -> usize {
+        size_of_val(self) + size_of_val(&*self.cold) + size_of_val(&*self.map) + size_of_val(&*self.constants)
+    }
+}
+
+/// What the stub leaves on the stack.
+#[repr(C)]
+struct Frame {
+    int: [u64; 16],
+    float: [u64; 16],
+    /// Leaves the stack aligned.
+    _pad: u64,
+    /// Which exit it is. The exit has pushed this.
+    exit: usize,
+}
+
+impl Frame {
+    /// # Safety
+    /// This must be the frame of an exit of the region `t` belongs to.
+    unsafe fn get(&self, t: &Tables, Place(p): Place) -> u64 {
+        match p {
+            0..16 => self.int[p as usize],
+            16..32 => self.float[p as usize - 16],
+            Place::CONST.. => t.constants[(p & !Place::CONST) as usize],
+            _ => unsafe { *(&raw const *self).add(1).cast::<u64>().add(p as usize - 32) },
+        }
+    }
+
+    fn set(&mut self, Place(p): Place, x: u64) {
+        if p < 16 { self.int[p as usize] = x } else { self.float[p as usize - 16] = x }
+    }
+}
+
+/// Does what an exit is for. Gives the address where the region goes on, or 0. The region's tables are in [`TEMP`].
+unsafe extern "C" fn slow(frame: *mut Frame) -> usize {
+    let f = unsafe { &mut *frame };
+    let t = unsafe { &*(f.int[TEMP as usize] as *const Tables) };
+    let Setup { guest, layout, handlers } = &*t.setup;
+    let c = &t.cold[f.exit];
+    let state = (f.int[STATE as usize] as *mut u8).wrapping_offset(-(STATE_BIAS as isize));
+    let at = |offset: i32| unsafe { state.offset(offset as isize) };
+    let get = |p| unsafe { f.get(t, p) };
+
+    for &(r, p) in &t.map[c.map as usize..][..c.n as usize] {
+        let d = &guest.regs[r as usize];
+        let (to, x) = (at(d.offset as i32), get(p));
+        match d.ty {
+            Type::I64 => unsafe { *to.cast() = x },
+            Type::I32 => unsafe { *to.cast() = x as u32 },
+            Type::I1 => unsafe { *to = x as u8 },
+        }
+    }
+    let (cycles, deadline) = (at(layout.cycles).cast::<u64>(), at(layout.deadline).cast::<u64>());
+    unsafe { *cycles = f.int[COUNT as usize].wrapping_add(*deadline) };
+    let why = match c.kind {
+        Kind::Jump => Why::Left(Leave::Jump),
+        Kind::Call(p) => Why::Left(Leave::Call(get(p))),
+        Kind::Return => Why::Left(Leave::Return),
+        Kind::Stop(n) => Why::Left(Leave::Stop(n)),
+        Kind::Deadline => Why::Deadline,
+        Kind::Guard => Why::Guard,
+        Kind::Load { acc, .. } | Kind::Store { acc, .. } => Why::Slow(acc),
+        Kind::Helper { .. } => Why::Call,
+    };
+    let next = if c.next == Place::NONE { NO_NEXT } else { get(c.next) };
+    // The stack as `entry` left it, where the pointer to the caller's exit is. Writing that one directly matters: a copy
+    // would read several fields at once right after they were written one by one, which stalls.
+    let stack = unsafe { frame.add(1).cast::<u8>().offset(t.extra as isize) };
+    let exit = unsafe { &mut *stack.offset(FRAME as isize).cast::<*mut Exit>().read() };
+    exit.why = why;
+    exit.pc = Some(get(c.pc));
+    exit.next = Some(next);
+    exit.cycles = c.cycles;
+    let exit = &*exit;
+
+    let address = |acc: Access, base, offset: i32| {
+        guest.spaces[acc.space.0 as usize].addr.cut(get(base).wrapping_add(offset as u64))
+    };
+    // The result, if the region goes on.
+    let result = match c.kind {
+        Kind::Load { acc, to, base, offset, result } => {
+            let r = unsafe { (handlers.load)(state, exit, address(acc, base, offset)) };
+            let shift = 64 - u32::from(acc.bytes) * 8;
+            let x = r.value << shift;
+            let x = if acc.signed { ((x as i64) >> shift) as u64 } else { x >> shift };
+            (r.leave == 0).then_some(Some((result, to.cut(x))))
+        }
+        Kind::Store { acc, base, offset, value } => {
+            let x = get(value) & (u64::MAX >> (64 - u32::from(acc.bytes) * 8));
+            let leave = unsafe { (handlers.store)(state, exit, address(acc, base, offset), x) };
+            (leave == 0).then_some(None)
+        }
+        Kind::Helper { helper, n, ret } => {
+            let mut args = [0; 4];
+            for (a, (_, p)) in args.iter_mut().zip(&t.map[c.map as usize + c.n as usize..][..n as usize]) {
+                *a = get(*p);
+            }
+            let [a, b, c, d] = args;
+            let r = unsafe { (handlers.helpers[helper as usize])(state, exit, a, b, c, d) };
+            Some(ret.map(|(ty, p)| (p, ty.cut(r))))
+        }
+        _ => {
+            unsafe { exit.apply(state, layout) };
+            None
+        }
+    };
+    match result {
+        Some(result) => {
+            if let Some((p, x)) = result {
+                f.set(p, x);
+            }
+            // The handler may have moved either.
+            f.int[COUNT as usize] = unsafe { (*cycles).wrapping_sub(*deadline) };
+            t.code + c.resume as usize
+        }
+        None => {
+            f.int[RSP as usize] = stack as u64;
+            0
+        }
+    }
+}
+
+/// The way in, and the stub that regions leave through. Gives the entry and the stub's address.
+pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, usize) {
+    let mut a = Asm::default();
+    let state = |offset| Mem { base: RDI, index: None, disp: offset };
+    SAVED.iter().for_each(|&r| a.push(r));
+    a.push(RDX);
+    a.alu_imm(Alu::Sub, true, Rm::R(RSP), FRAME);
+    if let Some(&offset) = s.layout.bases.first() {
+        a.imm(TEMP, bias as u64);
+        a.load(true, RAM, state(offset));
+        a.alu(Alu::Add, true, RAM, TEMP);
+    }
+    a.load(true, COUNT, state(s.layout.cycles));
+    a.alu_rm(Alu::Sub, true, COUNT, Rm::M(state(s.layout.deadline)));
+    a.lea(true, STATE, state(STATE_BIAS));
+    a.jmp_rm(Rm::R(RSI));
+
+    a.code.resize(a.code.len().next_multiple_of(32), 0xcc);
+    let stub = a.here();
+    // The exit's number is already there.
+    let frame = |offset: usize| Mem { base: RSP, index: None, disp: offset as i32 };
+    let int = |r: u8| frame(offset_of!(Frame, int) + r as usize * 8);
+    let float = |r: u8| frame(offset_of!(Frame, float) + r as usize * 8);
+    let size = offset_of!(Frame, exit) as i32;
+    a.alu_imm(Alu::Sub, true, Rm::R(RSP), size);
+    (0..16).filter(|&r| r != RSP).for_each(|r| a.store(8, int(r), r));
+    (0..FTEMP).for_each(|r| a.fstore(true, float(r), r));
+    a.mov(true, RDI, RSP);
+    a.imm(RAX, slow as *const () as u64);
+    a.call_rm(Rm::R(RAX));
+    a.test(true, RAX, RAX);
+    let leave = a.jcc(Cc::E);
+    a.mov(true, TEMP, RAX);
+    (0..FTEMP).for_each(|r| a.fload(true, r, float(r)));
+    (0..16).filter(|&r| r != RSP && r != TEMP).for_each(|r| a.load(true, r, int(r)));
+    a.lea(true, RSP, frame(size as usize + 8));
+    a.jmp_rm(Rm::R(TEMP));
+    let here = a.here();
+    a.patch(leave, here);
+    a.load(true, RSP, int(RSP));
+    a.alu_imm(Alu::Add, true, Rm::R(RSP), FRAME + 8);
+    SAVED.iter().rev().for_each(|&r| a.pop(r));
+    a.imm(RAX, 0);
+    a.ret();
+
+    let at = memory.add(&a.code);
+    // What the code above does with its arguments is what `Entry` says.
+    let entry = unsafe {
+        std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut u8, usize, *mut MaybeUninit<Exit>) -> usize>(at)
+    };
+    (Entry(entry), at as usize + stub)
+}
