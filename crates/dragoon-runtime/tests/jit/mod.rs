@@ -318,8 +318,9 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>, patch: bool) {
         let v = b.iconst(Type::I32, 77);
         b.write(Reg(3), v);
         b.leave(MADE);
-        let target = r.compile(&b.finish());
-        let place = |i: usize| if i == 3 { 0 } else { target.address };
+        let made = r.compile(&b.finish());
+        let target = made.entries[0].1;
+        let place = |i: usize| if i == 3 { 0 } else { target };
         let pc = |i: usize| start + i as u64 * 4;
         for i in 0..16 {
             unsafe {
@@ -327,7 +328,7 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>, patch: bool) {
                     Links::Direct(d) => {
                         assert_eq!(d.index(pc(i)), Some(i));
                         // What lies around the table looks like links, but is none.
-                        (places[0], places[17]) = (target.address as u64, target.address as u64);
+                        (places[0], places[17]) = (target as u64, target as u64);
                         places[i + 1] = place(i) as u64;
                         r.state.links = places.as_mut_ptr().add(1);
                     }
@@ -340,7 +341,7 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>, patch: bool) {
         }
         let mut linker = Linker::default();
         // The first ones are there before any jump, the others come later.
-        (0..6).filter(|&i| i != 3).for_each(|i| unsafe { linker.link(pc(i), Some(target.address)) });
+        (0..6).filter(|&i| i != 3).for_each(|i| unsafe { linker.link(pc(i), Some(target)) });
         let near = (0..70).map(|i| (start + i).wrapping_sub(3));
         let far = [1 << 6, 1 << 31, 1 << 32, 1 << 33, 1 << 63].map(|x| start ^ x);
         for to in near.chain(far) {
@@ -378,12 +379,12 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>, patch: bool) {
                 check(false, "not yet linked");
                 unsafe { linker.add(&region) };
                 check(linked && place < Some(6), "added");
-                unsafe { linker.link(to, Some(target.address)) };
+                unsafe { linker.link(to, Some(target)) };
                 check(true, "linked");
                 unsafe { linker.link(to, None) };
                 check(false, "unlinked");
                 linker.forget(&region);
-                unsafe { linker.link(to, Some(target.address)) };
+                unsafe { linker.link(to, Some(target)) };
                 check(false, "forgotten");
                 if !linked || place >= Some(6) {
                     unsafe { linker.link(to, None) };

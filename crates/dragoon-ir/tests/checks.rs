@@ -47,6 +47,7 @@ fn guest(guarded: bool) -> Guest {
         offset_mask: SIZE[i] - 1,
         storage: Storage::Bytes,
         unaligned: i == OPEN,
+        margin: false,
         guarded: guarded && i == 1,
         dirty: table(TABLES[i].0),
         protect: table(TABLES[i].1),

@@ -211,6 +211,15 @@ impl<'g> Builder<'g> {
 
     /// `a op b`.
     pub fn bin(&mut self, op: Bin, a: Value, b: Value) -> Value {
+        // Decoders write these without thinking, for example to compare something with 0.
+        if let Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::ShrS | Bin::ShrU | Bin::Rotr = op
+            && self.constant(b) == Some(0)
+        {
+            return a;
+        }
+        if let (Bin::Add | Bin::Or | Bin::Xor, Some(0)) = (op, self.constant(a)) {
+            return b;
+        }
         let ty = self.ty(a);
         self.push(Op::Bin(op, a, b), Some(ty))
     }

@@ -25,7 +25,7 @@ macro_rules! layout {
 fn the_header_matches() {
     let (rust, c) = layout! {
         dragoon_layout = Offsets { cycles deadline pc next stop table memory }
-        dragoon_options = Options { layout user fetch memory threads }
+        dragoon_options = Options { layout user fetch memory threads margin }
         dragoon_event = Happened { kind reason }
         dragoon_stats = Stats {
             regions instructions code tables wasted changed context flushes nanoseconds longest entered waiting
@@ -96,14 +96,130 @@ unsafe extern "C" fn double(user: *mut c_void, s: *mut u8, pc: u64) -> u64 {
     s.lr.into()
 }
 
+const LAYOUT: Offsets = Offsets {
+    cycles: offset_of!(State, cycles) as i32,
+    deadline: offset_of!(State, deadline) as i32,
+    pc: offset_of!(State, pc) as i32,
+    next: offset_of!(State, next) as i32,
+    stop: offset_of!(State, stop) as i32,
+    table: offset_of!(State, table) as i32,
+    memory: offset_of!(State, memory) as i32,
+};
+
+const REGISTERS: Registers = Registers {
+    gpr: offset_of!(State, gpr) as u32,
+    fpr: offset_of!(State, fpr) as u32,
+    cr: offset_of!(State, cr) as u32,
+    lr: offset_of!(State, lr) as u32,
+    ctr: offset_of!(State, ctr) as u32,
+    ca: offset_of!(State, ca) as u32,
+    gqr: offset_of!(State, gqr) as u32,
+    reserve: offset_of!(State, reserve) as u32,
+    reserved: offset_of!(State, reserved) as u32,
+};
+
+const MARGIN: usize = 64 << 10;
+
+/// All 4 GiB. The 64 KiB before and after them are the same as those at the other end.
+struct Memory(*mut c_void);
+
+impl Memory {
+    fn new() -> Self {
+        let (size, flags) = (4 << 30, libc::PROT_READ | libc::PROT_WRITE);
+        unsafe {
+            let file = libc::memfd_create(c"guest".as_ptr(), 0);
+            assert!(file >= 0 && libc::ftruncate(file, size as i64) == 0);
+            let kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+            let all = libc::mmap(std::ptr::null_mut(), size + 2 * MARGIN, libc::PROT_NONE, kind, -1, 0);
+            assert_ne!(all, libc::MAP_FAILED);
+            for (at, from, bytes) in [(0, size - MARGIN, MARGIN), (MARGIN, 0, size), (size + MARGIN, 0, MARGIN)] {
+                let kind = libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_NORESERVE;
+                let there = libc::mmap(all.byte_add(at), bytes, flags, kind, file, from as i64);
+                assert_ne!(there, libc::MAP_FAILED);
+            }
+            libc::close(file);
+            Self(all.byte_add(MARGIN))
+        }
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.0.byte_sub(MARGIN), (4 << 30) + 2 * MARGIN) };
+    }
+}
+
+/// Addresses go round, with a margin and without one.
+#[test]
+fn addresses_go_round() {
+    // Loads and stores of r5 or f5 with an offset from r4, and how many bytes they have.
+    let kinds = [
+        (32u32, 4usize),
+        (40u32, 2usize),
+        (34u32, 1usize),
+        (50u32, 8usize),
+        (36u32, 4usize),
+        (44u32, 2usize),
+        (38u32, 1usize),
+        (54u32, 8usize),
+        // With an update of r4.
+        (33u32, 4usize),
+    ];
+    let bases = [0u32, 8, 0x7ff0, 0x8000, 0x1234_5678, 0xffff_7ff0, 0xffff_8000, 0xffff_fff8];
+    for margin in [false, true] {
+        let space = Memory::new();
+        let memory = space.0.cast::<u8>();
+        let options = Options { layout: LAYOUT, user: space.0, fetch, memory: 32 << 20, threads: 0, margin };
+        let mut s = unsafe { std::mem::zeroed::<State>() };
+        (s.next, s.deadline, s.reserve, s.memory) = (u64::MAX, 1 << 40, 1, memory);
+        let made = unsafe { dragoon_ppc_new(&options, &REGISTERS, &[estimate; 2]) };
+        s.table = dragoon_table(unsafe { &*made });
+        // Nothing else is there.
+        let mut pc = 0xa000u32;
+        for (op, bytes) in kinds {
+            for base in bases {
+                for offset in [-32768i32, -16, -8, 0, 8, 16, 32760] {
+                    let address = base.wrapping_add_signed(offset);
+                    let at = |i: usize| unsafe { memory.add(address.wrapping_add(i as u32) as usize) };
+                    let store = matches!(op, 36 | 38 | 44 | 54);
+                    let value = 0x1122_3344_5566_7788u64.rotate_left(pc >> 2);
+                    let raw = value.to_be_bytes();
+                    // adde r4,r6,r7 has a carry, which must not become part of the address.
+                    let code = [0x7c86_3914, op << 26 | 5 << 21 | 4 << 16 | offset as u32 & 0xffff, 0x4400_0002];
+                    for (i, w) in code.iter().enumerate() {
+                        unsafe { memory.add(pc as usize + i * 4).cast::<u32>().write_unaligned(w.to_be()) };
+                    }
+                    // The region before may have found something else here.
+                    dragoon_check(unsafe { &*made }, pc.into(), 12);
+                    (0..bytes).for_each(|i| unsafe { *at(i) = if store { 0 } else { raw[8 - bytes + i] } });
+                    s.gpr = [0; 32];
+                    (s.pc, s.ca, s.gpr[6], s.gpr[7]) = (pc.into(), 0, u32::MAX, base.wrapping_add(1));
+                    s.gpr[5] = if store { value as u32 } else { 0 };
+                    s.fpr[5] = [f64::from_bits(if store { value } else { 0 }); 2];
+                    let event = unsafe { dragoon_run(&*made, (&raw mut s).cast()) };
+                    assert_eq!((event.kind, s.pc), (2, u64::from(pc) + 8));
+                    let cut = value & u64::MAX >> (64 - bytes * 8);
+                    let what = format!("{op} {offset}({base:x}), margin {margin}");
+                    if store {
+                        let got = (0..bytes).fold(0, |x, i| x << 8 | u64::from(unsafe { *at(i) }));
+                        assert_eq!(got, cut, "{what}");
+                    } else {
+                        let got = if op != 50 { s.gpr[5].into() } else { s.fpr[5][0].to_bits() };
+                        assert_eq!(got, cut, "{what}");
+                    }
+                    assert_eq!(s.gpr[4], if op == 33 { address } else { base }, "{what}");
+                    pc += 16;
+                }
+            }
+        }
+        unsafe { dragoon_free(made) };
+    }
+}
+
 #[test]
 fn a_program_runs() {
-    let map = |bytes| unsafe {
-        let kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
-        libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, kind, -1, 0)
-    };
-    let memory = map((4 << 30) + 4096);
-    assert_ne!(memory, libc::MAP_FAILED);
+    let space = Memory::new();
+    let memory = space.0;
     let put = |at: usize, words: &[u32]| {
         for (i, w) in words.iter().enumerate() {
             unsafe { memory.byte_add(at + i * 4).cast::<u32>().write_unaligned(w.to_be()) };
@@ -115,35 +231,13 @@ fn a_program_runs() {
     // addi r3,r3,1; blr
     put(0x4000, &[0x3863_0001, 0x4e80_0020]);
 
-    let at = |offset: usize| offset as i32;
-    let layout = Offsets {
-        cycles: at(offset_of!(State, cycles)),
-        deadline: at(offset_of!(State, deadline)),
-        pc: at(offset_of!(State, pc)),
-        next: at(offset_of!(State, next)),
-        stop: at(offset_of!(State, stop)),
-        table: at(offset_of!(State, table)),
-        memory: at(offset_of!(State, memory)),
-    };
-    let at = |offset: usize| offset as u32;
-    let registers = Registers {
-        gpr: at(offset_of!(State, gpr)),
-        fpr: at(offset_of!(State, fpr)),
-        cr: at(offset_of!(State, cr)),
-        lr: at(offset_of!(State, lr)),
-        ctr: at(offset_of!(State, ctr)),
-        ca: at(offset_of!(State, ca)),
-        gqr: at(offset_of!(State, gqr)),
-        reserve: at(offset_of!(State, reserve)),
-        reserved: at(offset_of!(State, reserved)),
-    };
-    let options = Options { layout, user: memory, fetch, memory: 32 << 20, threads: 1 };
+    let options = Options { layout: LAYOUT, user: memory, fetch, memory: 32 << 20, threads: 1, margin: false };
     let mut s = unsafe { std::mem::zeroed::<State>() };
     (s.pc, s.next, s.deadline, s.reserve, s.memory) = (0x1000, u64::MAX, 1000, 1, memory.cast());
     s.fpr[2][0] = 4.0;
     let p = (&raw mut s).cast();
     unsafe {
-        let made = dragoon_ppc_new(&options, &registers, &[estimate; 2]);
+        let made = dragoon_ppc_new(&options, &REGISTERS, &[estimate; 2]);
         let e = &*made;
         s.table = dragoon_table(e);
         dragoon_hook_call(e, 0x3000, double, 77 as *mut c_void);
@@ -180,7 +274,46 @@ fn a_program_runs() {
         assert_eq!((stats.flushes, stats.changed, stats.waiting), (1, 2, 0));
         assert!(stats.regions > 5 && stats.entered > 5 && stats.nanoseconds > 0);
         dragoon_free(made);
-        libc::munmap(memory, (4 << 30) + 4096);
     }
     (0..16).for_each(|x| assert_eq!(dragoon_ppc_field(dragoon_ppc_from_field(x)), x));
+}
+
+unsafe extern "C" fn behind(_: *mut c_void, s: *mut u8, _: u64) -> u64 {
+    u64::from(unsafe { &*s.cast::<State>() }.lr) + 2
+}
+
+/// A computed pc is looked up in the table, whatever it is.
+#[test]
+fn computed_jumps_find_their_region() {
+    let space = Memory::new();
+    let put = |at: usize, words: &[u32]| {
+        for (i, w) in words.iter().enumerate() {
+            unsafe { space.0.byte_add(at + i * 4).cast::<u32>().write_unaligned(w.to_be()) };
+        }
+    };
+    let options = Options { layout: LAYOUT, user: space.0, fetch, memory: 32 << 20, threads: 0, margin: false };
+    let mut s = unsafe { std::mem::zeroed::<State>() };
+    (s.next, s.deadline, s.reserve, s.memory) = (u64::MAX, 100_000, 1, space.0.cast());
+    let made = unsafe { &mut *dragoon_ppc_new(&options, &REGISTERS, &[estimate; 2]) };
+    s.table = dragoon_table(made);
+    // 1000: addi r3,r3,1; mtctr r4; bctr. 2000: addi r6,r6,1; mtctr r5; bctr. The lowest two bits do not count.
+    put(0x1000, &[0x3863_0001, 0x7c89_03a6, 0x4e80_0420]);
+    put(0x2000, &[0x38c6_0001, 0x7ca9_03a6, 0x4e80_0420]);
+    (s.pc, s.gpr[4], s.gpr[5]) = (0x1000, 0x2003, 0x1001);
+    let state = (&raw mut s).cast();
+    assert_eq!(unsafe { dragoon_run(made, state) }.kind, 0);
+    assert!(s.gpr[3] > 15_000 && s.gpr[3] - s.gpr[6] < 2);
+    // Only until both regions are there.
+    assert!(dragoon_get_stats(made).entered < 5);
+
+    // 4000: bl 3000; addi r3,r3,1; b 4000. But what is at 3000 goes to the middle of an instruction.
+    put(0x4000, &[0x4bff_f001, 0x3863_0001, 0x4bff_fff8]);
+    for at in [0x4004, 0x4008] {
+        (s.pc, s.cycles) = (at, s.deadline);
+        assert_eq!(unsafe { dragoon_run(made, state) }.kind, 0);
+    }
+    dragoon_hook_call(made, 0x3000, behind, std::ptr::null_mut());
+    (s.pc, s.cycles) = (0x4000, 0);
+    assert_eq!((unsafe { dragoon_run(made, state) }.kind, s.pc), (2, 0x4006));
+    unsafe { dragoon_free(made) };
 }

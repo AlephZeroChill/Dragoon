@@ -8,6 +8,7 @@ use dragoon_runtime::{Exit, Loaded};
 /// 32-bit PowerPC code with paired singles, for the engine.
 struct Decode {
     at: Offsets,
+    margin: bool,
 }
 
 impl Decoder for Decode {
@@ -20,6 +21,7 @@ impl Decoder for Decode {
             offset_mask: u32::MAX.into(),
             storage: Storage::Bytes,
             unaligned: true,
+            margin: self.margin,
             guarded: false,
             dirty: None,
             protect: None,
@@ -82,7 +84,8 @@ pub unsafe extern "C" fn dragoon_ppc_new(
 ) -> *mut Engine {
     let (options, r, estimates) = unsafe { (&*options, &*registers, &*estimates) };
     let Registers { gpr, fpr, cr, lr, ctr, ca, gqr, reserve, reserved } = *r;
-    let decode = Decode { at: Offsets { gpr, fpr, cr, lr, ctr, ca, gqr, reserve, reserved } };
+    let at = Offsets { gpr, fpr, cr, lr, ctr, ca, gqr, reserve, reserved };
+    let decode = Decode { at, margin: options.margin };
     x64(Box::new(decode), options, (no_load, no_store), estimates.to_vec())
 }
 

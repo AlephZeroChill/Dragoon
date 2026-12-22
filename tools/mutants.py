@@ -462,6 +462,19 @@ BUGS = [
     ("engine: only the first piece of code counts", "engine/regions", "self.pieces.iter().any(|&(at, n)|", "self.pieces.iter().take(1).any(|&(at, n)|"),
     ("engine: a page's last byte", "engine/regions", "at <= last && at + u64::from(n) * 4 > first", "at < last && at + u64::from(n) * 4 > first"),
     ("engine: what is the same is dropped too", "engine/regions", "if compare {", "if false {"),
+    ("operations with 0: 0 minus something", "ir/builder", "if let (Bin::Add | Bin::Or | Bin::Xor, Some(0))", "if let (Bin::Add | Bin::Or | Bin::Xor | Bin::Sub, Some(0))"),
+    ("operations with 0: and", "ir/builder", "if let Bin::Add | Bin::Sub | Bin::Or", "if let Bin::Add | Bin::And | Bin::Sub | Bin::Or"),
+    ("x64: needed: not what an exit reads", "x64/lower", "map.iter().for_each(|&(_, v)| need(v));", ""),
+    ("x64: needed: not where an exit goes", "x64/lower", "if let Pc::Value(v) = pc {\n                    need(v);", "if let Pc::Value(v) = pc {\n                    let _ = v;"),
+    ("x64: needed: no access has an exit", "x64/lower", "plan(self.s, &self.to(acc, base, at, false), store, false).exit", "plan(self.s, &self.to(acc, base, at, false), store, false).exit && false"),
+    ("x64: needed: only the first way into a block counts", "x64/lower", "into[b].iter().for_each(", "into[b].iter().take(1).for_each("),
+    ("x64: a parameter's upper half", "x64/lower", "_ => self.whole(a),", "_ => self.int(a),"),
+    ("x64: entries skip what the first block does", "x64/emit", "matches!(c.insts[range(c.blocks[0].insts)], [M::Enter])", "true"),
+    ("x64: entries skip the larger frame", "x64/emit", "[M::Enter]) && extra == 0", "[M::Enter])"),
+    ("x64: whole table: any pc is aligned", "x64/emit", "links.whole() && self.aligned(v, links.shift)", "links.whole()"),
+    ("x64: whole table: another entry", "x64/emit", "3 - links.shift", "4 - links.shift"),
+    ("an offset beyond the margin", "ir/guest", "self.margin && offset.unsigned_abs() < MARGIN as u32 - 16", "self.margin && offset != i32::MIN"),
+    ("x64: margin: the register's upper half", "x64/lower", "if whole { self.whole(base) } else", "if whole && false { self.whole(base) } else"),
     ("C: a stop is a deadline", "capi/lib", "Event::Stopped => (1, 0)", "Event::Stopped => (0, 0)"),
     ("C: two offsets swapped", "capi/lib", "deadline: at.deadline,", "deadline: at.cycles,"),
     ("faults of a memory that is gone", "runtime/faults", "retain(|m| m.0 != start)", "retain(|_| true)"),
@@ -485,6 +498,9 @@ def attempt(copy, bug):
         cargo += ["--test", "checks", "--test", "rules"]
     if "claims a place" in name or "pieces of" in name:
         cargo += ["--test", "engine"]
+    if "whole table" in name or "x64: margin" in name or "(no bug in x64)" == name:
+        crates += ["capi"]
+        cargo += ["-pdragoon-capi", "--test", "header"]
     if "others can" in name:
         cargo += ["--test", "cores"]
     # Only the tests that run this backend.

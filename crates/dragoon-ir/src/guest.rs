@@ -77,6 +77,9 @@ pub fn near(base: u64, offset: i32) -> bool {
     base.wrapping_add(most + slack) < 2 * (most + slack) && offset.unsigned_abs() < 1 << 30
 }
 
+/// How far an access may reach beyond a window with a [`margin`](Space::margin).
+pub const MARGIN: i32 = 64 << 10;
+
 /// A guest memory space and its fast path. An access takes the fast path when `address & check_mask == check_value` and
 /// it is naturally aligned, unless `unaligned` says that does not matter. It then touches host memory from
 /// `address & offset_mask` on. Every other access goes to the emulator's slow path.
@@ -97,6 +100,10 @@ pub struct Space {
     /// Whether fast accesses may start anywhere. Only for [`Storage::Bytes`]. One at the very end reaches up to 7 bytes
     /// beyond plain memory, and one entry beyond the tables, so the emulator must have something there.
     pub unaligned: bool,
+    /// Whether an address may leave the window instead of going round to its other end, by up to [`MARGIN`] bytes. Either host
+    /// memory has the same there as at the other end, or no guest does this. Only for an [`open`](Self::open) space with all
+    /// 32-bit addresses.
+    pub margin: bool,
     /// Whether nothing but plain memory can be reached from an address near it: from [`REACH`] bytes before its start to as
     /// many after it, touching anything else in host memory faults, and the emulator sends such faults to the slow path.
     /// Merged checks then leave wrong addresses to the processor. Only for some spaces: see [`Self::guardable`].
@@ -121,6 +128,12 @@ impl Space {
     pub fn open(&self) -> bool {
         let last = self.offset_mask;
         self.unaligned && self.check_mask == 0 && last & last.wrapping_add(1) == 0 && last <= u32::MAX.into()
+    }
+
+    /// Whether an access may have an address this far from one in the window, wherever that is.
+    pub fn in_margin(&self, offset: i32) -> bool {
+        // It also needs room for itself.
+        self.margin && offset.unsigned_abs() < MARGIN as u32 - 16
     }
 
     /// Whether the space can be [`guarded`](Self::guarded): it has 64-bit addresses, its plain memory is one piece that

@@ -131,6 +131,10 @@ calling convention per host, so that changing level costs one jump.
 returns. `leave call` and `leave return` keep both choices open. It matters little on a modern x86-64 CPU, which mispredicts
 less than 2% of these jumps when the benchmark repeats the same code. Smaller cores may be worse at it.
 
+**A list of return addresses did not help.** Calls noted where they return to, and returns compared that with the pc before
+looking it up. [Smash 4](cemu.md) took 3.25 to 3.32 ms per frame with it and 3.17 to 3.27 without, because its code grew by
+13%.
+
 ### The cycle counter lives in a host register
 
 In memory it made code 9 to 16% slower. The own backend keeps it minus the deadline, so that a poll is one comparison.

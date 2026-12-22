@@ -76,6 +76,7 @@ pub fn guest(at: Offsets, ram: u64) -> Guest {
             offset_mask: ram - 1,
             storage: Storage::HostWords,
             unaligned: false,
+            margin: false,
             guarded: false,
             dirty: Some(at.dirty),
             protect: Some(at.protect),

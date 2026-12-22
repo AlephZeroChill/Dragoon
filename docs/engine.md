@@ -67,16 +67,21 @@ drops it and compiles it again. If that happens four times at one instruction, t
 - **Links** are one 64-bit entry for each pc, or jumps that are changed with one store. Other threads may run them at the
   same moment, and may go to the old region a moment later. So regions that are dropped stay in memory.
 - **A flush** drops everything and starts with new memory. It keeps all threads out of compiled code, asks those inside to
-  leave with their stop byte, and waits. This happens when the memory is full, so it should be rare. All of Smash 4 is
-  193,346 regions with 313 MiB of machine code.
+  leave with their stop byte, and waits. This happens when the memory is full, so it should be rare. All of
+  [Smash 4](cemu.md) is 193,338 regions with 264 MiB of machine code.
+
+## Looking at the code
+
+With the environment variable `DRAGOON_PERF` set, `perf` knows which guest code it is in: `guest_<pc>`. If the variable
+names a directory with a file `<pc>.ir`, however empty, that region's IR goes there, and its machine code to `<pc>.bin`.
 
 ## Tests
 
 `crates/dragoon-ppc/tests/engine.rs` runs random programs against the interpreter while hooks come and go, code changes,
 formats change, and all regions are flushed. Then four cores count in a shared loop while another thread drops, hooks and
 compiles its code, and three cores call a function whose code changes 4,000 times. `crates/dragoon-capi/tests/header.rs`
-compares the header with the Rust code and runs a program through it. `tools/mutants.py` has 23 deliberate bugs for all of
-this.
+compares the header with the Rust code and runs programs through it. `tools/mutants.py` has more than 20 deliberate bugs for
+all of this.
 
 They found one bug outside of the engine: a region could get an entry at a place whose code it did not have, and then went
 there from there forever.

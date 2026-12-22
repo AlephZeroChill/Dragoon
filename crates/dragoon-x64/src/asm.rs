@@ -23,7 +23,8 @@ pub(crate) const R15: u8 = 15;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Mem {
     pub base: u8,
-    pub index: Option<u8>,
+    /// A register, and by which power of two it is multiplied.
+    pub index: Option<(u8, u8)>,
     pub disp: i32,
 }
 
@@ -147,9 +148,9 @@ impl Asm {
                     _ => 0x80,
                 };
                 if index.is_some() || base & 7 == RSP {
-                    let index = index.unwrap_or(RSP);
+                    let (index, scale) = index.unwrap_or((RSP, 0));
                     self.b(mode | reg | 4);
-                    self.b((index & 7) << 3 | (base & 7));
+                    self.b(scale << 6 | (index & 7) << 3 | (base & 7));
                 } else {
                     self.b(mode | reg | (base & 7));
                 }
@@ -166,8 +167,8 @@ impl Asm {
         let (x, b) = match rm {
             R(r) => (0, r),
             M(m) => {
-                debug_assert!(m.index != Some(RSP));
-                (m.index.unwrap_or(0), m.base)
+                debug_assert!(m.index.is_none_or(|i| i.0 != RSP && i.1 < 4));
+                (m.index.map_or(0, |i| i.0), m.base)
             }
         };
         (reg >> 3) << 2 | (x >> 3) << 1 | b >> 3
@@ -656,7 +657,8 @@ mod tests {
     }
 
     fn mem(m: Mem) -> String {
-        let index = m.index.map_or(String::new(), |i| format!("+{}", Q[i as usize]));
+        let index =
+            m.index.map_or(String::new(), |(i, n)| format!("+{}{}", Q[i as usize], ["", "*2", "*4", "*8"][n as usize]));
         let disp = match m.disp {
             0 => String::new(),
             d if d < 0 => format!("-{:#x}", -i64::from(d)),
@@ -679,7 +681,8 @@ mod tests {
         for base in 0..16 {
             for index in (0..16).map(Some).chain([None]).filter(|i| *i != Some(RSP)) {
                 for disp in [0, 1, -128, 127, 128, -129, i32::MIN, i32::MAX] {
-                    f((base * 7 + index.unwrap_or(0) * 3 + disp as u8 % 5) % 16, Mem { base, index, disp });
+                    let reg = (base * 7 + index.unwrap_or(0) * 3 + disp as u8 % 5) % 16;
+                    f(reg, Mem { base, index: index.map(|i| (i, (base ^ i ^ disp as u8) % 4)), disp });
                 }
             }
         }

@@ -14,7 +14,8 @@ mod emit;
 mod exits;
 mod lower;
 
-use dragoon_ir::Function;
+use dragoon_ir::guest::Space;
+use dragoon_ir::{Function, Type};
 use dragoon_runtime::{Backend, Cost, Entry, Jump, Memory, Region, Setup};
 use exits::Tables;
 use regalloc2::{Algorithm, MachineEnv, PReg, PRegSet, RegClass, RegallocOptions};
@@ -50,6 +51,8 @@ impl Compiler {
             && is_x86_feature_detected!("movbe");
         assert!(new, "this processor is not x86-64-v3");
         assert!(setup.guest.spaces.len() <= 8, "too many memory spaces");
+        let whole = |s: &Space| s.open() && s.addr == Type::I32 && s.offset_mask == u32::MAX.into();
+        assert!(setup.guest.spaces.iter().all(|s| !s.margin || whole(s)), "this memory space cannot have a margin");
         let mut guarded = setup.guest.spaces.iter().enumerate().filter(|(_, s)| s.guarded);
         assert!(guarded.all(|(i, s)| i == 0 && s.guardable()), "only the first memory space can be guarded, if it can");
         let set = |class, regs: &[u8]| regs.iter().fold(PRegSet::empty(), |s, &r| s.with(PReg::new(r.into(), class)));

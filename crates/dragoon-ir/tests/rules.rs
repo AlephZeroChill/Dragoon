@@ -18,6 +18,7 @@ fn guest() -> Guest {
         offset_mask: 0x7f_ffff,
         storage: Storage::Bytes,
         unaligned: false,
+        margin: false,
         guarded: false,
         dirty: None,
         protect: None,
@@ -310,4 +311,16 @@ fn the_verifier_rejects_broken_regions() {
         let got = verify(&g, &f).expect_err(want);
         assert!(got.contains(want), "wanted {want:?}, got {got:?}");
     }
+}
+
+#[test]
+fn margins_end() {
+    let mut space = guest().spaces[0].clone();
+    assert!(!space.in_margin(0));
+    space.margin = true;
+    for (offset, inside) in [(0, true), (-32768, true), (65519, true), (-65519, true), (65520, false), (-65520, false)]
+    {
+        assert_eq!(space.in_margin(offset), inside, "{offset}");
+    }
+    assert!(!space.in_margin(i32::MIN) && !space.in_margin(i32::MAX));
 }

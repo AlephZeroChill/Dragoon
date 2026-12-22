@@ -87,6 +87,11 @@ pub struct Direct {
 }
 
 impl Direct {
+    /// Whether there is an entry for every aligned 32-bit pc.
+    pub fn whole(&self) -> bool {
+        self.start == 0 && self.shift < 4 && u64::from(self.count) << self.shift == 1 << 32
+    }
+
     /// Where the entry for `pc` is in the table, if it has one.
     pub fn index(&self, pc: u64) -> Option<usize> {
         let at = pc.wrapping_sub(self.start).rotate_right(self.shift.into());
@@ -100,7 +105,7 @@ impl Direct {
 pub struct Link {
     /// The guest pc.
     pub pc: u64,
-    /// [`Region::address`].
+    /// The code, from [`Region::entries`].
     pub code: usize,
 }
 
@@ -227,9 +232,9 @@ impl std::ops::AddAssign for Cost {
 /// A compiled region.
 #[derive(Debug)]
 pub struct Region {
-    /// Where the code starts. That is also its first entry.
+    /// Where the code starts.
     pub address: usize,
-    /// The pcs where it can be entered, and the code for each, for [`Link`]s and [`Entry::run_at`].
+    /// The pcs where it can be entered, its own first, and the code for each, for [`Link`]s and [`Entry::run_at`].
     pub entries: Vec<(u64, usize)>,
     /// What must hold whenever the region is entered.
     pub assumptions: Vec<Assumption>,
@@ -263,7 +268,7 @@ impl Entry {
     /// `state` must be the structure the region was compiled for, with its pc at the region's first entry. The [`Memory`]
     /// this belongs to and all regions in it must still exist.
     pub unsafe fn run(self, region: &Region, state: *mut u8, layout: &Layout) -> Why {
-        unsafe { self.run_at(region.address, state, layout) }
+        unsafe { self.run_at(region.entries[0].1, state, layout) }
     }
 
     /// The same for one of [`Region::entries`].

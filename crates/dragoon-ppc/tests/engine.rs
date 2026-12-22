@@ -402,8 +402,8 @@ unsafe extern "C" fn number(n: *mut c_void, state: *mut u8, _: u64) -> u64 {
     s.lr.into()
 }
 
-/// A core changes a function's code, or has a hook there. Once the engine has dropped it and every core has been out of compiled code, all of
-/// them have to see the new one.
+/// A core changes a function's code, or has a hook there. Once the engine has dropped it and every core has been out of
+/// compiled code, all of them have to see the new one.
 #[test]
 fn new_code_is_seen() {
     let mut w = shared();
@@ -411,20 +411,23 @@ fn new_code_is_seen() {
     let code = Code { core: &raw const *watch, range: LOOP..FUNCTION + 12 };
     let engine = engine(&code, Shape::BEST, None, 32 << 20, 1);
     let (seen, stop, runs) = (AtomicU32::new(0), AtomicBool::new(false), AtomicU64::new(0));
+    // Odd while there is wrong code and no hook yet. A core may run it then.
+    let wrong = AtomicU32::new(0);
     let mut cores: Vec<_> = (0..3).map(|_| w.core()).collect();
     let mut writer = w.core();
     std::thread::scope(|scope| {
         for s in &mut cores {
-            let (engine, seen, stop, runs) = (&engine, &seen, &stop, &runs);
+            let (engine, seen, stop, runs, wrong) = (&engine, &seen, &stop, &runs, &wrong);
             scope.spawn(move || {
                 s.use_links(engine.table());
                 while !stop.load(Relaxed) {
-                    let least = seen.load(SeqCst);
+                    let (least, times) = (seen.load(SeqCst), wrong.load(SeqCst));
                     (s.pc, s.lr, s.deadline) = (FUNCTION.into(), HALT as u32, u64::MAX >> 1);
                     while s.pc != HALT {
                         assert_ne!(unsafe { engine.run((&raw mut **s).cast()) }, Event::Deadline);
                     }
-                    assert!(s.gpr[4] >= least, "{} is older than {least}", s.gpr[4]);
+                    let excused = s.gpr[4] == 0 && (times % 2 == 1 || times != wrong.load(SeqCst));
+                    assert!(s.gpr[4] >= least || excused, "{} is older than {least}", s.gpr[4]);
                     runs.fetch_add(1, Relaxed);
                 }
             });
@@ -436,10 +439,11 @@ fn new_code_is_seen() {
                 1 => _ = engine.invalidate(FUNCTION.into(), 4),
                 2 => _ = engine.check(LOOP.into(), 1 << 16),
                 _ => {
-                    // Code that would be wrong if the hook were not there.
+                    wrong.fetch_add(1, SeqCst);
                     writer.store(FUNCTION, 4, NUMBER.into());
                     engine.invalidate(FUNCTION.into(), 4);
                     engine.hook(FUNCTION.into(), Some(Hook::Call(number, n as usize as *mut c_void)));
+                    wrong.fetch_add(1, SeqCst);
                 }
             }
             if n % 4 == 0 {

@@ -38,6 +38,9 @@ typedef struct dragoon_options {
     uint64_t memory;
     /* How many threads dragoon_precompile has. */
     uint32_t threads;
+    /* True if an access near one end of the 4 GiB may reach up to 64 KiB beyond it, instead of going round to the other end.
+     * Either the guest never does this, or host memory has the same there as at the other end. Makes the code smaller. */
+    bool margin;
 } dragoon_options;
 
 /* Why dragoon_run came back. The state is exact. */

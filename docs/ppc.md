@@ -100,6 +100,8 @@ counting cycles Poyo reaches 0.841, in about 4.2 ms. Dragoon always counts, for 
 
 ## What is still missing for Poyo
 
+[Cemu runs a game with Dragoon](cemu.md) without any of this.
+
 - **Rounding modes that change while a game runs.** The emulator tells the processor how to round before it enters compiled
   code. Conversions to an integer always round to nearest.
 - **Vectors.** Paired singles are two numbers per register. Each half is computed on its own.

@@ -207,6 +207,11 @@ If in addition no address needs a check, the space is **open**: `address & offse
 Devices and unused addresses are then a matter of the tables. Stores to them take the slow path because their entries are
 protected, and loads read whatever the emulator put there.
 
+**A margin saves an instruction per access.** `address + offset` may go past the end of the addresses, and then it means one
+at the other end. So compiled code adds the two and drops the carry before it touches memory. With `margin`, the emulator
+says that it need not, for up to 64 KiB (`MARGIN`) on both sides: either host memory shows the other end there, or no guest
+does this. Only an open space with all 32-bit addresses can have one.
+
 ### Merged checks
 
 Most accesses go through few registers with small offsets, so one `check` can stand for many. `checks.rs` puts them in,

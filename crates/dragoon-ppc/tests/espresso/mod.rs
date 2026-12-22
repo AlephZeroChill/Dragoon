@@ -112,6 +112,7 @@ impl Plan {
             offset_mask: (1 << self.bits) - 1,
             storage: Storage::Bytes,
             unaligned: true,
+            margin: false,
             guarded: false,
             dirty: Some(self.dirty()),
             protect: Some(self.protect()),

@@ -2,9 +2,9 @@
 
 use crate::asm::*;
 use crate::exits::{COUNT, Cold, FRAME, FTEMP, Kind, Place, RAM, STATE, STATE_BIAS, Stubs, TEMP};
-use crate::lower::{Code, Cond, M, Plan, Range, Stored, Target, Test, bias, host_order, needs, plan, simm};
+use crate::lower::{Code, Cond, M, Plan, Range, Stored, Target, Test, bias, host_order, needs, plan, range, simm};
 use dragoon_ir::guest::{Base, ByteMap, Reg};
-use dragoon_ir::ir::{Access, Ask, Function, Leave, Op, Pc, Snap, Type, Value};
+use dragoon_ir::ir::{Access, Ask, Bin, Function, Leave, Op, Pc, Snap, Type, Value};
 use dragoon_runtime::{Direct, Exit, Hashed, Links, NO_NEXT, Setup, Why};
 use regalloc2::{Allocation, AllocationKind, Block, Edit, Inst, InstOrEdit, Output, ProgPoint, RegClass};
 
@@ -131,9 +131,17 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
     // The first block does the same for every entry, up to where it goes.
     let pcs = f.entries();
     let first = |i: usize| if i + 1 == pcs.len() { kept.get(1).copied() } else { None };
-    let entries = pcs.iter().enumerate().map(|(i, &pc)| (pc, block(0, i, first(i)))).collect();
+    // It often does nothing but that. Then the guest can go straight there.
+    let straight = matches!(c.insts[range(c.blocks[0].insts)], [M::Enter]) && extra == 0;
+    let mut entries: Vec<_> = match straight {
+        true => vec![],
+        false => pcs.iter().enumerate().map(|(i, &pc)| (pc, block(0, i, first(i)))).collect(),
+    };
     for (i, &b) in kept.iter().enumerate().skip(1) {
         block(b, 0, kept.get(i + 1).copied());
+    }
+    if straight {
+        entries = pcs.iter().zip(c.succs(0)).map(|(&pc, to)| (pc, e.blocks[target[to.index()]])).collect();
     }
     e.out.entries = entries;
     e.finish()
@@ -424,6 +432,12 @@ impl Emit<'_> {
         Rm::M(Mem { disp: entry.disp + 8, ..entry })
     }
 
+    /// Whether a pc obviously has 32 bits and ends in this many zeros.
+    fn aligned(&self, pc: Value, bits: u8) -> bool {
+        let Op::Bin(Bin::And, _, m) = self.f.inst(pc).op else { return false };
+        self.constant(m).is_some_and(|m| m >> 32 == 0 && m.trailing_zeros() >= bits.into())
+    }
+
     /// The same for a table with one entry for each pc. None if this one has no entry.
     fn direct(&mut self, links: Direct, pc: Pc, regs: &[Allocation]) -> Option<Rm> {
         let table = state(links.table);
@@ -433,6 +447,11 @@ impl Emit<'_> {
                 let disp = i32::try_from(links.index(pc)? * 8).ok()?;
                 self.asm().load(true, TEMP, table);
                 self.asm().load(true, TEMP, at(disp));
+            }
+            // With an entry for every address, there is nothing to check. All of its register is the pc.
+            Pc::Value(v) if links.whole() && self.aligned(v, links.shift) => {
+                self.asm().load(true, TEMP, table);
+                self.asm().load(true, TEMP, Mem { index: Some((int(regs[0]), 3 - links.shift)), ..at(0) });
             }
             Pc::Value(v) => {
                 let (pc, wide) = (int(regs[0]), self.f.inst(v).ty == Some(Type::I64));
@@ -594,13 +613,13 @@ impl Emit<'_> {
             return Mem { base: pointer, index: None, disp: at + unbias };
         };
         if p.direct {
-            return Mem { base: RAM, index: Some(base), disp: to.offset };
+            return Mem { base: RAM, index: Some((base, 0)), disp: to.offset };
         }
         if p.flip != 0 {
             self.asm().alu_imm(Alu::Xor, p.faults, Rm::R(TEMP), p.flip.into());
         }
         // The whole address goes with the pointer that makes up for its upper bits.
-        Mem { base: pointer, index: Some(TEMP), disp: if p.faults { 0 } else { p.plus + unbias } }
+        Mem { base: pointer, index: Some((TEMP, 0)), disp: if p.faults { 0 } else { p.plus + unbias } }
     }
 
     /// The address of an access as its exit needs it: what has the base, and what to add.
@@ -771,7 +790,7 @@ impl Emit<'_> {
                 e.asm().shift_imm(Shift::Shr, true, keep, t.shift);
                 shifted = Some((t.shift, byte));
             }
-            Mem { base: table, index: Some(keep), disp: disp + (p.plus as u32 >> t.shift) as i32 }
+            Mem { base: table, index: Some((keep, 0)), disp: disp + (p.plus as u32 >> t.shift) as i32 }
         };
         // Both ends of an access that may be misaligned, unless they are known to share an entry.
         let ends = |t: ByteMap| {
@@ -879,7 +898,7 @@ impl Emit<'_> {
                     shifted = Some(t.shift);
                 }
                 let plus = ((space.check_value & space.offset_mask) >> t.shift) as i32;
-                let entry = |index, i| Mem { index: Some(index), disp: start.disp + plus + i, ..start };
+                let entry = |index, i| Mem { index: Some((index, 0)), disp: start.disp + plus + i, ..start };
                 (0..others.len() as i32).map(|i| entry(first, i)).chain([entry(TEMP, 0)]).collect()
             };
             for at in entries {
@@ -915,7 +934,7 @@ impl Emit<'_> {
             M::Add(wide) => match (r(0), r(1), r(2)) {
                 (d, s, t) if d == s => a.alu(Alu::Add, wide, d, t),
                 (d, s, t) if d == t => a.alu(Alu::Add, wide, d, s),
-                (d, s, t) => a.lea(wide, d, Mem { base: s, index: Some(t), disp: 0 }),
+                (d, s, t) => a.lea(wide, d, Mem { base: s, index: Some((t, 0)), disp: 0 }),
             },
             M::AddImm(wide, 0) => a.mov(wide, r(0), r(1)),
             M::AddImm(wide, c) if r(0) == r(1) => a.alu_imm(Alu::Add, wide, Rm::R(r(0)), c),
@@ -956,7 +975,7 @@ impl Emit<'_> {
             M::FCut => {
                 let (to, from) = (r(0), r(1));
                 // Twice the number without its sign, minus one, so that zero is not a small number.
-                a.lea(true, TEMP, Mem { base: from, index: Some(from), disp: -1 });
+                a.lea(true, TEMP, Mem { base: from, index: Some((from, 0)), disp: -1 });
                 a.shift_imm(Shift::Shr, true, TEMP, 53);
                 a.alu_imm(Alu::Cmp, false, Rm::R(TEMP), 896);
                 let small = a.jcc(Cc::BE);

@@ -36,6 +36,7 @@ pub struct Options {
     pub fetch: Fetch,
     pub memory: u64,
     pub threads: u32,
+    pub margin: bool,
 }
 
 /// `dragoon_event`.

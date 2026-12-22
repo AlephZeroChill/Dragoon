@@ -3,13 +3,16 @@
 use crate::{Context, Hook, Inner, Kind, ORIGINAL, ORIGINALLY, Replacement, Slot};
 use dragoon_ir::hash::{Map, Set};
 use dragoon_ir::ir::{Cmp, Leave, Type};
-use dragoon_ir::{Builder, Function, Shape};
+use dragoon_ir::{Builder, Function, Guest, Shape};
 use dragoon_runtime::{Arena, Backend, Exit, Layout, Linker, Memory, Region};
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::ffi::c_void;
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering::*};
-use std::sync::{Arc, MutexGuard, TryLockError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, TryLockError};
 use std::time::Instant;
 
 /// log2 of the guest bytes for which there is one list of regions.
@@ -167,6 +170,26 @@ impl Shared {
     }
 }
 
+/// Tells `perf` which guest code a region is, if the environment variable `DRAGOON_PERF` is set. If it names a directory
+/// that has a file `<pc>.ir`, the IR of the region for that pc is written there, and its machine code to `<pc>.bin`.
+fn name(region: &Region, f: &Function, guest: &Guest) {
+    static TO: LazyLock<Option<(PathBuf, Mutex<File>)>> = LazyLock::new(|| {
+        let to = PathBuf::from(std::env::var_os("DRAGOON_PERF")?);
+        let map = File::create(format!("/tmp/perf-{}.map", std::process::id())).ok()?;
+        Some((to, Mutex::new(map)))
+    });
+    let Some((to, map)) = &*TO else { return };
+    let (at, bytes) = (region.address, region.cost.bytes);
+    // Nothing depends on this, so it may fail.
+    _ = writeln!(map.lock().unwrap(), "{at:x} {bytes:x} guest_{:08x}", f.entry);
+    let ir = to.join(format!("{:08x}.ir", f.entry));
+    if ir.exists() {
+        let code = unsafe { std::slice::from_raw_parts(at as *const u8, bytes) };
+        _ = std::fs::write(ir.with_extension("bin"), code);
+        _ = std::fs::write(ir, format!("{at:x}\n{}", f.display(guest)));
+    }
+}
+
 impl Inner {
     /// The region for `pc`, compiled now if there is none. This thread counts as inside compiled code then. None if there is
     /// no code.
@@ -233,6 +256,7 @@ impl Inner {
         let took = start.elapsed();
         let (code, tables, instructions) = (region.cost.bytes, region.cost.tables, source.pcs().count());
         let new = Compiled { region, source, context, _called: called };
+        name(&new.region, &function, &self.setup.guest);
         let good = self.install(pc, kind, new, compiler.age, version);
         self.compilers.lock().unwrap().push(compiler);
 
