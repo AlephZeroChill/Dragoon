@@ -1,0 +1,371 @@
+//! The data structures. Indices instead of pointers, fixed-size instructions, everything owned by one [`Function`].
+
+use crate::guest::{HelperId, Reg, SpaceId};
+
+/// The type of a value.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Type {
+    /// A condition, 0 or 1.
+    I1,
+    /// A 32-bit integer.
+    I32,
+    /// A 64-bit integer.
+    I64,
+}
+
+impl Type {
+    /// Width in bits.
+    pub fn bits(self) -> u32 {
+        match self {
+            Type::I1 => 1,
+            Type::I32 => 32,
+            Type::I64 => 64,
+        }
+    }
+
+    /// `x` cut to this type's width.
+    pub fn cut(self, x: u64) -> u64 {
+        x & (u64::MAX >> (64 - self.bits()))
+    }
+
+    /// `x`, a value of this type, sign-extended to 64 bits.
+    pub fn signed(self, x: u64) -> i64 {
+        let s = 64 - self.bits();
+        ((x << s) as i64) >> s
+    }
+}
+
+/// A value: the index of the instruction that defines it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct Value(pub u32);
+
+/// A block. Block 0 is the region's entry and has no predecessors.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct Block(pub u32);
+
+/// An exit table entry, by its index in [`Function::snaps`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Snap(pub u32);
+
+/// Two-operand arithmetic. No operation has undefined results.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[allow(missing_docs)]
+pub enum Bin {
+    Add,
+    Sub,
+    Mul,
+    /// High half of the signed product.
+    MulHiS,
+    /// High half of the unsigned product.
+    MulHiU,
+    /// Signed quotient; 0 for a zero divisor, the dividend for the most negative number over -1.
+    DivS,
+    /// Unsigned quotient; 0 for a zero divisor.
+    DivU,
+    /// Signed remainder; the dividend for a zero divisor, 0 for the most negative number over -1.
+    RemS,
+    /// Unsigned remainder; the dividend for a zero divisor.
+    RemU,
+    And,
+    Or,
+    Xor,
+    /// Shifts and rotates take their amount modulo the width.
+    Shl,
+    ShrS,
+    ShrU,
+    Rotr,
+}
+
+/// One-operand operations that keep the type.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[allow(missing_docs)]
+pub enum Un {
+    /// Leading zeros; the width for zero.
+    Clz,
+    /// Sign-extends the low byte.
+    SExt8,
+    /// Sign-extends the low 16 bits.
+    SExt16,
+}
+
+/// Conversions between types.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[allow(missing_docs)]
+pub enum Cast {
+    ZExt,
+    SExt,
+    Trunc,
+}
+
+/// Comparisons, giving an [`Type::I1`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[allow(missing_docs)]
+pub enum Cmp {
+    Eq,
+    Ne,
+    SLt,
+    SLe,
+    ULt,
+    ULe,
+}
+
+/// The shape of a guest memory access.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Access {
+    /// The space accessed.
+    pub space: SpaceId,
+    /// 1, 2, 4 or 8.
+    pub bytes: u8,
+    /// Whether the first byte is the most significant.
+    pub big: bool,
+    /// Loads: whether to sign-extend to the result's type instead of zero-extending.
+    pub signed: bool,
+}
+
+/// An instruction. At most one result, whose type is in [`Inst::ty`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Op {
+    /// A block parameter: the value the taken edge passes. Only in [`BlockData::params`].
+    Param,
+    /// A constant.
+    Const(u64),
+    /// A constant only while the emulator says so: `Function::assumptions[i]`.
+    Assumed(u32),
+    /// Two-operand arithmetic.
+    Bin(Bin, Value, Value),
+    /// One-operand arithmetic.
+    Un(Un, Value),
+    /// Type conversion.
+    Cast(Cast, Value),
+    /// Comparison.
+    Cmp(Cmp, Value, Value),
+    /// The second operand if the first is 1, else the third.
+    Select(Value, Value, Value),
+    /// Reads a guest register from the guest state. Only valid while the state holds its current value.
+    Get(Reg),
+    /// Reads guest memory at `base + offset`.
+    Load {
+        /** Shape. */
+        acc: Access,
+        /** Address. */
+        base: Value,
+        /** Added to it. */
+        offset: i32,
+        /** State before the instruction. */
+        exit: Snap,
+    },
+    /// Writes guest memory at `base + offset`.
+    Store {
+        /** Shape. */
+        acc: Access,
+        /** Address. */
+        base: Value,
+        /** Added to it. */
+        offset: i32,
+        /** Value written, cut to the access size. */
+        value: Value,
+        /** State before the instruction. */
+        exit: Snap,
+    },
+    /// Leaves the region unless the condition holds.
+    Guard {
+        /** The condition. */
+        cond: Value,
+        /** State to leave with. */
+        exit: Snap,
+    },
+    /// Adds to the cycle counter.
+    Tick(u32),
+    /// Leaves the region when the cycle counter, plus the exit's pending cycles, is past the deadline.
+    Poll {
+        /** State to leave with. */
+        exit: Snap,
+    },
+    /// Brings the guest state up to date from `exit`, then calls a helper. Arguments are `Function::args[args..][..n]`.
+    Call {
+        /** The helper. */
+        helper: HelperId,
+        /** First argument. */
+        args: u32,
+        /** Argument count. */
+        n: u8,
+        /** State the helper sees. */
+        exit: Snap,
+    },
+}
+
+/// An instruction and the type of its result.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Inst {
+    /// What it does.
+    pub op: Op,
+    /// The type of its result, if it has one.
+    pub ty: Option<Type>,
+}
+const _: () = assert!(size_of::<Inst>() <= 32);
+
+/// A guest pc in an exit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pc {
+    /// Known at compile time.
+    Const(u64),
+    /// Computed.
+    Value(Value),
+}
+
+/// One exit table entry: how to make the guest state exact at one point in the region. Registers that are not in the
+/// map are clean: the guest state already holds their current value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Snapshot {
+    /// The guest pc.
+    pub pc: Pc,
+    /// Cycles run but not yet added to the counter.
+    pub cycles: u32,
+    /// Index in [`Function::maps`]. Neighboring exits usually share one.
+    pub map: u32,
+}
+
+/// Where control goes, and the arguments for the target's parameters.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Edge {
+    /// Target.
+    pub to: Block,
+    /// One value per parameter of the target.
+    pub args: Vec<Value>,
+}
+
+/// Why a region is left. Everything but `Stop` continues at the exit's pc; `Call` and `Return` only help prediction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Leave {
+    /// Continue at the pc.
+    Jump,
+    /// A guest call that is expected to return to this pc.
+    Call(u64),
+    /// A guest return.
+    Return,
+    /// Hand control to the emulator, with a reason of its choosing.
+    Stop(u32),
+}
+
+/// How a block ends.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Term {
+    /// Go to another block.
+    Jump(Edge),
+    /// Go to the first edge if the condition is 1, else the second.
+    Branch(Value, Edge, Edge),
+    /// Leave the region.
+    Leave(Leave, Snap),
+}
+
+/// A basic block.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BlockData {
+    /// Its parameters.
+    pub params: Vec<Value>,
+    /// Its instructions, in order.
+    pub insts: Vec<Value>,
+    /// How it ends.
+    pub term: Term,
+}
+
+/// Something the emulator says is constant for now. Dragoon reports it with the compiled region; the emulator must
+/// discard the region before running it with any other value.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Assumption {
+    /// The emulator's name for it.
+    pub key: u64,
+    /// Its value.
+    pub value: u64,
+}
+
+/// One region of guest code.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct Function {
+    /// Guest pc of the entry.
+    pub entry: u64,
+    /// Every instruction ever made; a [`Value`] is an index here.
+    pub insts: Vec<Inst>,
+    /// The blocks.
+    pub blocks: Vec<BlockData>,
+    /// The exit table.
+    pub snaps: Vec<Snapshot>,
+    /// Register maps of exits, each sorted by register.
+    pub maps: Vec<Vec<(Reg, Value)>>,
+    /// Arguments of helper calls.
+    pub args: Vec<Value>,
+    /// What the region assumes.
+    pub assumptions: Vec<Assumption>,
+}
+
+impl Function {
+    /// The instruction defining `v`.
+    pub fn inst(&self, v: Value) -> &Inst {
+        &self.insts[v.0 as usize]
+    }
+
+    /// The exit `s` and its register map.
+    pub fn snap(&self, s: Snap) -> (&Snapshot, &[(Reg, Value)]) {
+        let s = &self.snaps[s.0 as usize];
+        (s, &self.maps[s.map as usize])
+    }
+}
+
+impl Op {
+    /// The exit this instruction may take, if any.
+    pub fn exit(&self) -> Option<Snap> {
+        match *self {
+            Op::Load { exit, .. }
+            | Op::Store { exit, .. }
+            | Op::Guard { exit, .. }
+            | Op::Poll { exit }
+            | Op::Call { exit, .. } => Some(exit),
+            _ => None,
+        }
+    }
+
+    /// Calls `f` on every value operand held in the instruction itself. A call's arguments are in [`Function::args`].
+    pub fn operands_mut(&mut self, mut f: impl FnMut(&mut Value)) {
+        match self {
+            Op::Param
+            | Op::Const(_)
+            | Op::Assumed(_)
+            | Op::Get(_)
+            | Op::Tick(_)
+            | Op::Poll { .. }
+            | Op::Call { .. } => {}
+            Op::Un(_, a) | Op::Cast(_, a) | Op::Load { base: a, .. } | Op::Guard { cond: a, .. } => f(a),
+            Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store { base: a, value: b, .. } => {
+                f(a);
+                f(b);
+            }
+            Op::Select(a, b, c) => {
+                f(a);
+                f(b);
+                f(c);
+            }
+        }
+    }
+}
+
+impl Term {
+    /// The edges to other blocks.
+    pub fn edges(&self) -> impl Iterator<Item = &Edge> {
+        let (a, b) = match self {
+            Term::Jump(e) => (Some(e), None),
+            Term::Branch(_, t, f) => (Some(t), Some(f)),
+            Term::Leave(..) => (None, None),
+        };
+        a.into_iter().chain(b)
+    }
+
+    /// The edges to other blocks.
+    pub fn edges_mut(&mut self) -> impl Iterator<Item = &mut Edge> {
+        let (a, b) = match self {
+            Term::Jump(e) => (Some(e), None),
+            Term::Branch(_, t, f) => (Some(t), Some(f)),
+            Term::Leave(..) => (None, None),
+        };
+        a.into_iter().chain(b)
+    }
+}

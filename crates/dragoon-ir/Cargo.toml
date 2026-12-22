@@ -1,0 +1,10 @@
+[package]
+name = "dragoon-ir"
+description = "Dragoon's guest-neutral IR: definition, builder, verifier, printer and reference evaluator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

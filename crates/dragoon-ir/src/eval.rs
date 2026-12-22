@@ -1,0 +1,236 @@
+//! The reference evaluator: the meaning of a region, written to be read rather than to be fast. Compiled code, the C
+//! interpreter and every pass are tested against it.
+
+use crate::guest::{Guest, HelperId, SpaceId};
+use crate::ir::*;
+use crate::sem;
+
+/// A memory space's contents, in guest byte order.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct Memory {
+    /// The bytes.
+    pub bytes: Vec<u8>,
+    /// One entry per dirty granule, if the space tracks them.
+    pub dirty: Vec<u8>,
+    /// One entry per protected granule, if the space has them.
+    pub protect: Vec<u8>,
+}
+
+/// The guest state.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct Machine {
+    /// The registers, zero-extended.
+    pub regs: Vec<u64>,
+    /// The pc.
+    pub pc: u64,
+    /// The cycle counter.
+    pub cycles: u64,
+    /// A poll leaves the region once the counter is past this.
+    pub deadline: u64,
+    /// Memory, by space.
+    pub spaces: Vec<Memory>,
+}
+
+/// What a slow path decided.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Slow<T> {
+    /// The access is done; carry on. The handler may have moved the deadline, added cycles or changed memory, but not
+    /// the registers or the pc.
+    Resume(T),
+    /// Leave the region. The handler has the exact state before the instruction and may change it as it likes.
+    Leave,
+}
+
+/// The emulator's side.
+pub trait Host {
+    /// A load that missed the fast path. Gives the raw value, zero-extended.
+    fn load(&mut self, m: &mut Machine, acc: Access, addr: u64) -> Slow<u64>;
+    /// A store that missed the fast path.
+    fn store(&mut self, m: &mut Machine, acc: Access, addr: u64, value: u64) -> Slow<()>;
+    /// A helper call.
+    fn call(&mut self, m: &mut Machine, helper: HelperId, args: &[u64]) -> u64;
+    /// The current value of an assumption's key.
+    fn assumed(&mut self, key: u64) -> u64;
+    /// Told of every store on the fast path, so that tests can compare them.
+    fn stored(&mut self, _acc: Access, _addr: u64, _value: u64) {}
+}
+
+/// Why a region was left.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Exit {
+    /// It ended.
+    Left(Leave),
+    /// A poll found the deadline passed.
+    Deadline,
+    /// A guard failed.
+    Guard,
+    /// A slow path asked to leave.
+    Slow,
+}
+
+/// Runs `f` from its entry. The guest state is exact when it returns.
+pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Exit {
+    assert_eq!(m.pc, f.entry, "entered at the wrong pc");
+    for a in &f.assumptions {
+        assert_eq!(host.assumed(a.key), a.value, "ran a region whose assumption {:#x} no longer holds", a.key);
+    }
+    let mut v = vec![0u64; f.insts.len()];
+    let mut b = 0;
+    loop {
+        for &id in &f.blocks[b].insts {
+            let inst = f.inst(id);
+            let x = |a: Value| v[a.0 as usize];
+            let of = |a: Value| f.inst(a).ty.unwrap();
+            let r = match inst.op {
+                Op::Param => unreachable!(),
+                Op::Const(c) => c,
+                Op::Assumed(i) => f.assumptions[i as usize].value,
+                Op::Bin(op, a, b) => sem::bin(op, of(a), x(a), x(b)),
+                Op::Un(op, a) => sem::un(op, of(a), x(a)),
+                Op::Cast(op, a) => sem::cast(op, of(a), inst.ty.unwrap(), x(a)),
+                Op::Cmp(op, a, b) => sem::cmp(op, of(a), x(a), x(b)).into(),
+                Op::Select(c, a, b) => x(if x(c) == 1 { a } else { b }),
+                Op::Get(r) => m.regs[r.0 as usize],
+                Op::Load { acc, base, offset, exit } => {
+                    let addr = of(base).cut(x(base).wrapping_add(offset as u64));
+                    let raw = match fast(g, m, acc, addr, false) {
+                        Some(at) => read(&m.spaces[acc.space.0 as usize].bytes, acc, at),
+                        None => match slow(f, &v, m, exit, |m| host.load(m, acc, addr)) {
+                            Some(raw) => raw,
+                            None => return Exit::Slow,
+                        },
+                    };
+                    let unused = 64 - u32::from(acc.bytes) * 8;
+                    let wide = if acc.signed { (((raw << unused) as i64) >> unused) as u64 } else { raw };
+                    inst.ty.unwrap().cut(wide)
+                }
+                Op::Store { acc, base, offset, value, exit } => {
+                    let addr = of(base).cut(x(base).wrapping_add(offset as u64));
+                    let value = x(value) & (u64::MAX >> (64 - u32::from(acc.bytes) * 8));
+                    if let Some(at) = fast(g, m, acc, addr, true) {
+                        let space = &mut m.spaces[acc.space.0 as usize];
+                        write(&mut space.bytes, acc, at, value);
+                        if let Some(d) = g.spaces[acc.space.0 as usize].dirty {
+                            space.dirty[at >> d.shift] = 1;
+                        }
+                        host.stored(acc, addr, value);
+                    } else if slow(f, &v, m, exit, |m| host.store(m, acc, addr, value)).is_none() {
+                        return Exit::Slow;
+                    }
+                    0
+                }
+                Op::Guard { cond, exit } => {
+                    if x(cond) == 0 {
+                        sync(f, &v, m, exit);
+                        return Exit::Guard;
+                    }
+                    0
+                }
+                Op::Tick(n) => {
+                    m.cycles += u64::from(n);
+                    0
+                }
+                Op::Poll { exit } => {
+                    if m.cycles + u64::from(f.snap(exit).0.cycles) > m.deadline {
+                        sync(f, &v, m, exit);
+                        return Exit::Deadline;
+                    }
+                    0
+                }
+                Op::Call { helper, args, n, exit } => {
+                    let args: Vec<u64> = f.args[args as usize..][..n as usize].iter().map(|&a| x(a)).collect();
+                    let pc = m.pc;
+                    sync(f, &v, m, exit);
+                    let synced = m.regs.clone();
+                    let r = host.call(m, helper, &args);
+                    m.cycles -= u64::from(f.snap(exit).0.cycles);
+                    m.pc = pc;
+                    for (i, (new, old)) in m.regs.iter().zip(&synced).enumerate() {
+                        let may = g.helpers[helper.0 as usize].writes.iter().any(|w| w.0 as usize == i);
+                        assert!(may || new == old, "helper changed register {i}, which it does not declare");
+                    }
+                    r
+                }
+            };
+            v[id.0 as usize] = r;
+        }
+        let edge = match &f.blocks[b].term {
+            Term::Jump(e) => e,
+            Term::Branch(c, t, e) => {
+                if v[c.0 as usize] == 1 {
+                    t
+                } else {
+                    e
+                }
+            }
+            Term::Leave(how, s) => {
+                sync(f, &v, m, *s);
+                return Exit::Left(*how);
+            }
+        };
+        b = edge.to.0 as usize;
+        // All at once: an argument may be another parameter of the same block.
+        let args: Vec<u64> = edge.args.iter().map(|a| v[a.0 as usize]).collect();
+        for (p, a) in f.blocks[b].params.iter().zip(args) {
+            v[p.0 as usize] = a;
+        }
+    }
+}
+
+/// Makes the guest state exact at `exit`.
+fn sync(f: &Function, v: &[u64], m: &mut Machine, exit: Snap) {
+    let (s, map) = f.snap(exit);
+    for &(r, x) in map {
+        m.regs[r.0 as usize] = v[x.0 as usize];
+    }
+    m.cycles += u64::from(s.cycles);
+    m.pc = match s.pc {
+        Pc::Const(pc) => pc,
+        Pc::Value(x) => v[x.0 as usize],
+    };
+}
+
+/// Runs a slow path with the exact state. If it resumes, dirty registers go back to being stale in the state, so that
+/// an exit that forgets one is caught.
+fn slow<T>(f: &Function, v: &[u64], m: &mut Machine, exit: Snap, h: impl FnOnce(&mut Machine) -> Slow<T>) -> Option<T> {
+    let (regs, pc) = (m.regs.clone(), m.pc);
+    sync(f, v, m, exit);
+    let (exact, at) = (m.regs.clone(), m.pc);
+    match h(m) {
+        Slow::Leave => None,
+        Slow::Resume(x) => {
+            assert!(m.regs == exact && m.pc == at, "a slow path changed registers and resumed");
+            (m.regs, m.pc) = (regs, pc);
+            m.cycles -= u64::from(f.snap(exit).0.cycles);
+            Some(x)
+        }
+    }
+}
+
+/// Where in the space's bytes an access lands, if it takes the fast path.
+fn fast(g: &Guest, m: &Machine, acc: Access, addr: u64, store: bool) -> Option<usize> {
+    let SpaceId(i) = acc.space;
+    let s = &g.spaces[i as usize];
+    if !addr.is_multiple_of(acc.bytes.into()) || addr & s.check_mask != s.check_value {
+        return None;
+    }
+    let at = (addr & s.offset_mask) as usize;
+    let blocked = store && s.protect.is_some_and(|p| m.spaces[i as usize].protect[at >> p.shift] != 0);
+    (!blocked).then_some(at)
+}
+
+/// The value at `at`, zero-extended.
+pub fn read(bytes: &[u8], acc: Access, at: usize) -> u64 {
+    let b = bytes[at..at + acc.bytes as usize].iter();
+    let join = |x, &b| x << 8 | u64::from(b);
+    if acc.big { b.fold(0, join) } else { b.rev().fold(0, join) }
+}
+
+/// Puts `value` at `at`.
+pub fn write(bytes: &mut [u8], acc: Access, at: usize, value: u64) {
+    let n = acc.bytes as usize;
+    for i in 0..n {
+        let byte = if acc.big { n - 1 - i } else { i };
+        bytes[at + i] = (value >> (8 * byte)) as u8;
+    }
+}

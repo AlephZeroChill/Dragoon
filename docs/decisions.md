@@ -1,0 +1,76 @@
+# Decisions
+
+## Open
+
+- **How to keep guest memory order on AArch64** when guest cores run in parallel. See
+  [memory-ordering.md](memory-ordering.md).
+- **Tail calls or host return prediction.** See [below](#one-entry-convention).
+
+## Made
+
+### MIT license
+
+GPLv3 projects such as Greedent64 and Eden can use MIT code. The reverse does not hold: Greedent64 is GPL-3.0, Poyo is
+GPL-2.0-or-later, and Emissary states no license. Learn from them, but copy nothing unless its owner releases it under
+MIT.
+
+### Smash Remix is the profile game
+
+Version 2.0.1 in attract mode, because it runs the same way every time without input.
+
+### Memory accesses stay as the guest wrote them
+
+No pass may reorder, merge, split or drop them. This keeps guests with several cores possible, and costs little now. See
+[memory-ordering.md](memory-ordering.md).
+
+### Rust compiler, small C core, C API
+
+See [Architecture](proposal.md#architecture). C waits until the IR settles, so there is none yet.
+
+### The evaluator defines the meaning
+
+`dragoon-ir`'s evaluator is written for reading. The C interpreter, both compile levels and every pass are tested against
+it. The interpreter should run the same IR as the compilers, so that a decoder is written once and the ways of running a
+guest cannot drift apart. The cost to watch is that code must be decoded to IR before its first run.
+
+### Timing never changes results
+
+Three choices in the [IR](ir.md) carry this:
+
+- Polls belong to the guest's path, never to region shape or compile level.
+- Slow paths see exact state and cycle counts.
+- A store that changes compiled code leaves the region.
+
+### One entry convention
+
+*Planned, not built.* The interpreter, copy-and-patch pieces and compiled regions should jump to each other through one
+calling convention per host, so that changing level costs one jump.
+
+- Clang's `musttail` with `preserve_none` compiles to a single jump on x86-64 Linux and Windows and on AArch64 Linux and
+  macOS (Clang 23.1.6). Rust's own guaranteed tail calls are still unstable (1.100).
+- Clang says the ABI of `preserve_none` [may change](https://clang.llvm.org/docs/AttributeReference.html#preserve-none),
+  so the build must test which registers it uses instead of assuming.
+- Cranelift 0.138.2 has no matching convention, so the step 4 prototype needs a small adapter at region edges.
+
+**Open question:** jumping everywhere gives up the host's return prediction, which Poyo gets from real calls and returns.
+`leave call` and `leave return` keep both choices open until it can be measured.
+
+### Beat the improved Greedent64
+
+Dragoon is compared with Greedent64 using the two settings from the [profile](profile-greedent64.md), not with today's
+version. Otherwise part of the gain would be a configuration fix.
+
+## Evidence for and against
+
+The main claim is that keeping guest registers live across a region makes code faster. The references disagree, so step 4
+has to test this first.
+
+- **For: Poyo.** It optimizes whole regions in SSA form. Its author measured 0.710 times Dolphin's time over 30 CPU
+  workloads, and 9.6% less time per update than static recompilation in Project+ (`DESIGN.md`).
+- **Against: Emissary.** It built region compilation and kept guest registers in host registers across a region. Neither
+  gained anything on its benchmark (`docs/jit-design.md`).
+
+Other lessons taken from them:
+
+- Poyo merged its two compile levels into one. Dragoon's fast level has to prove it is needed.
+- Poyo removed its disk cache of machine code, because compiling in memory was as fast and simpler. Dragoon plans none.
