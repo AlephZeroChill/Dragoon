@@ -1,17 +1,35 @@
 //! Finds the instructions of a region and turns them into IR.
 
-use crate::decode::{Carry, FloatOp, Insn, Operand, To, Width, decode};
-use crate::{CA, CR, CTR, FLOATS, INTERPRET, LR, MEMORY, PS0, PS1};
-use dragoon_ir::guest::Reg;
+use crate::decode::{Carry, FloatOp, Half, Insn, Operand, To, Width, decode};
+use crate::{CA, CR, CTR, FLOATS, GQR, INTERPRET, LR, MEMORY, NONE, PS0, RESERVE, RESERVED};
+use dragoon_ir::guest::{HelperId, Reg};
 use dragoon_ir::hash::Map;
 use dragoon_ir::ir::*;
 use dragoon_ir::{Builder, Function, Guest, Next, Outline, Place, Shape};
 use std::cell::RefCell;
 
 /// Decodes the code at `pc`. `fetch` gives the instruction at an address, or nothing if it must not be compiled.
-pub fn lift(g: &Guest, fetch: &dyn Fn(u32) -> Option<u32>, pc: u32, shape: Shape) -> Function {
+///
+/// `formats` is what the quantization registers hold now. The region leaves with `Why::Guard` before an instruction that
+/// finds another format there. Without them, instructions that need them are left to the emulator.
+pub fn lift(
+    g: &Guest,
+    fetch: &dyn Fn(u32) -> Option<u32>,
+    formats: Option<[u32; 8]>,
+    pc: u32,
+    shape: Shape,
+) -> Function {
+    let formats = formats.map(|all| all.map(|x| [x >> 16, x].map(Format::new)));
+    let known = |gqr: u8, store: bool| formats.and_then(|f| f[gqr as usize][usize::from(store)]);
+    let read = |pc: u32| {
+        Some(match decode(fetch(pc)?, pc) {
+            Insn::LoadPair { gqr, .. } if known(gqr, false).is_none() => Insn::Unknown,
+            Insn::StorePair { gqr, .. } if known(gqr, true).is_none() => Insn::Unknown,
+            insn => insn,
+        })
+    };
     let decoded = RefCell::new(Map::default());
-    let insn = |pc: u32| *decoded.borrow_mut().entry(pc).or_insert_with(|| Some(decode(fetch(pc)?, pc)));
+    let insn = |pc: u32| *decoded.borrow_mut().entry(pc).or_insert_with(|| read(pc));
     let next = |pc: u64| {
         let pc = pc as u32;
         let after = Some(pc.wrapping_add(4).into());
@@ -39,16 +57,25 @@ pub fn lift(g: &Guest, fetch: &dyn Fn(u32) -> Option<u32>, pc: u32, shape: Shape
     let out = Outline::new(shape, pc.into(), &next);
 
     let mut b = Builder::new(g, pc.into());
-    if out.instructions().any(|at| {
+    let floats = |insn| {
+        use Insn::*;
         matches!(
-            insn(at.pc as u32),
-            Some(Insn::Float { .. } | Insn::FloatCompare { .. } | Insn::LoadFloat { .. } | Insn::StoreFloat { .. })
+            insn,
+            Float { .. }
+                | Pair { .. }
+                | FloatCompare { .. }
+                | LoadFloat { .. }
+                | StoreFloat { .. }
+                | LoadPair { .. }
+                | StorePair { .. }
         )
-    }) {
+    };
+    if out.instructions().any(|at| insn(at.pc as u32).is_some_and(floats)) {
         b.assume(Type::I32, FLOATS, 1);
     }
     let blocks = out.blocks(&mut b);
-    let mut l = Lift { b, blocks, known: Known::default(), later: Map::default(), at: out.starts()[0], out: &out };
+    let (known, at) = (Known::default(), out.starts()[0]);
+    let mut l = Lift { b, blocks, formats: formats.unwrap_or_default(), known, later: Map::default(), at, out: &out };
     for &start in out.starts() {
         if let Some(&block) = l.blocks.get(&start) {
             l.b.switch(block);
@@ -93,6 +120,8 @@ struct Lift<'g> {
     b: Builder<'g>,
     out: &'g Outline,
     blocks: Map<Place, Block>,
+    /// For each quantization register, how it says to load and to store.
+    formats: [[Option<Format>; 2]; 8],
     /// The instruction being decoded.
     at: Place,
     known: Known,
@@ -105,21 +134,62 @@ struct Lift<'g> {
 struct Known {
     /// Fields of the condition register.
     compared: [Compared; 8],
-    /// Floating-point registers whose value is a single-precision number that this block has at hand.
-    singles: [Option<Single>; 32],
+    /// Halves of floating-point registers whose value is a single-precision number that this block has at hand.
+    singles: [Option<Single>; 64],
+    /// Quantization registers that have the expected formats for loads and for stores.
+    formats: [[bool; 2]; 8],
 }
 
 impl Default for Known {
     fn default() -> Self {
-        Self { compared: [Compared::No; 8], singles: [None; 32] }
+        Self { compared: [Compared::No; 8], singles: [None; 64], formats: Default::default() }
     }
 }
 
-/// A single-precision number. A loaded one may be a signaling NaN, which the register has as a quiet one.
+/// A single-precision number. A loaded one may be a signaling NaN.
 #[derive(Clone, Copy)]
 struct Single {
     v: Value,
     loaded: bool,
+}
+
+/// A number for half of a floating-point register, and the same in single precision if it is at hand.
+#[derive(Clone, Copy)]
+struct Number {
+    wide: Value,
+    single: Option<Single>,
+}
+
+/// How a quantization register says to load or store.
+#[derive(Clone, Copy)]
+struct Format {
+    /// 0 for a single-precision number. The others are integers: 4 and 6 have one byte, 5 and 7 two, the latter ones have a
+    /// sign.
+    kind: u32,
+    /// log2 of what a number is multiplied by when it is stored.
+    scale: i32,
+}
+
+impl Format {
+    /// The format in the lower half of `x`, unless it does not exist.
+    fn new(x: u32) -> Option<Self> {
+        let kind = x & 7;
+        // The scale has six bits and a sign. Single-precision numbers have none.
+        let scale = if kind == 0 { 0 } else { (x << 18) as i32 >> 26 };
+        (kind == 0 || kind >= 4).then_some(Self { kind, scale })
+    }
+
+    /// The bits that say this, and which ones they are.
+    fn bits(self) -> (u32, u32) {
+        if self.kind == 0 { (0, 7) } else { (self.kind | (self.scale as u32 & 63) << 8, 0x3f07) }
+    }
+
+    fn access(self) -> Access {
+        match self.kind {
+            0 => WORD,
+            kind => Access { bytes: 1 + (kind & 1) as u8, signed: kind >= 6, ..WORD },
+        }
+    }
 }
 
 /// The bits of a branch's BO: it does not look at the condition, does not count, or both.
@@ -426,6 +496,9 @@ impl Lift<'_> {
             Insn::ToSpecial { s, special } => {
                 let v = self.gpr(s);
                 self.b.write(Reg(special), v);
+                if (GQR..RESERVE).contains(&special) {
+                    self.known.formats[usize::from(special - GQR)] = [false; 2];
+                }
             }
             Insn::Load { d, a, y, bytes, signed, big, update } => {
                 let (base, offset) = self.address(a, y);
@@ -454,6 +527,100 @@ impl Lift<'_> {
                     self.b.store(WORD, base, offset + i32::from(r - s) * 4, v);
                 }
             }
+            Insn::LoadString { d, a, bytes } => {
+                let base = self.get(a);
+                let mut all = vec![];
+                for at in (0..bytes).step_by(4) {
+                    let mut part = |at: u8, bytes: u8| {
+                        let v = self.b.load(Access { bytes, ..WORD }, Type::I32, base, at.into());
+                        let up = 8 * (4 - at % 4 - bytes);
+                        if up == 0 { v } else { self.b.bin_imm(Bin::Shl, v, up.into()) }
+                    };
+                    all.push(match bytes - at {
+                        1 => part(at, 1),
+                        2 => part(at, 2),
+                        3 => {
+                            let (x, y) = (part(at, 2), part(at + 2, 1));
+                            self.b.bin(Bin::Or, x, y)
+                        }
+                        _ => part(at, 4),
+                    });
+                }
+                (d..).zip(all).for_each(|(r, v)| self.set(r % 32, v));
+            }
+            Insn::StoreString { s, a, bytes } => {
+                let base = self.get(a);
+                for (r, at) in (s..).zip((0..bytes).step_by(4)) {
+                    let v = self.gpr(r % 32);
+                    let mut part = |at: u8, bytes: u8| {
+                        let down = 8 * (4 - at % 4 - bytes);
+                        let v = if down == 0 { v } else { self.b.bin_imm(Bin::ShrU, v, down.into()) };
+                        self.b.store(Access { bytes, ..WORD }, base, at.into(), v);
+                    };
+                    match bytes - at {
+                        1 => part(at, 1),
+                        2 => part(at, 2),
+                        3 => {
+                            part(at, 2);
+                            part(at + 2, 1);
+                        }
+                        _ => part(at, 4),
+                    }
+                }
+            }
+            Insn::LoadReserved { d, a, y } => {
+                let (at, _) = self.address(a, y);
+                let v = self.b.load(WORD, Type::I32, at, 0);
+                self.b.write(Reg(RESERVE), at);
+                self.b.write(Reg(RESERVED), v);
+                self.set(d, v);
+            }
+            Insn::StoreReserved { s, a, y } => {
+                let (at, _) = self.address(a, y);
+                let reserve = self.b.read(Reg(RESERVE));
+                let same = self.b.cmp(Cmp::Eq, reserve, at);
+                // If something else is reserved, it fails. The emulator sees to that.
+                let [yes, no] = [self.b.block(), self.b.block()];
+                self.out.split(&mut self.b, [yes, no]);
+                self.b.branch(same, yes, no);
+                self.b.switch(no);
+                self.b.leave(Leave::Stop(INTERPRET));
+                self.b.switch(yes);
+                // Whether somebody has changed it is told by the value. If they stored the same one again, nobody can tell.
+                let (old, new) = (self.b.read(Reg(RESERVED)), self.gpr(s));
+                let found = self.b.cas(WORD, at, old, new);
+                let done = self.b.cmp(Cmp::Eq, found, old);
+                let none = self.b.iconst(Type::I32, NONE.into());
+                self.b.write(Reg(RESERVE), none);
+                let zero = self.b.iconst(Type::I1, 0);
+                self.set_field(0, [zero, zero, done, zero]);
+            }
+            Insn::LoadPair { d, a, y, gqr, one, update } => {
+                let format = self.format(gqr, false);
+                let (base, offset) = self.address(a, y);
+                let bytes = i32::from(format.access().bytes);
+                let first = self.load_number(format, base, offset);
+                let second = if one {
+                    let [wide, v] =
+                        [(Type::I64, 0x3ff0 << 48), (Type::I32, 0x3f80_0000)].map(|(t, x)| self.b.iconst(t, x));
+                    Number { wide, single: Some(Single { v, loaded: false }) }
+                } else {
+                    self.load_number(format, base, offset + bytes)
+                };
+                self.update(a, base, offset, update);
+                self.set_number(d, first);
+                self.set_number(d + 32, second);
+            }
+            Insn::StorePair { s, a, y, gqr, one, update } => {
+                let format = self.format(gqr, true);
+                let (base, offset) = self.address(a, y);
+                let acc = Access { signed: false, ..format.access() };
+                for i in 0..if one { 1 } else { 2 } {
+                    let v = self.quantized(format, s + i * 32);
+                    self.b.store(acc, base, offset + i32::from(i * acc.bytes), v);
+                }
+                self.update(a, base, offset, update);
+            }
             Insn::Clear { a, y } => {
                 let (base, offset) = self.address(a, y);
                 let base = self.b.bin_imm(Bin::Add, base, offset as u32 as u64);
@@ -466,35 +633,40 @@ impl Lift<'_> {
                 if width == Width::Single {
                     let v = self.b.load(WORD, Type::I32, base, offset);
                     self.update(a, base, offset, update);
-                    self.set_single(d, Single { v, loaded: true });
+                    let x = self.single(v, true);
+                    self.set_both(d, x);
                 } else {
                     let v = self.b.load(Access { bytes: 8, ..WORD }, Type::I64, base, offset);
                     self.update(a, base, offset, update);
-                    self.set_double(d, v);
+                    self.set_number(d, Number { wide: v, single: None });
                 }
             }
             Insn::StoreFloat { s, a, y, width, update } => {
                 let (base, offset) = self.address(a, y);
-                let (bytes, v) = match (width, self.known.singles[s as usize]) {
-                    (Width::Single, Some(Single { v, loaded: false })) => (4, v),
-                    (Width::Single, _) => {
-                        let v = self.fpr(s);
-                        (4, self.b.cast(Cast::FToF, Type::I32, v))
-                    }
-                    (Width::Double, _) => (8, self.fpr(s)),
-                    (Width::Word, _) => {
-                        let v = self.fpr(s);
+                let (bytes, v) = match width {
+                    Width::Single => (4, self.cut(s)),
+                    Width::Double => (8, self.number(s).wide),
+                    Width::Word => {
+                        let v = self.number(s).wide;
                         (4, self.low(v))
                     }
                 };
                 self.b.store(Access { bytes, ..WORD }, base, offset, v);
                 self.update(a, base, offset, update);
             }
-            Insn::Float { d, a, b, c, op, single } => self.float(d, [a, b, c], op, single),
+            Insn::Float { d, op, from, single } => {
+                let x = self.float(op, from, single);
+                if single { self.set_both(d, x) } else { self.set_number(d, x) }
+            }
+            Insn::Pair { d, each } => {
+                let [x, y] = each.map(|(op, from)| self.float(op, from, op.rounds()));
+                self.set_number(d, x);
+                self.set_number(d + 32, y);
+            }
             Insn::FloatCompare { field, a, b } => {
-                let (x, y) = match [a, b].map(|r| self.known.singles[r as usize]) {
-                    [Some(x), Some(y)] => (x.v, y.v),
-                    _ => (self.fpr(a), self.fpr(b)),
+                let (x, y) = match [a, b].map(|i| self.number(i)) {
+                    [Number { single: Some(x), .. }, Number { single: Some(y), .. }] => (x.v, y.v),
+                    [x, y] => (x.wide, y.wide),
                 };
                 // The same numbers as `crate::from_field` would give, or any with the same meaning.
                 let [less, greater, equal] =
@@ -640,54 +812,141 @@ impl Lift<'_> {
 
     // Floating point.
 
-    fn fpr(&mut self, r: u8) -> Value {
-        self.b.read(Reg(PS0 + u16::from(r)))
+    fn number(&mut self, i: Half) -> Number {
+        Number { wide: self.b.read(Reg(PS0 + u16::from(i))), single: self.known.singles[i as usize] }
     }
 
-    fn set_double(&mut self, r: u8, v: Value) {
-        self.b.write(Reg(PS0 + u16::from(r)), v);
-        self.known.singles[r as usize] = None;
+    fn set_number(&mut self, i: Half, x: Number) {
+        self.b.write(Reg(PS0 + u16::from(i)), x.wide);
+        self.known.singles[i as usize] = x.single;
     }
 
-    /// Sets both halves to a single-precision number.
-    fn set_single(&mut self, r: u8, single: Single) {
-        let wide = self.b.cast(Cast::FToF, Type::I64, single.v);
-        self.b.write(Reg(PS0 + u16::from(r)), wide);
-        self.b.write(Reg(PS1 + u16::from(r)), wide);
-        self.known.singles[r as usize] = Some(single);
+    /// Sets both halves of a register.
+    fn set_both(&mut self, r: u8, x: Number) {
+        self.set_number(r, x);
+        self.set_number(r + 32, x);
     }
 
-    fn float(&mut self, d: u8, [a, b, c]: [u8; 3], op: FloatOp, single: bool) {
-        const SIGN: u64 = 1 << 63;
-        let v = match op {
+    /// A single-precision number.
+    fn single(&mut self, v: Value, loaded: bool) -> Number {
+        // Results of arithmetic are never signaling NaNs, and converting them is simpler.
+        let wide = self.b.cast(if loaded { Cast::FWiden } else { Cast::FToF }, Type::I64, v);
+        Number { wide, single: Some(Single { v, loaded }) }
+    }
+
+    /// The bits of a number that a single-precision store writes.
+    fn cut(&mut self, i: Half) -> Value {
+        let x = self.number(i);
+        x.single.map_or_else(|| self.b.cast(Cast::FCut, Type::I32, x.wide), |x| x.v)
+    }
+
+    /// How a quantization register says to load or store. The region leaves here if it no longer says what it did when the
+    /// region was compiled.
+    fn format(&mut self, gqr: u8, store: bool) -> Format {
+        let format = self.formats[gqr as usize][usize::from(store)].unwrap();
+        if !std::mem::replace(&mut self.known.formats[gqr as usize][usize::from(store)], true) {
+            let up = if store { 0 } else { 16 };
+            let (bits, mask) = format.bits();
+            let v = self.b.read(Reg(GQR + u16::from(gqr)));
+            let v = self.b.bin_imm(Bin::And, v, u64::from(mask) << up);
+            let want = self.b.iconst(Type::I32, u64::from(bits) << up);
+            let same = self.b.cmp(Cmp::Eq, v, want);
+            self.b.guard(same);
+        }
+        format
+    }
+
+    fn load_number(&mut self, format: Format, base: Value, offset: i32) -> Number {
+        let v = self.b.load(format.access(), Type::I32, base, offset);
+        if format.kind == 0 {
+            return self.single(v, true);
+        }
+        // All of this is exact.
+        let v = self.b.cast(Cast::SToF, Type::I32, v);
+        let v = self.scale(v, -format.scale);
+        self.single(v, false)
+    }
+
+    /// The bits to store for a number.
+    fn quantized(&mut self, format: Format, i: Half) -> Value {
+        if format.kind == 0 {
+            return self.cut(i);
+        }
+        let x = self.number(i);
+        let v = x.single.map_or_else(|| self.b.cast(Cast::FToF, Type::I32, x.wide), |x| x.v);
+        let v = self.scale(v, format.scale);
+        // Too large ones become the closest integer here, and then the closest one that fits.
+        let mut v = self.b.cast(Cast::FToS, Type::I32, v);
+        let bits = 8 * u32::from(format.access().bytes);
+        let (least, most) =
+            if format.access().signed { (-1 << (bits - 1), (1 << (bits - 1)) - 1) } else { (0, (1 << bits) - 1) };
+        let [least, most] = [least, most].map(|x: i32| self.b.iconst(Type::I32, x as u32 as u64));
+        let low = self.b.cmp(Cmp::SLt, v, least);
+        v = self.b.select(low, least, v);
+        let high = self.b.cmp(Cmp::SLt, most, v);
+        self.b.select(high, most, v)
+    }
+
+    /// A single-precision number times a power of two.
+    fn scale(&mut self, v: Value, by: i32) -> Value {
+        if by == 0 {
+            return v;
+        }
+        let by = self.b.iconst(Type::I32, u64::from(2f32.powi(by).to_bits()));
+        self.b.bin(Bin::FMul, v, by)
+    }
+
+    /// The second factor of a single-precision multiplication. The hardware only takes 25 bits of it, rounded.
+    fn factor(&mut self, x: Number) -> Value {
+        if x.single.is_some() {
+            return x.wide;
+        }
+        let high = self.b.bin_imm(Bin::And, x.wide, !0x7ff_ffff);
+        let half = self.b.bin_imm(Bin::And, x.wide, 0x800_0000);
+        let v = self.b.bin(Bin::Add, high, half);
+        let nan = self.b.cmp(Cmp::FUn, x.wide, x.wide);
+        self.b.select(nan, x.wide, v)
+    }
+
+    /// The result of an instruction, or of half of it.
+    fn float(&mut self, op: FloatOp, from: [Half; 3], single: bool) -> Number {
+        let [a, b, c] = from.map(|i| self.number(i));
+        let wide = match op {
             FloatOp::Bin(op) => {
                 let y = if op == Bin::FMul { c } else { b };
                 // With single-precision operands, rounding twice gives the same as rounding once.
-                if let (true, [Some(x), Some(y)]) = (single, [a, y].map(|r| self.known.singles[r as usize])) {
+                if let (true, Some(x), Some(y)) = (single, a.single, y.single) {
                     let v = self.b.bin(op, x.v, y.v);
-                    return self.set_single(d, Single { v, loaded: false });
+                    return self.single(v, false);
                 }
-                let (x, y) = (self.fpr(a), self.fpr(y));
-                self.b.bin(op, x, y)
+                let y = if single && op == Bin::FMul { self.factor(y) } else { y.wide };
+                self.b.bin(op, a.wide, y)
             }
             FloatOp::Fused { sub, negate } => {
-                let [x, y, z] = [a, c, b].map(|r| self.fpr(r));
-                let v = self.b.fma(sub, x, y, z);
-                if negate {
+                let v = match [a, c, b].map(|x| x.single) {
+                    [Some(x), Some(y), Some(z)] if single => self.b.fma(sub, x.v, y.v, z.v),
+                    _ if single => {
+                        let y = self.factor(c);
+                        self.b.fma_single(sub, a.wide, y, b.wide)
+                    }
+                    _ => self.b.fma(sub, a.wide, c.wide, b.wide),
+                };
+                let v = if negate {
                     // But a NaN keeps its sign.
                     let nan = self.b.cmp(Cmp::FUn, v, v);
-                    let other = self.b.bin_imm(Bin::Xor, v, SIGN);
+                    let other = self.b.bin_imm(Bin::Xor, v, if single { 1 << 31 } else { 1 << 63 });
                     self.b.select(nan, v, other)
                 } else {
                     v
-                }
+                };
+                return if single { self.single(v, false) } else { Number { wide: v, single: None } };
             }
-            FloatOp::Round => match self.known.singles[b as usize] {
-                Some(single) => return self.set_single(d, single),
-                None => self.fpr(b),
+            FloatOp::Round => match b.single {
+                Some(Single { loaded: false, .. }) => return b,
+                _ => b.wide,
             },
             FloatOp::ToInt { nearest } => {
-                let x = self.fpr(b);
+                let x = b.single.map_or(b.wide, |x| x.v);
                 let whole = if nearest { self.b.un(Un::FNearest, x) } else { x };
                 let v = self.b.cast(Cast::FToS, Type::I32, whole);
                 let nan = self.b.cmp(Cmp::FUn, x, x);
@@ -696,27 +955,34 @@ impl Lift<'_> {
                 let v = self.wide(v);
                 self.b.bin_imm(Bin::Or, v, 0xfff8_0000 << 32)
             }
-            FloatOp::Move => self.fpr(b),
+            FloatOp::Move => return b,
             FloatOp::Neg | FloatOp::Abs | FloatOp::NegAbs => {
-                let x = self.fpr(b);
-                match op {
-                    FloatOp::Neg => self.b.bin_imm(Bin::Xor, x, SIGN),
-                    FloatOp::Abs => self.b.bin_imm(Bin::And, x, !SIGN),
-                    _ => self.b.bin_imm(Bin::Or, x, SIGN),
-                }
+                let mut change = |v, sign: u64| match op {
+                    FloatOp::Neg => self.b.bin_imm(Bin::Xor, v, sign),
+                    FloatOp::Abs => self.b.bin_imm(Bin::And, v, !sign),
+                    _ => self.b.bin_imm(Bin::Or, v, sign),
+                };
+                let single = b.single.map(|x| Single { v: change(x.v, 1 << 31), ..x });
+                return Number { wide: change(b.wide, 1 << 63), single };
             }
             FloatOp::Select => {
-                let [x, y, z] = [a, c, b].map(|r| self.fpr(r));
-                let zero = self.b.iconst(Type::I64, 0);
+                let (x, ty) = a.single.map_or((a.wide, Type::I64), |x| (x.v, Type::I32));
+                let zero = self.b.iconst(ty, 0);
                 let positive = self.b.cmp(Cmp::FLe, zero, x);
-                self.b.select(positive, y, z)
+                let single = b.single.zip(c.single).map(|(no, yes)| Single {
+                    v: self.b.select(positive, yes.v, no.v),
+                    loaded: yes.loaded || no.loaded,
+                });
+                return Number { wide: self.b.select(positive, c.wide, b.wide), single };
             }
+            FloatOp::Reciprocal => self.b.compute(HelperId(0), &[b.wide]),
+            FloatOp::Root => self.b.compute(HelperId(1), &[b.wide]),
         };
         if single {
-            let v = self.b.cast(Cast::FToF, Type::I32, v);
-            self.set_single(d, Single { v, loaded: false });
+            let v = self.b.cast(Cast::FToF, Type::I32, wide);
+            self.single(v, false)
         } else {
-            self.set_double(d, v);
+            Number { wide, single: None }
         }
     }
 }

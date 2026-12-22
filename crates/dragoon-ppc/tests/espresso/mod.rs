@@ -4,12 +4,14 @@
 #![allow(dead_code)]
 
 mod interpreter;
+#[path = "../../../dragoon-ir/tests/toy/paper.rs"]
+mod paper;
 
 use dragoon_ir::Function;
 use dragoon_ir::guest::*;
 use dragoon_ir::ir::{Access, Assumption, Leave, Op, Type};
 use dragoon_ir::verify::verify;
-use dragoon_ppc::{FLOATS, INTERPRET, Offsets, PS0, PS1, field, guest, lift};
+use dragoon_ppc::{FLOATS, INTERPRET, NONE, Offsets, PS0, PS1, field, guest, lift};
 use dragoon_runtime::*;
 use dragoon_testing::{Linking, Mode, Totals};
 use std::collections::{HashMap, HashSet};
@@ -35,6 +37,10 @@ pub struct State {
     pub lr: u32,
     pub ctr: u32,
     pub ca: u32,
+    pub gqr: [u32; 8],
+    /// The address that is reserved, and what was there.
+    pub reserve: u32,
+    pub reserved: u32,
     /// Changes with every instruction the decoder does not know.
     pub odd: u32,
     pub cycles: u64,
@@ -63,6 +69,9 @@ const OFFSETS: Offsets = Offsets {
     lr: offset_of!(State, lr) as u32,
     ctr: offset_of!(State, ctr) as u32,
     ca: offset_of!(State, ca) as u32,
+    gqr: offset_of!(State, gqr) as u32,
+    reserve: offset_of!(State, reserve) as u32,
+    reserved: offset_of!(State, reserved) as u32,
 };
 
 /// Where things are in host memory: before the window the links, behind it a spare page and the tables.
@@ -158,6 +167,21 @@ impl State {
         }
     }
 
+    /// The byte so many bytes behind an address, even if that is behind the window's end.
+    fn load_near(&self, (addr, more): (u32, usize)) -> u8 {
+        self.load(addr, more + 1) as u8
+    }
+
+    fn store_near(&mut self, (addr, more): (u32, usize), byte: u8) {
+        let before = self.load(addr, more + 1) & !0xff;
+        self.store(addr, more + 1, before | u64::from(byte));
+    }
+
+    /// Whether the next instruction is a reserved store.
+    fn reserves(&self) -> bool {
+        self.load(self.pc as u32, 4) & 0xfc00_07ff == 31 << 26 | 150 << 1 | 1
+    }
+
     /// Runs with the interpreter until the deadline passes or the pc is [`HALT`].
     pub fn interpret(&mut self) {
         while self.pc != HALT && !self.step() {}
@@ -185,6 +209,14 @@ unsafe extern "C" fn slow_store(state: *mut u8, exit: *const Exit, addr: u64, va
     }
     unsafe { exit.resume(state, &LAYOUT) };
     0
+}
+
+unsafe extern "C" fn reciprocal(_: *mut u8, _: *const Exit, x: u64, _: u64, _: u64, _: u64) -> u64 {
+    interpreter::reciprocal(x)
+}
+
+unsafe extern "C" fn root(_: *mut u8, _: *const Exit, x: u64, _: u64, _: u64, _: u64) -> u64 {
+    interpreter::root(x)
 }
 
 struct Compiled {
@@ -216,6 +248,8 @@ pub struct Jit {
     /// Stores that changed compiled code, and stops that were asked for.
     pub changed: u64,
     pub stopped: u64,
+    /// How often a quantization register had another format than expected, by the pc where it happened.
+    pub formats: HashMap<u32, u32>,
 }
 
 // Regions only have plain data and code.
@@ -231,6 +265,8 @@ pub enum Next {
     Enter,
     /// The same, but in a region without merged checks.
     Careful,
+    /// The same, but with new code. See [`Jit::reformat`].
+    Reformat,
     /// Interpret one instruction.
     Step,
     /// The deadline has passed.
@@ -242,7 +278,7 @@ impl Jit {
         assert!(!mode.guard, "every address is plain memory here");
         let mode = mode.possible();
         let (guest, mut memory) = (plan.guest(), Memory::new(64 << 20));
-        let handlers = Handlers { load: slow_load, store: slow_store, helpers: vec![] };
+        let handlers = Handlers { load: slow_load, store: slow_store, helpers: vec![reciprocal, root] };
         let layout = Layout { patch: mode.link == Linking::Patch, ..plan.layout() };
         let mut compiler = mode.how.compiler(Setup { guest: guest.clone(), layout, handlers });
         Self {
@@ -260,6 +296,7 @@ impl Jit {
             stopped: 0,
             several: false,
             fresh: HashSet::new(),
+            formats: HashMap::new(),
         }
     }
 
@@ -291,7 +328,9 @@ impl Jit {
             let w = s.load(pc, 4) as u32;
             Some(w)
         };
-        let mut f = lift(&self.guest, &fetch, pc, self.mode.shape);
+        // Where the formats change again and again, every one of these instructions is left to the interpreter.
+        let formats = (self.formats.get(&pc) < Some(&3)).then_some(s.gqr);
+        let mut f = lift(&self.guest, &fetch, formats, pc, self.mode.shape);
         let guest = &self.guest;
         let valid = |f: &Function| verify(guest, f).unwrap_or_else(|e| panic!("{e}\n{}", f.display(guest)));
         valid(&f);
@@ -357,8 +396,19 @@ impl Jit {
             Why::Left(Leave::Stop(INTERPRET)) | Why::Slow(_) => Next::Step,
             Why::Left(_) => Next::Enter,
             Why::Check => Next::Careful,
-            Why::Guard | Why::Call => unreachable!(),
+            // Reserved stores leave like this if they are misaligned or go to a page with code.
+            Why::Guard if s.reserves() => Next::Step,
+            Why::Guard => Next::Reformat,
+            Why::Call => unreachable!(),
         }
+    }
+
+    /// Forgets the region at the state's pc, whose first instruction found a format that it was not compiled for.
+    pub fn reformat(&mut self, s: &State) {
+        let pc = s.pc as u32;
+        *self.formats.entry(pc).or_default() += 1;
+        let gone = [false, true].iter().filter_map(|&careful| self.regions.remove_entry(&(pc, careful))).collect();
+        self.unlink(s, gone);
     }
 
     /// Forgets the regions with code in the pages that a store has changed.
@@ -409,6 +459,10 @@ impl Jit {
                     Next::Careful => {
                         self.totals.failed += 1;
                         careful = true;
+                        continue;
+                    }
+                    Next::Reformat => {
+                        self.reformat(s);
                         continue;
                     }
                     Next::Step => {}
@@ -479,6 +533,9 @@ impl Window {
             lr: HALT as u32,
             ctr: 0,
             ca: 0,
+            gqr: [0; 8],
+            reserve: NONE,
+            reserved: 0,
             odd: 0,
             cycles: 0,
             deadline: i64::MAX as u64,
@@ -510,6 +567,7 @@ impl State {
         (self.gpr, self.fpr, self.cr) = (other.gpr, other.fpr, other.cr);
         (self.lr, self.ctr, self.ca, self.odd) = (other.lr, other.ctr, other.ca, other.odd);
         (self.cycles, self.deadline, self.pc) = (other.cycles, other.deadline, other.pc);
+        (self.gqr, self.reserve, self.reserved) = (other.gqr, other.reserve, other.reserved);
         self.changed.clear();
     }
 
@@ -528,6 +586,8 @@ impl State {
             assert!(a == b, "{what}: cr{i} is {a:04b} and {b:04b}");
         }
         let rest = |s: &Self| (s.pc, s.next, s.lr, s.ctr, s.ca, s.odd, s.cycles, s.deadline);
+        assert!(rest(self) == rest(other), "{what}: {:x?} and {:x?}", rest(self), rest(other));
+        let rest = |s: &Self| (s.gqr, s.reserve, s.reserved);
         assert!(rest(self) == rest(other), "{what}: {:x?} and {:x?}", rest(self), rest(other));
     }
 }

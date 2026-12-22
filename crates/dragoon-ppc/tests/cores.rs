@@ -156,6 +156,7 @@ fn run(core: usize, s: &mut State, all: &Shared) {
                 continue;
             }
             Next::Stop => continue,
+            Next::Reformat => unreachable!(),
             Next::Step => drop(inside),
         }
         // This may change code, so everybody has to leave it first.
@@ -176,6 +177,15 @@ impl Drop for Gone<'_> {
     }
 }
 
+const MODE: Mode = Mode {
+    shape: Shape { size: 99, follow: true, live: Live::Loops, inline: 20, entries: true },
+    merge: true,
+    guard: false,
+    polls: Some(1.0),
+    link: Linking::Patch,
+    how: X64,
+};
+
 fn cores(how: How) {
     let (mut together, mut alone) = (Window::new(PLAN), Window::new(PLAN));
     code(&mut together);
@@ -189,15 +199,7 @@ fn cores(how: How) {
     };
     let mut got: Vec<_> = (0..4).map(|i| core(&mut together, i)).collect();
     let stops = got.iter().map(|s| unsafe { AtomicU8::from_ptr(s.stop.as_ptr()) }).collect();
-    let mode = Mode {
-        shape: Shape { size: 99, follow: true, live: Live::Loops, inline: 20, entries: true },
-        merge: true,
-        guard: false,
-        polls: Some(1.0),
-        link: Linking::Patch,
-        how,
-    };
-    let mut jit = Jit::new(mode, PLAN, WRITER..READER + 0x1000);
+    let mut jit = Jit::new(Mode { how, ..MODE }, PLAN, WRITER..READER + 0x1000);
     jit.several = true;
     let jit = Mutex::new(jit);
     let all = Shared { jit, inside: RwLock::new(()), stops, cycles: Default::default(), calls: 0.into() };
@@ -243,12 +245,61 @@ fn cores(how: How) {
     together.compare(&mut alone, &"together");
 }
 
+/// All cores count in the same place, with reserved loads and stores. No count may get lost.
+fn counts(how: How) {
+    const TIMES: u32 = 300_000;
+    let mut w = Window::new(PLAN);
+    let bne = |by: u32| 16 << 26 | 4 << 21 | 2 << 16 | by & 0xfffc;
+    let code = [
+        31 << 26 | 9 << 21 | 10 << 11 | 20 << 1,
+        addi(9, 9, 1),
+        31 << 26 | 9 << 21 | 10 << 11 | 150 << 1 | 1,
+        bne(12u32.wrapping_neg()),
+        16 << 26 | 16 << 21 | 16u32.wrapping_neg() & 0xfffc,
+        19 << 26 | 20 << 21 | 16 << 1,
+    ];
+    for (i, x) in code.iter().enumerate() {
+        w.bytes()[WRITER as usize + i * 4..][..4].copy_from_slice(&u32::to_be_bytes(*x));
+    }
+    let mut mode = Mode { how, ..MODE };
+    // Where the state is written back in every round, there is more time between the two.
+    mode.shape.live = Live::Nowhere;
+    let jit = Mutex::new(Jit::new(mode, PLAN, WRITER..WRITER + 0x100));
+    let mut cores: Vec<_> = (0..4).map(|_| w.core()).collect();
+    std::thread::scope(|scope| {
+        for s in &mut cores {
+            (s.pc, s.gpr[10], s.ctr) = (WRITER.into(), 0x8000, TIMES);
+            let jit = &jit;
+            scope.spawn(move || {
+                while s.pc != HALT {
+                    let region = jit.lock().unwrap().find(s, false).unwrap().unwrap();
+                    assert!(matches!(unsafe { Jit::enter(s, region) }, Next::Enter));
+                }
+            });
+        }
+    });
+    assert_eq!(cores[0].load(0x8000, 4), u64::from(TIMES) * 4);
+}
+
+const X64: How = How::X64(dragoon_x64::Tuning { thorough_registers: false });
+const CRANELIFT: How = How::Cranelift(dragoon_cranelift::Tuning { optimize: false, thorough_registers: false });
+
 #[test]
 fn x64() {
-    cores(How::X64(dragoon_x64::Tuning { thorough_registers: false }));
+    cores(X64);
 }
 
 #[test]
 fn cranelift() {
-    cores(How::Cranelift(dragoon_cranelift::Tuning { optimize: false, thorough_registers: false }));
+    cores(CRANELIFT);
+}
+
+#[test]
+fn x64_counts() {
+    counts(X64);
+}
+
+#[test]
+fn cranelift_counts() {
+    counts(CRANELIFT);
 }

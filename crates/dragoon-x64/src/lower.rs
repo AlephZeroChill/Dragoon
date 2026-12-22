@@ -969,7 +969,12 @@ impl Lower<'_> {
                 let d = self.fresh(class(float));
                 ops.insert(0, made(d));
                 self.push(M::Load { to, ty, float, exit }, &ops);
-                d
+                if !float && self.floats(v) {
+                    // Now, once, and not at every use.
+                    self.make(M::ToVector(ty == Type::I64), RegClass::Float, &[d])
+                } else {
+                    d
+                }
             }
             Op::Store { acc, base, offset, value, known, exit } => {
                 let mut ops = vec![];

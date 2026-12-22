@@ -1,8 +1,8 @@
 //! A PowerPC interpreter written from the manual without looking at the decoder. Bits are numbered as the manual does, from
 //! the highest. It has the simplifications that `dragoon_ppc` lists.
 
-use super::State;
-use dragoon_ppc::{field, from_field};
+use super::{State, paper};
+use dragoon_ppc::{NONE, field, from_field};
 
 /// The bits from `first` to `last`, maybe going round.
 fn mask(first: u32, last: u32) -> u32 {
@@ -30,11 +30,55 @@ fn to_single(x: u64) -> u32 {
     (f64::from_bits(x) as f32).to_bits()
 }
 
-fn to_double(x: u32) -> u64 {
+/// What a single load makes of a number.
+fn loaded(x: u32) -> u64 {
     if f32::from_bits(x).is_nan() {
-        return u64::from(x >> 31) << 63 | 0x7ff8 << 48 | u64::from(x & 0x3f_ffff) << 29;
+        return u64::from(x >> 31) << 63 | 0x7ff << 52 | u64::from(x & 0x7f_ffff) << 29;
     }
     f64::from(f32::from_bits(x)).to_bits()
+}
+
+/// What a single store makes of a number.
+fn stored(x: u64) -> u32 {
+    let exponent = x >> 52 & 0x7ff;
+    if exponent > 896 || !(874..=896).contains(&exponent) {
+        return (x >> 62 << 30) as u32 | (x << 5 >> 34) as u32;
+    }
+    let mut fraction = 1 << 52 | x << 12 >> 12;
+    (exponent..897).for_each(|_| fraction >>= 1);
+    (x >> 63 << 31) as u32 | (fraction >> 29) as u32
+}
+
+/// The second factor of a single-precision multiplication: 24 bits of its fraction, rounded half up.
+fn factor(x: u64) -> u64 {
+    if is_nan(x) { x } else { ((x >> 27) + 1) >> 1 << 28 }
+}
+
+/// Stand-ins for the hardware's estimates, which are not exact either.
+pub fn reciprocal(x: u64) -> u64 {
+    result(1.0 / f64::from_bits(x), &[x]) & !0x1ff_ffff_ffff
+}
+
+pub fn root(x: u64) -> u64 {
+    result(1.0 / f64::from_bits(x).sqrt(), &[x]) & !0xff_ffff_ffff
+}
+
+fn negated(x: u64) -> u64 {
+    if is_nan(x) { x } else { x ^ 1 << 63 }
+}
+
+/// `a * c + b` or minus it, maybe with the other sign, rounded once.
+fn fused(single: bool, sub: bool, negate: bool, [a, b, c]: [u64; 3]) -> u64 {
+    let c = if single { factor(c) } else { c };
+    let [x, y, z] = [a, c, b].map(f64::from_bits);
+    let r = result(x.mul_add(y, if sub { -z } else { z }), &[a, c, b]);
+    let r =
+        if single { paper::fma_once(sub, [a, c, b]).unwrap_or_else(|| to_single(r)) } else { return neg(r, negate) };
+    neg(loaded(r), negate)
+}
+
+fn neg(x: u64, negate: bool) -> u64 {
+    if negate { negated(x) } else { x }
 }
 
 impl State {
@@ -53,7 +97,7 @@ impl State {
     }
 
     fn single(&mut self, d: usize, x: u64) {
-        self.fpr[d] = [to_double(to_single(x)); 2];
+        self.fpr[d] = [loaded(to_single(x)); 2];
     }
 
     /// Runs one instruction. True if it polled and the deadline has passed.
@@ -78,6 +122,7 @@ impl State {
         let mut record = w & 1 != 0;
         let rotated = |n: u32| rs.rotate_left(n) & mask(f(21, 25), f(26, 30));
         match f(0, 5) {
+            4 if w & 1 == 0 && self.paired(w, [d, a, b, c]) => {}
             7 => (to_d, record) = (Some((ra.wrapping_mul(si), ca)), false),
             8 => (to_d, record) = (Some(sum(!ra, si, 1)), false),
             10 if w >> 21 & 1 == 0 => self.compared(f(6, 8), ra, ui),
@@ -194,6 +239,46 @@ impl State {
                         self.cr[i as usize] = from_field(rs >> (28 - 4 * i) & 15);
                     }
                 }
+                339 | 467 if b == 28 && a & 8 == 0 => {
+                    let special = &mut self.gqr[a & 7];
+                    if f(21, 30) == 467 { *special = rs } else { self.gpr[d] = *special }
+                }
+                20 => {
+                    let at = base.wrapping_add(rb);
+                    self.gpr[d] = self.load(at, 4) as u32;
+                    (self.reserve, self.reserved) = (at, self.gpr[d]);
+                }
+                150 if w & 1 != 0 => {
+                    let at = base.wrapping_add(rb);
+                    let ok = at & 1 == 0 && self.reserve == at && self.load(at, 4) == self.reserved.into();
+                    if ok {
+                        self.store(at, 4, rs.into());
+                    }
+                    self.reserve = NONE;
+                    self.cr[0] = from_field(if ok { 2 } else { 0 });
+                }
+                x @ (597 | 725) => {
+                    let n = if b == 0 { 32 } else { b };
+                    // Bytes one after the other, but behind the window's end they are where they are for a whole word.
+                    let place = |i: usize| {
+                        let first = if i % 4 == 2 && i + 1 == n { i } else { i & !3 };
+                        (base.wrapping_add(first as u32), i - first)
+                    };
+                    let used: Vec<usize> = (0..n).map(|i| (d + i / 4) % 32).collect();
+                    if x == 725 {
+                        for (i, &r) in used.iter().enumerate() {
+                            let byte = self.gpr[r].to_be_bytes()[i % 4];
+                            self.store_near(place(i), byte);
+                        }
+                    } else if a != 0 && used.contains(&a) {
+                        self.unknown(w);
+                    } else {
+                        used.iter().for_each(|&r| self.gpr[r] = 0);
+                        for (i, r) in used.into_iter().enumerate() {
+                            self.gpr[r] |= u32::from(self.load_near(place(i))) << (24 - 8 * (i % 4));
+                        }
+                    }
+                }
                 339 | 467 if matches!((a, b), (8 | 9, 0)) => {
                     let special = if a == 8 { &mut self.lr } else { &mut self.ctr };
                     if f(21, 30) == 467 { *special = rs } else { self.gpr[d] = *special }
@@ -225,6 +310,13 @@ impl State {
             47 => (d..32).for_each(|r| {
                 self.store(base.wrapping_add(si).wrapping_add((r - d) as u32 * 4), 4, self.gpr[r].into())
             }),
+            op @ (56 | 57 | 60 | 61) => {
+                let offset = (f(20, 31) << 20) as i32 >> 20;
+                let at = base.wrapping_add(offset as u32);
+                if !self.quantized(op >= 60, op & 1 != 0, [d, a], at, f(16, 16) != 0, f(17, 19) as usize) {
+                    self.unknown(w);
+                }
+            }
             op @ (32..=45 | 48..=55) => {
                 if !self.access(op - 32, d, a, base.wrapping_add(si)) {
                     self.unknown(w);
@@ -279,10 +371,10 @@ impl State {
             6 => self.store(at, 2, self.gpr[d].into()),
             8 => {
                 let x = self.load(at, 4) as u32;
-                self.fpr[d] = [to_double(x); 2];
+                self.fpr[d] = [loaded(x); 2];
             }
             9 => self.fpr[d][0] = self.load(at, 8),
-            10 => self.store(at, 4, to_single(self.fpr[d][0]).into()),
+            10 => self.store(at, 4, stored(self.fpr[d][0]).into()),
             11 => self.store(at, 8, self.fpr[d][0]),
             _ => return false,
         }
@@ -295,18 +387,17 @@ impl State {
     /// Floating point. False if this instruction is not known.
     fn arithmetic(&mut self, single: bool, number: u32, [d, a, b, c]: [usize; 4]) -> bool {
         let [xa, xb, xc] = [a, b, c].map(|r| self.fpr[r][0]);
-        let [fa, fb, fc] = [xa, xb, xc].map(f64::from_bits);
-        let negated = |x: u64| if is_nan(x) { x } else { x ^ 1 << 63 };
+        let [fa, fb] = [xa, xb].map(f64::from_bits);
+        let product = |c: u64| result(fa * f64::from_bits(c), &[xa, c]);
         let r = match number & 31 {
             18 => result(fa / fb, &[xa, xb]),
             20 => result(fa - fb, &[xa, xb]),
             21 => result(fa + fb, &[xa, xb]),
-            25 => result(fa * fc, &[xa, xc]),
-            28 => result(fa.mul_add(fc, -fb), &[xa, xc, xb]),
-            29 => result(fa.mul_add(fc, fb), &[xa, xc, xb]),
-            30 => negated(result(fa.mul_add(fc, -fb), &[xa, xc, xb])),
-            31 => negated(result(fa.mul_add(fc, fb), &[xa, xc, xb])),
+            25 => product(if single { factor(xc) } else { xc }),
+            x @ 28..=31 => fused(single, x & 1 == 0, x >= 30, [xa, xb, xc]),
+            24 if single => reciprocal(xb),
             _ if single => return false,
+            26 => root(xb),
             23 => {
                 if fa >= 0.0 {
                     xc
@@ -339,6 +430,97 @@ impl State {
             self.single(d, r)
         } else {
             self.fpr[d][0] = r
+        }
+        true
+    }
+
+    /// Two numbers at a time. False if this instruction is not known.
+    fn paired(&mut self, w: u32, [d, a, b, c]: [usize; 4]) -> bool {
+        let (ra, rb, rc) = (self.fpr[a], self.fpr[b], self.fpr[c]);
+        let float = f64::from_bits;
+        let round = |x: u64| loaded(to_single(x));
+        let sum = |x: u64, y: u64| round(result(float(x) + float(y), &[x, y]));
+        let product = |x: u64, y: u64| round(result(float(x) * float(factor(y)), &[x, factor(y)]));
+        let both = |f: &dyn Fn(usize) -> u64| [f(0), f(1)];
+        let number = w >> 1 & 0x3ff;
+        self.fpr[d] = match number & 31 {
+            6 | 7 => {
+                let base = if a == 0 { 0 } else { self.gpr[a] };
+                let at = base.wrapping_add(self.gpr[b]);
+                let gqr = (number >> 6 & 7) as usize;
+                return self.quantized(number & 1 != 0, number & 32 != 0, [d, a], at, number & 512 != 0, gqr);
+            }
+            10 => [sum(ra[0], rb[1]), round(rc[1])],
+            11 => [round(rc[0]), sum(ra[0], rb[1])],
+            x @ (12 | 13) => both(&|i| product(ra[i], rc[x as usize - 12])),
+            x @ (14 | 15) => both(&|i| fused(true, false, false, [ra[i], rb[i], rc[x as usize - 14]])),
+            18 => both(&|i| round(result(float(ra[i]) / float(rb[i]), &[ra[i], rb[i]]))),
+            20 => both(&|i| round(result(float(ra[i]) - float(rb[i]), &[ra[i], rb[i]]))),
+            21 => both(&|i| sum(ra[i], rb[i])),
+            23 => both(&|i| if float(ra[i]) >= 0.0 { rc[i] } else { rb[i] }),
+            24 => both(&|i| round(reciprocal(rb[i]))),
+            25 => both(&|i| product(ra[i], rc[i])),
+            26 => both(&|i| round(root(rb[i]))),
+            x @ 28..=31 => both(&|i| fused(true, x & 1 == 0, x >= 30, [ra[i], rb[i], rc[i]])),
+            _ => match number {
+                0 | 32 | 64 | 96 => {
+                    let i = (number >> 6) as usize;
+                    self.compared(d as u32 / 4, float(ra[i]), float(rb[i]));
+                    return true;
+                }
+                40 => rb.map(|x| x ^ 1 << 63),
+                72 => rb,
+                136 => rb.map(|x| x | 1 << 63),
+                264 => rb.map(|x| x & !(1 << 63)),
+                528 => [ra[0], rb[0]],
+                560 => [ra[0], rb[1]],
+                592 => [ra[1], rb[0]],
+                624 => [ra[1], rb[1]],
+                _ => return false,
+            },
+        };
+        true
+    }
+
+    /// A load or store of two numbers, or `one`, in the format that a register says. False if there is no such thing.
+    fn quantized(&mut self, store: bool, update: bool, [d, a]: [usize; 2], at: u32, one: bool, gqr: usize) -> bool {
+        let format = self.gqr[gqr] >> if store { 0 } else { 16 };
+        let (kind, scale) = (format & 7, (format >> 8 & 63) as i32);
+        let scale = 2f64.powi(if scale >= 32 { scale - 64 } else { scale });
+        // How many bytes, and the smallest and the largest number.
+        let (bytes, least, most) = match kind {
+            0 => (4, 0.0, 0.0),
+            4 => (1, 0.0, 255.0),
+            5 => (2, 0.0, 65535.0),
+            6 => (1, -128.0, 127.0),
+            7 => (2, -32768.0, 32767.0),
+            _ => return false,
+        };
+        if update && a == 0 {
+            return false;
+        }
+        for i in 0..if one { 1 } else { 2 } {
+            let at = at.wrapping_add((i * bytes) as u32);
+            if store {
+                let x = self.fpr[d][i];
+                let small = f64::from(f32::from_bits(to_single(x))) * scale;
+                let whole = if small.is_nan() { 0 } else { small.clamp(least, most) as i32 };
+                self.store(at, bytes, if kind == 0 { stored(x).into() } else { whole as u64 });
+            } else {
+                let x = self.load(at, bytes);
+                let whole = match kind {
+                    6 => (x as i8).into(),
+                    7 => (x as i16).into(),
+                    _ => x as i32,
+                };
+                self.fpr[d][i] = if kind == 0 { loaded(x as u32) } else { (f64::from(whole) / scale).to_bits() };
+            }
+        }
+        if !store && one {
+            self.fpr[d][1] = 1f64.to_bits();
+        }
+        if update {
+            self.gpr[a] = at;
         }
         true
     }

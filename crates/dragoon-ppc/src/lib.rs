@@ -1,13 +1,20 @@
 //! Step 6's first decoder: 32-bit PowerPC code, as Gekko, Broadway and Espresso run it, to Dragoon IR.
 //!
-//! It knows integer code, branches, and ordinary floating point. Everything else, paired singles included, ends a region
-//! with [`INTERPRET`]: the emulator runs one instruction itself and carries on.
+//! It knows integer code, branches, floating point and paired singles. Everything else ends a region with [`INTERPRET`]:
+//! the emulator runs one instruction itself and carries on.
 //!
 //! It is simpler than the hardware in these ways, which an emulator's interpreter has to copy:
 //! - XER's summary overflow bit is taken to be 0. Instructions that may set it are left to the emulator.
-//! - Rounding is always to nearest, very small numbers stay as they are, and FPSCR is not kept.
-//! - Single-precision arithmetic rounds a double-precision result. For a fused multiply-add that is not always the same.
-//! - A NaN follows the IR's rule, and one that a single load or store converts becomes quiet.
+//! - FPSCR is not kept. Numbers are rounded as the emulator has told the processor, which must be to nearest, because
+//!   conversions to an integer do that. It also says whether very small results become zero.
+//! - A NaN follows the IR's rule.
+//! - `sync` and its relatives do nothing. That is only right for code that needs no order between a store and a load.
+//!
+//! Single-precision instructions round once, whatever is in their operands, and a second factor only counts with 25 bits,
+//! as in the hardware. The emulator supplies the two estimates, see [`guest`].
+//!
+//! The format of a quantized access is in a register that hardly ever changes. A region is compiled for what is there at
+//! that moment, and leaves with `Why::Guard` if it finds something else. The emulator has to compile it again then.
 //!
 //! An instruction that accesses memory several times starts again from the beginning if one of its accesses leaves the
 //! region. Stores to plain memory then happen twice, with the same values.
@@ -37,6 +44,14 @@ pub const LR: u16 = 104;
 pub const CTR: u16 = 105;
 /// Index of XER's carry bit, 0 or 1.
 pub const CA: u16 = 106;
+/// Index of the first of 8 quantization registers.
+pub const GQR: u16 = 107;
+/// Index of the address that `lwarx` has reserved. [`NONE`] and other odd numbers mean that there is none.
+pub const RESERVE: u16 = 115;
+/// Index of what was there.
+pub const RESERVED: u16 = 116;
+/// See [`RESERVE`].
+pub const NONE: u32 = 1;
 /// The memory space.
 pub const MEMORY: SpaceId = SpaceId(0);
 
@@ -55,24 +70,38 @@ pub struct Offsets {
     pub ctr: u32,
     /// XER's carry bit, 32 bits.
     pub ca: u32,
+    /// The 8 quantization registers, 32 bits each.
+    pub gqr: u32,
+    /// The address that `lwarx` has reserved, 32 bits. See [`RESERVE`].
+    pub reserve: u32,
+    /// What was there, 32 bits.
+    pub reserved: u32,
 }
 
 /// The guest, for a state structure with these offsets and this memory. Its addresses must have 32 bits.
+///
+/// It has two helpers that only compute something: what `fres` and `frsqrte` give for a number. Both get and return the
+/// bits of a double. Single-precision instructions round the result.
 pub fn guest(at: Offsets, memory: Space) -> Guest {
     assert_eq!(memory.addr, Type::I32);
     let reg = |i: u32| match i as u16 {
         LR => ("lr".into(), Type::I32, at.lr),
         CTR => ("ctr".into(), Type::I32, at.ctr),
         CA => ("ca".into(), Type::I32, at.ca),
+        RESERVE => ("reserve".into(), Type::I32, at.reserve),
+        RESERVED => ("reserved".into(), Type::I32, at.reserved),
+        GQR.. => (format!("gqr{}", i - 107), Type::I32, at.gqr + (i - 107) * 4),
         CR.. => (format!("cr{}", i - 96), Type::I64, at.cr + (i - 96) * 8),
         PS1.. => (format!("f{}b", i - 64), Type::I64, at.fpr + (i - 64) * 16 + 8),
         PS0.. => (format!("f{}", i - 32), Type::I64, at.fpr + (i - 32) * 16),
         _ => (format!("r{i}"), Type::I32, at.gpr + i * 4),
     };
     Guest {
-        regs: (0..107).map(reg).map(|(name, ty, offset)| RegDesc { name, ty, offset }).collect(),
+        regs: (0..117).map(reg).map(|(name, ty, offset)| RegDesc { name, ty, offset }).collect(),
         spaces: vec![memory],
-        helpers: vec![],
+        helpers: ["fres", "frsqrte"]
+            .map(|name| Helper { name: name.into(), params: vec![Type::I64], ret: Some(Type::I64), writes: vec![] })
+            .into(),
     }
 }
 

@@ -1,6 +1,6 @@
 //! Instruction words to instructions, with similar ones brought together.
 
-use crate::{CTR, LR};
+use crate::{CTR, GQR, LR};
 use dragoon_ir::ir::{Bin, Un};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -39,7 +39,20 @@ pub(crate) enum FloatOp {
     NegAbs,
     /// `c` if `a` is at least 0, else `b`.
     Select,
+    /// About `1 / b`, and about `1 / sqrt(b)`. The emulator knows exactly what the hardware gives.
+    Reciprocal,
+    Root,
 }
+
+impl FloatOp {
+    /// Whether a paired instruction rounds the result. The others copy all bits, whatever they are.
+    pub fn rounds(self) -> bool {
+        !matches!(self, FloatOp::Move | FloatOp::Neg | FloatOp::Abs | FloatOp::NegAbs | FloatOp::Select)
+    }
+}
+
+/// Half of a floating-point register: the number of the register, and 32 more for the second half.
+pub(crate) type Half = u8;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Width {
@@ -198,23 +211,66 @@ pub(crate) enum Insn {
         width: Width,
         update: bool,
     },
+    /// So many bytes to or from registers from this one on, four each.
+    LoadString {
+        d: u8,
+        a: Operand,
+        bytes: u8,
+    },
+    StoreString {
+        s: u8,
+        a: Operand,
+        bytes: u8,
+    },
+    /// Two numbers next to each other in the format that a quantization register says, or only `one`.
+    LoadPair {
+        d: u8,
+        a: Operand,
+        y: Operand,
+        gqr: u8,
+        one: bool,
+        update: bool,
+    },
+    StorePair {
+        s: u8,
+        a: Operand,
+        y: Operand,
+        gqr: u8,
+        one: bool,
+        update: bool,
+    },
+    /// Loads a word, and stores it if nobody else has changed it since.
+    LoadReserved {
+        d: u8,
+        a: Operand,
+        y: Operand,
+    },
+    StoreReserved {
+        s: u8,
+        a: Operand,
+        y: Operand,
+    },
     /// Clears the 32 bytes that the address is in.
     Clear {
         a: Operand,
         y: Operand,
     },
+    /// The operands are `a`, `b` and `c`. A `single` result goes to both halves, any other only to the first.
     Float {
         d: u8,
-        a: u8,
-        b: u8,
-        c: u8,
         op: FloatOp,
+        from: [Half; 3],
         single: bool,
+    },
+    /// What each half of `d` gets.
+    Pair {
+        d: u8,
+        each: [(FloatOp, [Half; 3]); 2],
     },
     FloatCompare {
         field: u8,
-        a: u8,
-        b: u8,
+        a: Half,
+        b: Half,
     },
     /// `how` and `bit` are the instruction's BO and BI.
     Branch {
@@ -245,6 +301,7 @@ pub(crate) fn decode(w: u32, pc: u32) -> Insn {
     let branch = |to| Branch { to, link: w & 1 != 0, how: d, bit: a };
     let near = |offset: i32| To::Pc(if w & 2 != 0 { offset as u32 } else { pc.wrapping_add(offset as u32) });
     match w >> 26 {
+        4 if !record => paired(w),
         7 => Mul { d, a, y: signed, op: Bin::Mul, record: false },
         8 => Sum { d, a: Reg(a), invert: true, y: signed, carry: Carry::One, out: true, record: false },
         // The lowest bit would ask for 64-bit operands.
@@ -276,6 +333,10 @@ pub(crate) fn decode(w: u32, pc: u32) -> Insn {
         46 if a == 0 || a < d => LoadAll { d, a: base, y: signed },
         47 => StoreAll { s: d, a: base, y: signed },
         op @ 48..=55 => float_access(d, a, signed, (op - 48) >> 1, op & 1 != 0),
+        op @ (56 | 57 | 60 | 61) => {
+            let offset = Imm(((w << 20) as i32 >> 20) as u32);
+            pair_access(d, a, offset, (w >> 15 & 1 != 0, w >> 12 & 7), op >= 60, op & 1 != 0)
+        }
         op @ (59 | 63) if !record => arithmetic(w, op == 59),
         _ => Unknown,
     }
@@ -320,10 +381,15 @@ fn registers(w: u32) -> Insn {
     let which = match u16::from(a) | u16::from(b) << 5 {
         8 => Some(LR),
         9 => Some(CTR),
+        // The operating system has other numbers for them.
+        n @ (896..=903 | 912..=919) => Some(GQR + (n & 7)),
         _ => None,
     };
     let reversed_load = |bytes| Load { d, a: base, y: Reg(b), bytes, signed: false, big: false, update: false };
     let reversed_store = |bytes| Store { s: d, a: base, y: Reg(b), bytes, big: false, update: false };
+    let bytes = if b == 0 { 32 } else { b };
+    // The registers that a string goes to must not have its address.
+    let apart = a == 0 || (a + 32 - d) % 32 >= bytes.div_ceil(4);
     let (flag, zero, ones) = (Carry::Flag, Imm(0), Imm(u32::MAX));
     match w >> 1 & 0x3ff {
         0 => compare(true),
@@ -372,6 +438,11 @@ fn registers(w: u32) -> Insn {
         }
         x @ (535 | 567 | 599 | 631 | 663 | 695 | 727 | 759) => float_access(d, a, Reg(b), (x - 512) >> 6, x & 32 != 0),
         983 => StoreFloat { s: d, a: base, y: Reg(b), width: Width::Word, update: false },
+        20 => LoadReserved { d, a: base, y: Reg(b) },
+        // This one always records.
+        150 if record => StoreReserved { s: d, a: base, y: Reg(b) },
+        597 if apart => LoadString { d, a: base, bytes },
+        725 => StoreString { s: d, a: base, bytes },
         534 => reversed_load(4),
         790 => reversed_load(2),
         662 => reversed_store(4),
@@ -410,10 +481,21 @@ fn float_access(d: u8, a: u8, y: Operand, which: u32, update: bool) -> Insn {
     }
 }
 
+/// And for two numbers at once, or only `one`, in the format that a quantization register says.
+fn pair_access(d: u8, a: u8, y: Operand, (one, gqr): (bool, u32), store: bool, update: bool) -> Insn {
+    let (base, gqr) = (if a == 0 { Imm(0) } else { Reg(a) }, gqr as u8);
+    match store {
+        _ if update && a == 0 => Insn::Unknown,
+        false => Insn::LoadPair { d, a: base, y, gqr, one, update },
+        true => Insn::StorePair { s: d, a: base, y, gqr, one, update },
+    }
+}
+
 fn arithmetic(w: u32, single: bool) -> Insn {
     let field = |shift: u32| (w >> shift & 31) as u8;
     let (d, a, b, c) = (field(21), field(16), field(11), field(6));
-    let float = |op| Insn::Float { d, a, b, c, op, single };
+    let from = [a, b, c];
+    let float = |op| Insn::Float { d, op, from, single };
     let fused = |sub, negate| float(FloatOp::Fused { sub, negate });
     match (w >> 1 & 31, w >> 1 & 0x3ff) {
         (18, _) => float(FloatOp::Bin(Bin::FDiv)),
@@ -424,16 +506,66 @@ fn arithmetic(w: u32, single: bool) -> Insn {
         (29, _) => fused(false, false),
         (30, _) => fused(true, true),
         (31, _) => fused(false, true),
+        (24, _) if single => float(FloatOp::Reciprocal),
         _ if single => Insn::Unknown,
         (23, _) => float(FloatOp::Select),
+        (26, _) => float(FloatOp::Root),
         (_, 0 | 32) => Insn::FloatCompare { field: d >> 2, a, b },
-        (_, 12) => Insn::Float { d, a, b, c, op: FloatOp::Round, single: true },
+        (_, 12) => Insn::Float { d, op: FloatOp::Round, from, single: true },
         (_, 14) => float(FloatOp::ToInt { nearest: true }),
         (_, 15) => float(FloatOp::ToInt { nearest: false }),
         (_, 40) => float(FloatOp::Neg),
         (_, 72) => float(FloatOp::Move),
         (_, 136) => float(FloatOp::NegAbs),
         (_, 264) => float(FloatOp::Abs),
+        _ => Insn::Unknown,
+    }
+}
+
+/// Opcode 4, for paired singles: the same for both halves of the registers, or with halves that change places.
+fn paired(w: u32) -> Insn {
+    let field = |shift: u32| (w >> shift & 31) as u8;
+    let (d, a, b, c) = (field(21), field(16), field(11), field(6));
+    let (first, second) = ([a, b, c], [a + 32, b + 32, c + 32]);
+    let each = |x, y| Insn::Pair { d, each: [x, y] };
+    let both = |op| each((op, first), (op, second));
+    // The same `c` for both.
+    let with = |op, c| each((op, [a, b, c]), (op, [a + 32, b + 32, c]));
+    let moves = |x: Half, y: Half| each((FloatOp::Move, [0, x, 0]), (FloatOp::Move, [0, y, 0]));
+    let fused = |sub, negate| FloatOp::Fused { sub, negate };
+    let access = |store| pair_access(d, a, Reg(b), (w >> 10 & 1 != 0, w >> 7 & 7), store, w & 64 != 0);
+    let (add, mul) = (FloatOp::Bin(Bin::FAdd), FloatOp::Bin(Bin::FMul));
+    match (w >> 1 & 31, w >> 1 & 0x3ff) {
+        (6, _) => access(false),
+        (7, _) => access(true),
+        // The sum goes to one half, and the other one gets that half of `c`.
+        (10, _) => each((add, [a, b + 32, 0]), (FloatOp::Round, [0, c + 32, 0])),
+        (11, _) => each((FloatOp::Round, [0, c, 0]), (add, [a, b + 32, 0])),
+        (12, _) => with(mul, c),
+        (13, _) => with(mul, c + 32),
+        (14, _) => with(fused(false, false), c),
+        (15, _) => with(fused(false, false), c + 32),
+        (18, _) => both(FloatOp::Bin(Bin::FDiv)),
+        (20, _) => both(FloatOp::Bin(Bin::FSub)),
+        (21, _) => both(add),
+        (23, _) => both(FloatOp::Select),
+        (24, _) => both(FloatOp::Reciprocal),
+        (25, _) => both(mul),
+        (26, _) => both(FloatOp::Root),
+        (28, _) => both(fused(true, false)),
+        (29, _) => both(fused(false, false)),
+        (30, _) => both(fused(true, true)),
+        (31, _) => both(fused(false, true)),
+        (_, 0 | 32) => Insn::FloatCompare { field: d >> 2, a, b },
+        (_, 64 | 96) => Insn::FloatCompare { field: d >> 2, a: a + 32, b: b + 32 },
+        (_, 40) => both(FloatOp::Neg),
+        (_, 72) => both(FloatOp::Move),
+        (_, 136) => both(FloatOp::NegAbs),
+        (_, 264) => both(FloatOp::Abs),
+        (_, 528) => moves(a, b),
+        (_, 560) => moves(a, b + 32),
+        (_, 592) => moves(a + 32, b),
+        (_, 624) => moves(a + 32, b + 32),
         _ => Insn::Unknown,
     }
 }
