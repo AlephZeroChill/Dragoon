@@ -72,11 +72,25 @@ pub fn fma(sub: bool, ty: Type, a: u64, b: u64, c: u64) -> u64 {
     fix_nan(ty, &[a, b, c], r)
 }
 
-/// The result of `op`, of type `ty`, if all its operands are constants.
+/// The result of `op`, of type `ty`, if all its operands are constants. Floating-point operations with tiny numbers stay,
+/// because the emulator may have told the processor to take those for zero.
 pub fn fold(f: &Function, op: Op, ty: Option<Type>) -> Option<u64> {
     let x = |v: Value| if let Op::Const(x) = f.inst(v).op { Some(x) } else { None };
     let of = |v: Value| f.inst(v).ty.unwrap();
-    Some(match op {
+    let any = |vs: &[Value]| vs.iter().any(|&v| x(v).is_some_and(|x| tiny(of(v), x)));
+    let small = match op {
+        Op::Bin(Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv, a, b)
+        | Op::Cmp(Cmp::FEq | Cmp::FLt | Cmp::FLe, a, b) => any(&[a, b]),
+        Op::Un(Un::FSqrt | Un::FNearest | Un::FTrunc | Un::FCeil | Un::FFloor, a) | Op::Cast(Cast::FToF, a) => {
+            any(&[a])
+        }
+        Op::Fma { a, b, c, .. } => any(&[a, b, c]),
+        _ => false,
+    };
+    if small {
+        return None;
+    }
+    let r = match op {
         Op::Bin(op, a, b) => bin(op, of(a), x(a)?, x(b)?),
         Op::Un(op, a) => un(op, of(a), x(a)?),
         Op::Cast(op, a) => cast(op, of(a), ty?, x(a)?),
@@ -84,7 +98,17 @@ pub fn fold(f: &Function, op: Op, ty: Option<Type>) -> Option<u64> {
         Op::Fma { sub, a, b, c } => fma(sub, of(a), x(a)?, x(b)?, x(c)?),
         Op::Select(c, a, b) => x(if x(c)? == 1 { a } else { b })?,
         _ => return None,
-    })
+    };
+    let float = matches!(op, Op::Bin(Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv, ..) | Op::Fma { .. })
+        || matches!(op, Op::Cast(Cast::FToF, _));
+    (!float || !tiny(ty?, r)).then_some(r)
+}
+
+/// Whether a floating-point number is smaller than all normal ones, or was before rounding.
+fn tiny(ty: Type, x: u64) -> bool {
+    let exponent = format(ty).0;
+    let least = exponent.isolate_lowest_one();
+    (1..=least).contains(&(x & (ty.cut(u64::MAX) >> 1)))
 }
 
 /// Exponent bits and the quiet bit of a floating-point format.

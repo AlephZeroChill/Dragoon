@@ -106,6 +106,12 @@ impl Backend for Compiler {
             Err(e) => panic!("{e}\n{}\n{:?}", f.display(&self.setup.guest), self.code),
         };
         let registers = lowered.elapsed();
+        if cfg!(debug_assertions) {
+            // Follows every value through the registers and stack slots it was given.
+            let mut checker = regalloc2::checker::Checker::new(&self.code, &self.env);
+            checker.prepare(places);
+            checker.run().unwrap_or_else(|e| panic!("wrong registers: {e:?}\n{:?}", self.code));
+        }
         let emit::Emitted { mut asm, cold, map, constants, pointer, stub, extra, faults, jumps } =
             emit::emit(&self.setup, f, &self.code, places);
 

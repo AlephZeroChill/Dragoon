@@ -65,6 +65,10 @@ registers, snapshots and memory need nothing new, and moving a value never chang
 - **Fused multiply-add** rounds once. For NaN, the factors count before the number that is added, and subtracting that
   number does not change a NaN's sign.
 - **Conversion to an integer** gives the closest one if the number does not fit, and 0 for NaN.
+- **Tiny numbers,** smaller than all normal ones, are ordinary numbers. But an emulator may tell the processor to take
+  them for zero, as operands, results or both, and must then do so for its interpreter as well. That must not change
+  while a region runs. So nothing computed with them is ever folded into a constant. The R4300 decoder leaves writes to
+  FCR31 that change it to the emulator.
 
 A guest with other rules has to test for the cases that differ and leave them to the emulator, and likewise for other
 rounding modes and exceptions. The R4300 decoder does **not** do so yet: it always rounds to nearest and records no
@@ -302,7 +306,7 @@ an emulator.
 
 ## Not in version 0
 
-- **Rounding modes, flushing small numbers to zero, floating-point exceptions and vectors.** See
+- **Rounding modes, floating-point exceptions and vectors.** See
   [ppc.md](ppc.md#what-is-still-missing-for-poyo).
 - **Carry and overflow.** Decoders compute them with ordinary operations so far.
 - **Entry and link convention.** Each backend has its own. See [decisions.md](decisions.md#one-entry-convention).

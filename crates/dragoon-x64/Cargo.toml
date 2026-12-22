@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 dragoon-ir = { path = "../dragoon-ir" }
 dragoon-runtime = { path = "../dragoon-runtime" }
-regalloc2 = "=0.15.4"
+regalloc2 = { version = "=0.15.4", features = ["checker"] }
 
 [dev-dependencies]
 iced-x86 = "1.21"

@@ -3,9 +3,11 @@
 
 #![allow(dead_code)]
 
+use dragoon_ir::Function;
 use dragoon_ir::guest::{Base, ByteMap, Guest};
 use dragoon_ir::ir::{self, Access, Leave, Op, Pc};
-use dragoon_mips::{FLOATS, FPR, INTERPRET, Offsets, RDRAM_SIZE, floats, guest, lift};
+use dragoon_ir::verify::verify;
+use dragoon_mips::{FLOATS, FPR, INTERPRET, Offsets, floats, guest, lift};
 use dragoon_runtime::faults::{self, Guarded};
 use dragoon_runtime::*;
 use dragoon_testing::{Linking, Mode, Totals};
@@ -13,6 +15,8 @@ use std::collections::{HashMap, HashSet};
 use std::mem::offset_of;
 use std::sync::LazyLock;
 
+/// Bytes of RDRAM.
+pub const RDRAM_SIZE: u64 = 8 << 20;
 /// Returning here ends a run.
 pub const HALT: u64 = 0xffff_ffff_8000_0100;
 pub const KSEG0: u64 = 0xffff_ffff_8000_0000;
@@ -39,6 +43,8 @@ pub struct State {
     missed: u64,
     /// How often one was missing.
     surprises: u64,
+    /// Whether tiny numbers become zero, as an emulator would tell the processor. Only the interpreter does that.
+    pub flush: bool,
     /// Changes with every fault and every instruction the decoder does not know.
     pub odd: u64,
     /// Whether the regions that run now have merged polls.
@@ -59,6 +65,8 @@ const REST: usize = (1 << (32 - LINE)) - LINES + 64;
 const LINKS: Hashed = Hashed { table: offset_of!(State, links) as i32, bits: 16, shift: 2 };
 const OFFSETS: Offsets = Offsets {
     regs: offset_of!(State, regs) as u32,
+    hi: offset_of!(State, regs) as u32 + HI as u32 * 8,
+    lo: offset_of!(State, regs) as u32 + LO as u32 * 8,
     fpr: offset_of!(State, fpr) as u32,
     fcr31: offset_of!(State, fcr31) as u32,
     dirty: ByteMap { base: Base::State, offset: offset_of!(State, dirty) as i32, shift: LINE },
@@ -103,6 +111,11 @@ impl State {
         self.missed != 0
     }
 
+    /// Whether FCR31 says that tiny numbers become zero: FS, unless rounding goes up or down.
+    pub fn flushes(fcr31: u64) -> bool {
+        fcr31 >> 24 & 1 == 1 && fcr31 & 3 < 2
+    }
+
     /// Whether a store there brings the deadline nearer.
     fn schedules(addr: u64) -> bool {
         addr >= KSEG1 && addr & 0xf8 == 0xf8
@@ -134,7 +147,12 @@ impl State {
     /// Runs one instruction. True if it was the end of a branch and the deadline has passed.
     pub fn step(&mut self) -> bool {
         let pc = self.pc;
-        let w = self.load(pc, 4).expect("fetch") as u32;
+        let Some(w) = self.load(pc, 4) else {
+            // A program that has overwritten itself may go anywhere.
+            (self.pc, self.next) = (HALT, NO_NEXT);
+            return false;
+        };
+        let w = w as u32;
         let slot = self.next != NO_NEXT;
         let after = if slot { std::mem::replace(&mut self.next, NO_NEXT) } else { pc + 4 };
         self.pc = after;
@@ -335,7 +353,7 @@ impl State {
                     })
                     .map(|()| 0)
             }
-            0o57 => {
+            0o57 if ea >> 30 == KSEG0 >> 30 && matches!(rt, 0x01 | 0x11 | 0x15 | 0x19) => {
                 to = 0;
                 Some(0)
             }
@@ -388,6 +406,7 @@ impl State {
                 // Only the plain values: a write that raises an exception is not something this can do.
                 6 if rd == 31 && t & 0x3f000 == 0 => {
                     self.fcr31 = t as u64 & 0x183_ffff;
+                    self.flush = Self::flushes(self.fcr31);
                     to = 0;
                     Some(0)
                 }
@@ -589,7 +608,7 @@ impl Known {
 impl Jit {
     pub fn new(mode: Mode, code: std::ops::Range<u64>, near: bool) -> Self {
         let handlers = Handlers { load: slow_load, store: slow_store, helpers: vec![] };
-        let mut guest = guest(OFFSETS);
+        let mut guest = guest(OFFSETS, RDRAM_SIZE);
         if near {
             guest.spaces[0].dirty = Some(ByteMap { base: Base::Memory, offset: RDRAM_SIZE as i32, shift: LINE });
         }
@@ -643,10 +662,14 @@ impl Jit {
             };
             let entry = pc;
             let mut f = lift(&self.guest, &fetch, floats, pc, self.mode.shape);
+            let guest = &self.guest;
+            let valid = |f: &Function| verify(guest, f).unwrap_or_else(|e| panic!("{e}\n{}", f.display(guest)));
+            valid(&f);
             self.lines.iter().for_each(|&l| s.protect[l] = 1);
             if self.mode.merge && !careful {
                 let own = &self.own;
                 dragoon_ir::checks::merge(&self.guest, &mut f, &|pc| own.contains(&pc));
+                valid(&f);
                 for i in &f.insts {
                     if let Op::Load { known, exit, .. } | Op::Store { known, exit, .. } = i.op
                         && let (ir::Known::Address | ir::Known::Marked, Pc::Const(pc)) = (known, f.snap(exit).0.pc)
@@ -658,6 +681,7 @@ impl Jit {
                 }
                 if let Some(least) = self.mode.polls {
                     dragoon_ir::polls::merge(&mut f, least);
+                    valid(&f);
                 }
             }
             let lift = start.elapsed();
@@ -745,7 +769,9 @@ impl Jit {
                 let (pc, r) = known.recent[LINKS.index(s.pc)];
                 let r = if pc == s.pc && !careful { r } else { self.compile(s, s.pc, careful, floats) };
                 self.totals.entered += 1;
-                match unsafe { self.entry.run(&*r, (&raw mut *s).cast(), &LAYOUT) } {
+                let why = unsafe { self.entry.run(&*r, (&raw mut *s).cast(), &LAYOUT) };
+                assert_eq!(s.flush, State::flushes(s.fcr31), "nobody told the processor about tiny numbers");
+                match why {
                     Why::Deadline => return,
                     Why::Left(Leave::Stop(INTERPRET)) | Why::Guard | Why::Slow(_) => {}
                     Why::Left(_) => {

@@ -78,8 +78,9 @@ impl Word {
                     && self.funct() != 41
             }
             8..=15 | 24 | 25 | 32..=43 | 46 | 55 | 63 => true,
-            // cache: code changes are noticed when they are stored
-            47 | 49 | 53 | 57 | 61 => true,
+            // cache: these write lines of the data cache back or drop them. Others change registers or code
+            47 => matches!(self.rt(), 0x01 | 0x11 | 0x15 | 0x19),
+            49 | 53 | 57 | 61 => true,
             17 => match self.rs() {
                 0 | 1 | 4 | 5 => true,
                 2 | 6 => self.rd() == 31,
@@ -108,7 +109,6 @@ impl Word {
     fn exits(self) -> bool {
         match self.op() {
             0 => matches!(self.funct(), 32 | 34 | 44 | 46),
-            47 => false,
             8 | 24 | 32.. => true,
             // ctc1, cvt.w, cvt.l
             17 => self.rs() == 6 || matches!((self.rs(), self.funct()), (16 | 17, 36 | 37)),
@@ -242,6 +242,9 @@ struct Lift<'g> {
 
 /// The bit of FCR31 that comparisons set.
 const FLAG: u32 = 23;
+/// The bit of FCR31 that makes tiny results zero, unless rounding goes up or down (modes 2 and 3). Then they become the
+/// smallest normal number.
+const FLUSH: u64 = 24;
 /// The bits of FCR31 that raise an exception if they are written together with others.
 const CAUSES: u64 = 0x3f000;
 /// The bits of FCR31 that can be written.
@@ -451,9 +454,20 @@ impl Lift<'_> {
             }
             6 => {
                 let v = self.get32(rt);
-                // The emulator does those that may raise an exception.
+                // The emulator does those that may raise an exception, and those that change what becomes of tiny
+                // numbers: it tells the processor.
                 let causes = self.b.bin_imm(Bin::And, v, CAUSES);
-                self.leave_unless_zero(causes);
+                let old = self.b.read(Reg(FCR31));
+                let [new, old] = [v, old].map(|x| {
+                    // The bit itself, and the upper bit of the rounding mode if it is set.
+                    let up = self.b.bin_imm(Bin::ShrU, x, FLUSH - 1);
+                    let up = self.b.bin_imm(Bin::And, up, 2);
+                    let which = self.b.bin_imm(Bin::Or, up, 1 << FLUSH);
+                    self.b.bin(Bin::And, x, which)
+                });
+                let change = self.b.bin(Bin::Xor, new, old);
+                let special = self.b.bin(Bin::Or, causes, change);
+                self.leave_unless_zero(special);
                 let v = self.b.bin_imm(Bin::And, v, WRITABLE);
                 self.flag = None;
                 return self.b.write(Reg(FCR31), v);
@@ -575,7 +589,15 @@ impl Lift<'_> {
         match w.op() {
             0 => self.special(w),
             17 => self.cop1(w),
-            47 => {}
+            // cache: compiled code has none. But a mapped address may fault
+            47 => {
+                let a = self.get(rs);
+                let a = self.b.bin_imm(Bin::Add, a, imm);
+                let top = self.b.bin_imm(Bin::ShrU, a, 30);
+                let unmapped = self.b.iconst(Type::I64, 0xffff_ffff_8000_0000 >> 30);
+                let ok = self.b.cmp(Cmp::Eq, top, unmapped);
+                self.b.guard(ok);
+            }
             // lwc1, ldc1, swc1, sdc1
             49 | 57 => {
                 let a = self.get(rs);

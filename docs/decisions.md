@@ -37,6 +37,16 @@ See [Architecture](proposal.md#architecture). C waits until the IR settles, so t
 against it. The interpreter should run the same IR as the compilers, so that a decoder is written once and the ways of
 running a guest cannot drift apart. The cost to watch is that code must be decoded to IR before its first run.
 
+### Every test compile is checked twice more
+
+The random tests only see a wrong result if the program happens to use it. So all of them also run two checkers, which
+name the step that went wrong:
+
+- the IR's [verifier](ir.md#rules-the-verifier-checks), after decoding and after each pass
+- `regalloc2`'s own checker, which follows every value through the registers and stack slots it was given
+
+Builds without debug assertions leave the second one out, and emulators need not run the first.
+
 ### Timing never changes results
 
 Three choices in the [IR](ir.md) carry this:

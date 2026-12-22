@@ -29,14 +29,15 @@ pub const FCR31: u16 = 66;
 pub const FLOATS: u64 = 0;
 /// The only memory space so far: RDRAM through its cached, unmapped addresses.
 pub const RDRAM: SpaceId = SpaceId(0);
-/// Bytes of RDRAM.
-pub const RDRAM_SIZE: u64 = 8 << 20;
-
 /// Where the emulator's state structure has what the guest needs, as byte offsets.
 #[derive(Clone, Copy, Debug)]
 pub struct Offsets {
-    /// 34 registers of 64 bits: the general-purpose ones, HI and LO.
+    /// The 32 general-purpose registers of 64 bits.
     pub regs: u32,
+    /// HI, 64 bits.
+    pub hi: u32,
+    /// LO, 64 bits.
+    pub lo: u32,
     /// 32 floating-point registers of 64 bits. Only the even ones are used, as pairs of 32 bits.
     pub fpr: u32,
     /// The floating-point control register, 32 bits.
@@ -53,11 +54,11 @@ pub fn floats(status: u32) -> bool {
     status >> 29 & 1 == 1 && status >> 26 & 1 == 0
 }
 
-/// The guest, for a state structure with these offsets.
-pub fn guest(at: Offsets) -> Guest {
+/// The guest, for a state structure with these offsets and `ram` bytes of RDRAM, a power of two.
+pub fn guest(at: Offsets, ram: u64) -> Guest {
     let reg = |i: u32| match i as u16 {
-        HI => ("hi".into(), Type::I64, at.regs + 256),
-        LO => ("lo".into(), Type::I64, at.regs + 264),
+        HI => ("hi".into(), Type::I64, at.hi),
+        LO => ("lo".into(), Type::I64, at.lo),
         FCR31 => ("fcr31".into(), Type::I32, at.fcr31),
         FPR.. => {
             let f = i - u32::from(FPR);
@@ -70,9 +71,9 @@ pub fn guest(at: Offsets) -> Guest {
         spaces: vec![Space {
             name: "rdram".into(),
             addr: Type::I64,
-            check_mask: !(RDRAM_SIZE - 1),
+            check_mask: !(ram - 1),
             check_value: 0xffff_ffff_8000_0000,
-            offset_mask: RDRAM_SIZE - 1,
+            offset_mask: ram - 1,
             storage: Storage::HostWords,
             unaligned: false,
             guarded: false,

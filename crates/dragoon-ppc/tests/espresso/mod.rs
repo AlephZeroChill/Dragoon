@@ -5,8 +5,10 @@
 
 mod interpreter;
 
+use dragoon_ir::Function;
 use dragoon_ir::guest::*;
 use dragoon_ir::ir::{Access, Assumption, Leave, Op, Type};
+use dragoon_ir::verify::verify;
 use dragoon_ppc::{FLOATS, INTERPRET, Offsets, PS0, PS1, field, guest, lift};
 use dragoon_runtime::*;
 use dragoon_testing::{Linking, Mode, Totals};
@@ -282,14 +284,19 @@ impl Jit {
             Some(w)
         };
         let mut f = lift(&self.guest, &fetch, pc, self.mode.shape);
+        let guest = &self.guest;
+        let valid = |f: &Function| verify(guest, f).unwrap_or_else(|e| panic!("{e}\n{}", f.display(guest)));
+        valid(&f);
         self.fresh = fresh.into_inner();
         if pages.borrow().iter().any(|p| self.fresh.contains(p)) {
             return Err(NotYet);
         }
         if self.mode.merge && !careful {
             dragoon_ir::checks::merge(&self.guest, &mut f, &|_| false);
+            valid(&f);
             if let Some(least) = self.mode.polls {
                 dragoon_ir::polls::merge(&mut f, least);
+                valid(&f);
             }
         }
         let lift = start.elapsed();

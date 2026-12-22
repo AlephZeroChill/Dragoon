@@ -69,6 +69,41 @@ fn the_specification_shows_what_is_printed() {
     assert!(spec.contains(&text), "docs/ir.md should contain:\n{text}");
 }
 
+/// The processor may take tiny numbers for zero when the region runs, but not when it is compiled.
+#[test]
+fn tiny_numbers_are_not_folded() {
+    let g = guest();
+    let mut b = Builder::new(&g, 0x8000_1000);
+    // Normal numbers, then a large subnormal, the smallest normal one and both signs.
+    for (ty, normal, tiny) in [
+        (Type::I32, [0x3f80_0000, 0x0080_0001], [0x007f_ffff, 0x0080_0000, 0x8000_0001]),
+        (Type::I64, [0x3ff0 << 48, (0x10 << 48) + 1], [(0x10 << 48) - 1, 0x10 << 48, 1 << 63 | 1]),
+    ] {
+        let one = b.iconst(ty, normal[0]);
+        for (x, known) in normal.map(|x| (x, true)).into_iter().chain(tiny.map(|x| (x, false))) {
+            let a = b.iconst(ty, x);
+            let other = if ty == Type::I32 { Type::I64 } else { Type::I32 };
+            let mut all = [Bin::FAdd, Bin::FSub, Bin::FMul, Bin::FDiv].map(|op| b.bin(op, a, one)).to_vec();
+            all.extend([Cmp::FEq, Cmp::FLt, Cmp::FLe].map(|op| b.cmp(op, one, a)));
+            all.extend([Un::FSqrt, Un::FNearest, Un::FTrunc, Un::FCeil, Un::FFloor].map(|op| b.un(op, a)));
+            all.push(b.fma(true, one, one, a));
+            for (i, v) in all.into_iter().enumerate() {
+                assert_eq!(b.constant(v).is_some(), known, "operation {i} on {x:#x}");
+            }
+            let v = b.cast(Cast::FToF, other, a);
+            assert_eq!(b.constant(v).is_some(), known, "converting {x:#x}");
+        }
+        // Results that are tiny, though the operands are not.
+        let (least, half) = (b.iconst(ty, normal[1]), if ty == Type::I32 { 0x3f00_0000 } else { 0x3fe0 << 48 });
+        let half = b.iconst(ty, half);
+        let v = b.bin(Bin::FMul, least, half);
+        assert_eq!(b.constant(v), None);
+        let next = b.iconst(ty, normal[1] + 1);
+        let v = b.fma(true, one, least, next);
+        assert_eq!(b.constant(v), None);
+    }
+}
+
 #[test]
 fn the_verifier_rejects_broken_regions() {
     let g = guest();

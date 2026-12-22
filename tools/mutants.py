@@ -34,6 +34,8 @@ BUGS = [
     ("resume keeps pending cycles", "ir/eval", "m.cycles -= u64::from(f.snap(exit).0.cycles);\n            Some(x)", "Some(x)"),
     ("offset not sign-extended", "ir/eval", "wrapping_add(offset as u64));\n                    let value", "wrapping_add(offset as u32 as u64));\n                    let value"),
     ("shift not taken modulo the width", "ir/sem", "(b % u64::from(w)) as u32", "(b % 64) as u32"),
+    ("tiny operands folded", "ir/sem", "    if small {\n        return None;\n    }\n", "    let _ = small;\n"),
+    ("tiny results folded", "ir/sem", "(!float || !tiny(ty?, r)).then_some(r)", "(!float || ty.is_some()).then_some(r)"),
     ("signed remainder by zero", "ir/sem", "Bin::RemS if b == 0 => a", "Bin::RemS if b == 0 => 0"),
     ("leading zeros count the upper half", "ir/sem", "a.leading_zeros() - (64 - ty.bits())", "a.leading_zeros()"),
     ("deadline off by one", "cranelift/lower", "IntCC::UnsignedLessThanOrEqual, c, deadline", "IntCC::UnsignedLessThan, c, deadline"),
@@ -266,7 +268,11 @@ BUGS = [
     ("return address written by an instruction", "mips/lift", "relinks: w.writes() == 31", "relinks: false"),
     ("rounding mode ignored", "mips/lift", "self.b.constant(mode).unwrap_or_else(", "self.b.constant(mode).map(|_| 0_u64).unwrap_or_else("),
     ("rounding mode taken for the usual one", "mips/lift", "self.leave_unless_zero(mode);", ""),
-    ("exceptions of ctc1 ignored", "mips/lift", "self.leave_unless_zero(causes);", "let _ = causes;"),
+    ("exceptions of ctc1 ignored", "mips/lift", "self.b.bin(Bin::Or, causes, change)", "change"),
+    ("ctc1 does not tell the processor about tiny numbers", "mips/lift", "self.b.bin(Bin::Or, causes, change)", "causes"),
+    ("ctc1 takes the rounding mode for unimportant", "mips/lift", "let up = self.b.bin_imm(Bin::And, up, 2);", "let up = self.b.bin_imm(Bin::And, up, 0);"),
+    ("every cache instruction does nothing", "mips/lift", "47 => matches!(self.rt(), 0x01 | 0x11 | 0x15 | 0x19),", "47 => true,"),
+    ("a cache instruction cannot fault", "mips/lift", "let ok = self.b.cmp(Cmp::Eq, top, unmapped);", "let ok = self.b.cmp(Cmp::Eq, unmapped, unmapped);"),
     ("condition remembered past ctc1", "mips/lift", "self.flag = None;\n                return self.b.write(Reg(FCR31), v);", "return self.b.write(Reg(FCR31), v);"),
     ("ctc1 in a delay slot that both sides share", "mips/lift", "17 => self.rs() == 6 || matches!", "17 => matches!"),
     ("PowerPC: return to the caller not compared", "ppc/lift", "self.b.cmp(Cmp::Eq, v, same)", "self.b.cmp(Cmp::Eq, same, same)"),
@@ -353,7 +359,7 @@ def attempt(copy, bug):
         crates += ["mips", "ppc"]
     cargo = ["cargo", "test", "-q", "-j2", "--offline", *(f"-pdragoon-{c}" for c in crates), "--test", "random"]
     if "ir" in crates:
-        cargo += ["--test", "checks"]
+        cargo += ["--test", "checks", "--test", "rules"]
     # Only the tests that run this backend.
     only = {"cranelift": ["--", "--skip", "x64"], "x64": ["--", "--skip", "cranelift"]}.get(crate, [])
     try:

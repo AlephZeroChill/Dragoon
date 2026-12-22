@@ -6,7 +6,6 @@ mod r4300;
 
 use dragoon_cranelift::Tuning;
 use dragoon_ir::{Live, Shape};
-use dragoon_mips::RDRAM_SIZE;
 use dragoon_runtime::NO_NEXT;
 use dragoon_testing::{How, Linking, Mode, Rng};
 use r4300::*;
@@ -140,15 +139,29 @@ fn program(rng: &mut Rng) -> Vec<u32> {
                 let branch = 5 << 26 | rng.reg() << 21 | near(rng.below(n), code.len() + 1);
                 code.extend([9 << 26 | r << 16 | rng.pick(&[1, 0x1003]), branch, ctc1]);
             }
+            // Changes what becomes of tiny numbers, or only seems to.
+            6 => {
+                for _ in 0..1 + rng.below(3) {
+                    let high = 15 << 26 | r << 16 | rng.pick(&[0, 0x100, 0x100]);
+                    code.extend([high, 13 << 26 | r << 21 | r << 16 | rng.below(4) as u32, ctc1]);
+                }
+            }
+            // A cache instruction, now and then for an address that is mapped.
+            7 | 8 => {
+                let (any, offset) = (rng.reg(), rng.below(64) as u32 * 16);
+                // Two of them change more than the data cache.
+                let what = rng.pick(&[0x01, 0x11, 0x15, 0x19, 0x05, 0x10]);
+                code.push(47 << 26 | rng.pick(&[8, 9, 10, any]) << 21 | what << 16 | offset);
+            }
             // Compares, sets the condition to something else and asks for it.
-            6 | 7 => {
+            9 | 10 => {
                 let (x, at) = (rng.pick(&[0, 0x80]), code.len());
                 let compare = 17 << 26 | 16 << 21 | ft << 16 | fs << 11 | rng.pick(&[48, 50, 60, 63]);
                 let branch = 17 << 26 | 8 << 21 | (rng.below(4) as u32) << 16 | near(rng.below(n), at + 3);
                 code.extend([15 << 26 | r << 16 | x, compare, ctc1, branch, plain(rng)]);
             }
             // Two halves of a constant.
-            8..12 => {
+            11..15 => {
                 let half = |rng: &mut Rng| 9 << 26 | r << 16 | rng.pick(&[0, 0, 1, 0x4000, 0xffff]);
                 let to = |r: u32, f: u32| 17 << 26 | 4 << 21 | r << 16 | f << 11;
                 code.extend([half(rng), to(r, fs), half(rng), to(r, fs + 1)]);
