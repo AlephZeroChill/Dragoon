@@ -452,6 +452,8 @@ BUGS = [
     ("engine: the flush does not wait", "engine/regions", "if state.is_null() {\n                    break;", "if state.is_null() || true {\n                    break;"),
     ("engine: nobody looks at the door", "engine/lib", "if self.closed.load(SeqCst) {\n            self.leave(slot);", "if false {\n            self.leave(slot);"),
     ("engine: a replacement waits for a flush", "engine/regions", "if state.is_null() {\n            return Some", "if state.is_null() || true {\n            return Some"),
+    ("engine: hooks among the regions of the guest's code", "engine/regions", ".filter(|(_, c)| !c.source.pieces.is_empty()).map(|(at", ".map(|(at"),
+    ("engine: all of a region's entries among them", "engine/regions", " && c.region.entries[0].0 == *pc", ""),
     ("engine: another context changes nothing", "engine/regions", "if gone.is_empty() {\n            return false;", "if gone.is_empty() || true {\n            return false;"),
     ("engine: a context that keeps changing", "engine/regions", "if *changes == CHANGES", "if *changes == 0"),
     ("engine: the stop byte stays", "engine/lib", "unsafe { AtomicU8::from_ptr(state.offset(self.stop as isize)) }.store(0, Relaxed);", ""),
@@ -585,7 +587,7 @@ def attempt(copy, bug):
         cargo += ["--test", "known"]
     if "claims a place" in name or "pieces of" in name:
         cargo += ["--test", "engine"]
-    if "whole table" in name or "x64: margin" in name or "(no bug in x64)" == name:
+    if "whole table" in name or "x64: margin" in name or " among " in name or "(no bug in x64)" == name:
         crates += ["capi"]
         cargo += ["-pdragoon-capi", "--test", "header"]
     if "others can" in name:

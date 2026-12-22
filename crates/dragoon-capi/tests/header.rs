@@ -48,6 +48,14 @@ fn the_header_matches() {
     }
 }
 
+/// Where there are regions, in order.
+fn regions(e: &dragoon_engine::Engine) -> Vec<u64> {
+    let mut pcs = vec![0; unsafe { dragoon_regions(e, std::ptr::null_mut(), 0) }];
+    assert_eq!(unsafe { dragoon_regions(e, pcs.as_mut_ptr(), pcs.len()) }, pcs.len());
+    pcs.sort_unstable();
+    pcs
+}
+
 /// Every function in the header exists here.
 #[test]
 fn nothing_is_missing() {
@@ -246,8 +254,12 @@ fn a_program_runs() {
         dragoon_hook_stop(e, 0x4000, 9);
         dragoon_precompile(e, [0x1000].as_ptr(), 1, Some(&[0; 8]));
         dragoon_wait(e);
+        assert_eq!(regions(e), [0x1000]);
         assert_eq!(dragoon_run(e, p), Happened { kind: 3, reason: 9 });
         assert_eq!((s.pc, s.gpr[3], s.cycles), (0x4000, 10, 3));
+        // The two hooks have regions as well, but not of the guest's code.
+        assert_eq!(regions(e)[0], 0x1000);
+        assert!(!regions(e).iter().any(|pc| [0x3000, 0x4000].contains(pc)) && dragoon_get_stats(e).regions >= 3);
         dragoon_unhook(e, 0x4000);
         assert_eq!(dragoon_run(e, p), Happened { kind: 2, reason: 0 });
         assert_eq!((s.pc, s.gpr[3], s.cycles, s.fpr[1]), (0x1014, 11, 7, [0.25; 2]));

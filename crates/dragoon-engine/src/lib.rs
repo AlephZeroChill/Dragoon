@@ -306,6 +306,12 @@ impl Engine {
         self.inner.more.notify_all();
     }
 
+    /// The pcs that regions were compiled for, of those that there are now and in no order. An emulator may keep them to
+    /// compile ahead the next time.
+    pub fn regions(&self) -> Vec<u64> {
+        self.inner.begins()
+    }
+
     /// Waits until everything for [`Self::precompile`] is done.
     pub fn wait(&self) {
         let busy = |q: &mut Queue| !(q.todo.is_empty() && q.busy == 0) && !self.threads.is_empty();
@@ -354,19 +360,27 @@ impl Inner {
         let mut queue = self.queue();
         loop {
             queue = self.more.wait_while(queue, |q| q.todo.is_empty() && !q.end).unwrap();
-            if queue.end {
-                return;
+            // Several at once. The next ones are often near this one, and threads that compile neighbors at the same time do
+            // not see where the other's region begins: both regions would have the same code in them.
+            let n = (queue.todo.len() / (2 * self.config.threads)).clamp(1, 64).min(queue.todo.len());
+            let some: Vec<_> = queue.todo.drain(..n).collect();
+            queue.busy += n;
+            for (pc, context) in some {
+                if queue.end {
+                    return;
+                }
+                drop(queue);
+                if self.table.get(pc) == Some(0) {
+                    self.build(pc, Kind::Usual, Some(context));
+                }
+                queue = self.queue();
+                queue.busy -= 1;
             }
-            let (pc, context) = queue.todo.pop_front().unwrap();
-            queue.busy += 1;
-            drop(queue);
-            if self.table.get(pc) == Some(0) {
-                self.build(pc, Kind::Usual, Some(context));
-            }
-            queue = self.queue();
-            queue.busy -= 1;
             if queue.todo.is_empty() && queue.busy == 0 {
                 self.done.notify_all();
+            }
+            if queue.end {
+                return;
             }
         }
     }

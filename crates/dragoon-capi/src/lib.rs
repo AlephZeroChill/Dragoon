@@ -200,7 +200,21 @@ pub unsafe extern "C" fn dragoon_precompile(
     }
 }
 
-/// Waits for that.
+/// Where the regions begin that there are now.
+///
+/// # Safety
+/// `pcs` must have room for `room` numbers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dragoon_regions(engine: &Engine, pcs: *mut u64, room: usize) -> usize {
+    let all = engine.regions();
+    let some = all.len().min(room);
+    if some > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(all.as_ptr(), pcs, some) };
+    }
+    all.len()
+}
+
+/// Waits for what is compiled ahead.
 #[unsafe(no_mangle)]
 pub extern "C" fn dragoon_wait(engine: &Engine) {
     engine.wait();

@@ -183,6 +183,9 @@ uint64_t dragoon_check(const dragoon_engine *engine, uint64_t start, uint64_t by
 void dragoon_precompile(const dragoon_engine *engine, const uint64_t *pcs, size_t count, const uint32_t context[8]);
 /* Waits until all of that is done. */
 void dragoon_wait(const dragoon_engine *engine);
+/* Writes the pcs that the regions there are now were compiled for, at most `room` of them and in no order. Gives their number.
+ * An emulator can keep them in a file and give them to dragoon_precompile the next time. */
+size_t dragoon_regions(const dragoon_engine *engine, uint64_t *pcs, size_t room);
 
 /* Drops all regions. Waits until no thread is in compiled code. */
 void dragoon_flush(const dragoon_engine *engine);

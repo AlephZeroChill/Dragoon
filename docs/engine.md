@@ -63,12 +63,29 @@ drops it and compiles it again. If that happens four times at one instruction, t
 ## Threads
 
 - **Compiling** happens on the thread that needs the region, or ahead of time on threads of the engine's own: `precompile`.
-  Each compiler has its own piece of memory, so they do not wait for each other.
+  Each compiler has its own piece of memory, so they do not wait for each other. An engine thread takes several pcs at
+  once: a region ends where another begins, so threads that compile neighbors at the same moment both compile what lies
+  between. With one pc at a time, twelve threads did 2.7 times the work.
+- **Keeping a list:** `regions` gives the pcs that were compiled for. An emulator can write them to a file and precompile
+  them at the next start, so that play begins with the code it needs.
 - **Links** are one 64-bit entry for each pc, or jumps that are changed with one store. Other threads may run them at the
   same moment, and may go to the old region a moment later. So regions that are dropped stay in memory.
 - **A flush** drops everything and starts with new memory. It keeps all threads out of compiled code, asks those inside to
   leave with their stop byte, and waits. This happens when the memory is full, so it should be rare. All of
   [Smash 4](cemu.md) is 193,338 regions with 264 MiB of machine code.
+
+## A whole game at once
+
+`cargo run --release -p dragoon-capi --example whole -- LIBRARY` compiles all functions of a 64-bit Arm library. LLVM 23 has
+17.5 million instructions, about as many as a large Switch game. On a multi-core x86-64 computer:
+
+| Threads | Time | Regions | Machine code | Tables | Longest region |
+|---|---|---|---|---|---|
+| 12 | 2.4-2.5 s | 86,200 | 194 MB | 106 MB | 6 ms |
+| 1 | 21 s | 85,477 | | | 5 ms |
+
+The process had 955 MB at the end, 140 of it the library. What the engine keeps about regions, entries and jumps takes more
+than the code itself. That has not been worked on.
 
 ## Looking at the code
 

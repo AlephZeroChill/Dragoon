@@ -438,6 +438,14 @@ impl Inner {
         n
     }
 
+    /// The pcs that the regions of the guest's code were compiled for, without their other entries.
+    pub(crate) fn begins(&self) -> Vec<u64> {
+        let shared = self.shared.lock().unwrap();
+        let first =
+            |((pc, kind), c): &(&(u64, Kind), &Arc<Compiled>)| *kind == Kind::Usual && c.region.entries[0].0 == *pc;
+        shared.regions.iter().filter(first).filter(|(_, c)| !c.source.pieces.is_empty()).map(|(at, _)| at.0).collect()
+    }
+
     pub(crate) fn hook(&self, pc: u64, hook: Option<Hook>) {
         let mut shared = self.regions();
         {
