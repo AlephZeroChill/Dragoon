@@ -157,7 +157,9 @@ pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, floats: bool, pc: u64
             (Flow::Next, _) if w.known() => {
                 Next { plain: none.slot, slot: None, relinks: w.writes() == 31, ..Next::default() }
             }
-            (Flow::Next, _) | (_, None) => Next::default(),
+            // Nothing comes back from an `eret`.
+            (Flow::Next, _) => Next { back: none.slot.filter(|_| w.0 != ERET), ..Next::default() },
+            (_, None) => Next::default(),
             (flow, Some(slot)) => {
                 let none = Next { relinks: slot.writes() == 31, ..none };
                 match flow {
@@ -165,9 +167,9 @@ pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, floats: bool, pc: u64
                         Next { jumps: [Some(after), Some(to)], relinks: link || none.relinks, ..none }
                     }
                     Flow::Jump { to, link: false } => Next { jumps: [Some(to), None], ..none },
-                    Flow::Jump { to, link: true } => Next { call: Some((to, after)), ..none },
+                    Flow::Jump { to, link: true } => Next { call: Some(to), back: Some(after), ..none },
                     Flow::Register { link: None } => Next { returns: w.rs() == 31, ..none },
-                    _ => none,
+                    Flow::Register { link: Some(_) } | Flow::Next => Next { back: Some(after), ..none },
                 }
             }
         })
@@ -179,16 +181,7 @@ pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, floats: bool, pc: u64
     if out.instructions().any(|at| floats(at.pc) || next(at.pc).is_some_and(|n| n.slot.is_some_and(floats))) {
         b.assume(Type::I32, FLOATS, 1);
     }
-    let mut blocks = Map::default();
-    for &start in out.starts() {
-        // The first block of all cannot be a target.
-        if start != out.starts()[0] || out.again() {
-            blocks.insert(start, b.block());
-        }
-    }
-    if let Some(&again) = blocks.get(&out.starts()[0]) {
-        out.enter(&mut b, again);
-    }
+    let blocks = out.blocks(&mut b);
     let mut l = Lift { b, blocks, flag: None, later: Map::default(), at: out.starts()[0], out: &out };
     for &start in out.starts() {
         if let Some(&block) = l.blocks.get(&start) {
@@ -240,6 +233,8 @@ struct Lift<'g> {
     later: Map<Place, Value>,
 }
 
+/// Returns from an exception.
+const ERET: u32 = 0x4200_0018;
 /// The bit of FCR31 that comparisons set.
 const FLAG: u32 = 23;
 /// The bit of FCR31 that makes tiny results zero, unless rounding goes up or down (modes 2 and 3). Then they become the

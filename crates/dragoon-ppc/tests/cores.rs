@@ -190,7 +190,7 @@ fn cores(how: How) {
     let mut got: Vec<_> = (0..4).map(|i| core(&mut together, i)).collect();
     let stops = got.iter().map(|s| unsafe { AtomicU8::from_ptr(s.stop.as_ptr()) }).collect();
     let mode = Mode {
-        shape: Shape { size: 99, follow: true, live: Live::Loops, inline: 20 },
+        shape: Shape { size: 99, follow: true, live: Live::Loops, inline: 20, entries: true },
         merge: true,
         guard: false,
         polls: Some(1.0),

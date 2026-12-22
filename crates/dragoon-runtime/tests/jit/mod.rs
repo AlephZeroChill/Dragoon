@@ -280,7 +280,7 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>, patch: bool) {
         }
         let mut linker = Linker::default();
         // The first ones are there before any jump, the others come later.
-        (0..6).filter(|&i| i != 3).for_each(|i| unsafe { linker.link(pc(i), Some(&target)) });
+        (0..6).filter(|&i| i != 3).for_each(|i| unsafe { linker.link(pc(i), Some(target.address)) });
         let near = (0..70).map(|i| (start + i).wrapping_sub(3));
         let far = [1 << 6, 1 << 31, 1 << 32, 1 << 33, 1 << 63].map(|x| start ^ x);
         for to in near.chain(far) {
@@ -318,12 +318,12 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>, patch: bool) {
                 check(false, "not yet linked");
                 unsafe { linker.add(&region) };
                 check(linked && place < Some(6), "added");
-                unsafe { linker.link(to, Some(&target)) };
+                unsafe { linker.link(to, Some(target.address)) };
                 check(true, "linked");
                 unsafe { linker.link(to, None) };
                 check(false, "unlinked");
                 linker.forget(&region);
-                unsafe { linker.link(to, Some(&target)) };
+                unsafe { linker.link(to, Some(target.address)) };
                 check(false, "forgotten");
                 if !linked || place >= Some(6) {
                     unsafe { linker.link(to, None) };

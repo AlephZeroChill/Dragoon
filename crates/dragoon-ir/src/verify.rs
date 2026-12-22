@@ -77,6 +77,15 @@ impl<'a> Verifier<'a> {
             Term::Branch(c, ..) => check!(self.usable(*c, b, end)? == Type::I1, "branch on a non-condition"),
             Term::Leave(_, s) => self.exit(*s, b, end)?,
             Term::Jump(_) => {}
+            Term::Enter(all) => {
+                check!(b == 0, "b{b} is not the first and cannot have the entries");
+                check!(data.insts.iter().all(|&v| self.f.inst(v).op.exit().is_none()), "an exit before the entries");
+                check!(all.first().is_some_and(|e| e.0 == self.f.entry), "the first entry has another pc");
+                let mut pcs = self.f.entries();
+                pcs.sort_unstable();
+                check!(pcs.is_sorted_by(|x, y| x < y), "two entries with the same pc");
+                check!(all.iter().all(|e| e.1.args.is_empty()), "an entry's block has parameters");
+            }
         }
         for e in data.term.edges() {
             let params = &self.f.blocks[e.to.0 as usize].params;
@@ -259,7 +268,7 @@ impl<'a> Verifier<'a> {
             let mut stack = vec![(root, 0)];
             state[root] = 1;
             while let Some((b, i)) = stack.pop() {
-                let Some(e) = self.f.blocks[b].term.edges().nth(i) else {
+                let Some(e) = self.f.blocks[b].term.edge(i) else {
                     state[b] = 2;
                     continue;
                 };

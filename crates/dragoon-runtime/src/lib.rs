@@ -228,8 +228,10 @@ impl std::ops::AddAssign for Cost {
 /// A compiled region.
 #[derive(Debug)]
 pub struct Region {
-    /// Where the code starts, for [`Link`]s and profilers.
+    /// Where the code starts. That is also its first entry.
     pub address: usize,
+    /// The pcs where it can be entered, and the code for each, for [`Link`]s and [`Entry::run_at`].
+    pub entries: Vec<(u64, usize)>,
     /// What must hold whenever the region is entered.
     pub assumptions: Vec<Assumption>,
     /// What it cost.
@@ -238,6 +240,13 @@ pub struct Region {
     pub jumps: Vec<Jump>,
     /// The exit tables. Compiled code points into them.
     pub tables: Box<dyn Any + Send + Sync>,
+}
+
+impl Region {
+    /// The code to enter it at `pc`, if it can be entered there.
+    pub fn at(&self, pc: u64) -> Option<usize> {
+        self.entries.iter().find(|e| e.0 == pc).map(|e| e.1)
+    }
 }
 
 /// The way into compiled code. Regions use a calling convention of their backend's, which Rust does not know.
@@ -252,11 +261,19 @@ impl Entry {
     /// region's doing.
     ///
     /// # Safety
-    /// `state` must be the structure the region was compiled for, with its pc at the region's entry. The [`Memory`] this
-    /// belongs to and all regions in it must still exist.
+    /// `state` must be the structure the region was compiled for, with its pc at the region's first entry. The [`Memory`]
+    /// this belongs to and all regions in it must still exist.
     pub unsafe fn run(self, region: &Region, state: *mut u8, layout: &Layout) -> Why {
+        unsafe { self.run_at(region.address, state, layout) }
+    }
+
+    /// The same for one of [`Region::entries`].
+    ///
+    /// # Safety
+    /// As for [`Self::run`], with the pc of that entry.
+    pub unsafe fn run_at(self, code: usize, state: *mut u8, layout: &Layout) -> Why {
         let mut exit = MaybeUninit::uninit();
-        match unsafe { (self.0)(state, region.address, &raw mut exit) } {
+        match unsafe { (self.0)(state, code, &raw mut exit) } {
             0 => unsafe { exit.assume_init_ref().why },
             at => {
                 // A slow path has already applied its exit, and may have changed the state since.

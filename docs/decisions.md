@@ -55,6 +55,9 @@ Three choices in the [IR](ir.md) carry this:
 - Slow paths see exact state and cycle counts.
 - A store that changes compiled code leaves the region.
 
+So an emulator can compile whenever it likes, for example only for a millisecond per frame, and rollback still replays
+exactly. [Greedent64](greedent64.md) does both.
+
 ### Our own backend instead of Cranelift
 
 The proposal's condition was a clear improvement. On Smash Remix's code it is 12 times faster to compile, and the code
@@ -75,6 +78,11 @@ loops of up to 32 instructions. The IR still does it either way, because an AArc
 A region holds a copy of each small function where it is called. The code after the call then knows what the registers
 are, and the return compares one number instead of searching a table ([registers.md](registers.md#calls)). This is also
 why host calls and returns matter less than they did.
+
+### Regions have several entries
+
+Otherwise a real game compiles the same code about ten times, because it comes back to the middle of functions after calls
+and interrupts. It costs 5% of the speed of compiled code ([registers.md](registers.md#several-entries)).
 
 ### The emulator chooses how memory works
 

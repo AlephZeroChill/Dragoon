@@ -360,6 +360,9 @@ pub enum Term {
     Branch(Value, Edge, Edge),
     /// Leave the region.
     Leave(Leave, Snap),
+    /// Go to the block for the pc where the region was entered. Only block 0 may end like this. It gives the region several
+    /// entries, of which [`Function::entry`] is the first.
+    Enter(Vec<(u64, Edge)>),
 }
 
 /// A basic block.
@@ -386,7 +389,7 @@ pub struct Assumption {
 /// One region of guest code.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct Function {
-    /// Guest pc of the entry.
+    /// Guest pc of the entry, or of the first one.
     pub entry: u64,
     /// Every instruction ever made; a [`Value`] is an index here.
     pub insts: Vec<Inst>,
@@ -400,9 +403,20 @@ pub struct Function {
     pub args: Vec<Value>,
     /// What the region assumes.
     pub assumptions: Vec<Assumption>,
+    /// The pcs of the guest instructions in it, sorted. Functions compiled into their callers are not listed. An emulator can
+    /// use this to tell new code from code that only lacks an entry.
+    pub code: Vec<u64>,
 }
 
 impl Function {
+    /// The pcs where the region can be entered.
+    pub fn entries(&self) -> Vec<u64> {
+        match &self.blocks[0].term {
+            Term::Enter(all) => all.iter().map(|e| e.0).collect(),
+            _ => vec![self.entry],
+        }
+    }
+
     /// The instruction defining `v`.
     pub fn inst(&self, v: Value) -> &Inst {
         &self.insts[v.0 as usize]
@@ -463,23 +477,34 @@ impl Op {
 }
 
 impl Term {
+    /// The edge with this number, in the order of [`Self::edges`]. This takes no longer for a region with many entries.
+    pub fn edge(&self, i: usize) -> Option<&Edge> {
+        match (self, i) {
+            (Term::Jump(e), 0) | (Term::Branch(_, e, _), 0) | (Term::Branch(_, _, e), 1) => Some(e),
+            (Term::Enter(all), _) => all.get(i).map(|e| &e.1),
+            _ => None,
+        }
+    }
+
     /// The edges to other blocks.
     pub fn edges(&self) -> impl Iterator<Item = &Edge> {
-        let (a, b) = match self {
-            Term::Jump(e) => (Some(e), None),
-            Term::Branch(_, t, f) => (Some(t), Some(f)),
-            Term::Leave(..) => (None, None),
+        let (a, b, all) = match self {
+            Term::Jump(e) => (Some(e), None, &[][..]),
+            Term::Branch(_, t, f) => (Some(t), Some(f), &[][..]),
+            Term::Leave(..) => (None, None, &[][..]),
+            Term::Enter(all) => (None, None, &all[..]),
         };
-        a.into_iter().chain(b)
+        a.into_iter().chain(b).chain(all.iter().map(|e| &e.1))
     }
 
     /// The edges to other blocks.
     pub fn edges_mut(&mut self) -> impl Iterator<Item = &mut Edge> {
-        let (a, b) = match self {
-            Term::Jump(e) => (Some(e), None),
-            Term::Branch(_, t, f) => (Some(t), Some(f)),
-            Term::Leave(..) => (None, None),
+        let (a, b, all) = match self {
+            Term::Jump(e) => (Some(e), None, &mut [][..]),
+            Term::Branch(_, t, f) => (Some(t), Some(f), &mut [][..]),
+            Term::Leave(..) => (None, None, &mut [][..]),
+            Term::Enter(all) => (None, None, &mut all[..]),
         };
-        a.into_iter().chain(b)
+        a.into_iter().chain(b).chain(all.iter_mut().map(|e| &mut e.1))
     }
 }

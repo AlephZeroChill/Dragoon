@@ -16,17 +16,18 @@ pub fn lift(g: &Guest, fetch: &dyn Fn(u32) -> Option<u32>, pc: u32, shape: Shape
         let pc = pc as u32;
         let after = Some(pc.wrapping_add(4).into());
         Some(match insn(pc)? {
-            Insn::Unknown => Next::default(),
+            Insn::Unknown => Next { back: after, ..Next::default() },
             Insn::Branch { to, link, how, .. } => {
                 let side = after.filter(|_| how & ALWAYS != ALWAYS);
                 match (to, link) {
                     (To::Pc(to), false) => Next { jumps: [side, Some(to.into())], ..Next::default() },
                     (To::Pc(to), true) => {
-                        Next { jumps: [side, None], call: after.map(|a| (to.into(), a)), ..Next::default() }
+                        Next { jumps: [side, None], call: Some(to.into()), back: after, ..Next::default() }
                     }
                     (_, link) => {
                         let returns = to == To::Link && !link;
-                        Next { jumps: [side, None], returns, relinks: link, ..Next::default() }
+                        let back = after.filter(|_| link);
+                        Next { jumps: [side, None], returns, back, relinks: link, ..Next::default() }
                     }
                 }
             }
@@ -46,16 +47,7 @@ pub fn lift(g: &Guest, fetch: &dyn Fn(u32) -> Option<u32>, pc: u32, shape: Shape
     }) {
         b.assume(Type::I32, FLOATS, 1);
     }
-    let mut blocks = Map::default();
-    for &start in out.starts() {
-        // The first block of all cannot be a target.
-        if start != out.starts()[0] || out.again() {
-            blocks.insert(start, b.block());
-        }
-    }
-    if let Some(&again) = blocks.get(&out.starts()[0]) {
-        out.enter(&mut b, again);
-    }
+    let blocks = out.blocks(&mut b);
     let mut l = Lift { b, blocks, known: Known::default(), later: Map::default(), at: out.starts()[0], out: &out };
     for &start in out.starts() {
         if let Some(&block) = l.blocks.get(&start) {

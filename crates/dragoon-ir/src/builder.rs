@@ -106,6 +106,21 @@ impl<'g> Builder<'g> {
         (b.reload, b.complete) = (true, true);
     }
 
+    /// Ends the first block so that the region can be entered at each of these pcs, the first of which is the region's. The
+    /// blocks read registers from the guest state, and other blocks may go to them as well.
+    pub fn enter(&mut self, entries: &[(u64, Block)]) {
+        assert!(self.cur == 0 && self.pending == 0, "the entries belong to the first block");
+        entries.iter().for_each(|e| self.reload(e.1));
+        let edge = |&(pc, to): &(u64, Block)| (pc, Edge { to, args: vec![] });
+        self.end(Term::Enter(entries.iter().map(edge).collect()));
+    }
+
+    /// Says which guest instructions the region has: [`Function::code`].
+    pub fn code(&mut self, mut pcs: Vec<u64>) {
+        pcs.sort_unstable();
+        self.f.code = pcs;
+    }
+
     /// Whether the current block knows every register that is dirty by now. Otherwise some may be from the blocks before it,
     /// and only [`Self::sync`] can clean those.
     pub fn complete(&self) -> bool {

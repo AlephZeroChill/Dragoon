@@ -24,6 +24,8 @@ pub(crate) struct Emitted {
     pub faults: Vec<(usize, usize)>,
     /// Jumps to other regions: the pc, where the distance is, and where the exit is.
     pub jumps: Vec<(u64, usize, usize)>,
+    /// The region's entries: the pc and where the code is.
+    pub entries: Vec<(u64, usize)>,
 }
 
 struct Emit<'a> {
@@ -60,10 +62,6 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
         unbias,
         ticked: false,
     };
-    if extra > 0 {
-        e.asm().alu_imm(Alu::Sub, true, Rm::R(RSP), extra);
-    }
-
     // Blocks that only connect two others, and turned out to have no moves, are left out.
     let mut target: Vec<usize> = (0..c.blocks.len()).collect();
     for (b, block) in c.blocks.iter().enumerate().filter(|(_, b)| b.edge && b.insts.1 - b.insts.0 == 1) {
@@ -75,16 +73,18 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
         }
     }
     let kept: Vec<usize> = (0..c.blocks.len()).filter(|&b| target[b] == b).collect();
-    for (i, &b) in kept.iter().enumerate() {
+    let mut block = |b: usize, entry: usize, after: Option<usize>| {
         e.blocks[b] = e.out.asm.here();
         e.ticked = false;
-        let after = kept.get(i + 1).copied();
+        if b == 0 && extra > 0 {
+            e.asm().alu_imm(Alu::Sub, true, Rm::R(RSP), extra);
+        }
         for x in o.block_insts_and_edits(c, Block::new(b)) {
             match x {
                 InstOrEdit::Edit(Edit::Move { from, to }) => e.shuffle(*from, *to),
                 InstOrEdit::Inst(i) => match c.insts[i.index()] {
-                    M::Jump => {
-                        let to = target[c.succs(b)[0].index()];
+                    M::Jump | M::Enter => {
+                        let to = target[c.succs(b)[entry].index()];
                         if Some(to) != after {
                             e.jump(None, to);
                         }
@@ -105,7 +105,16 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
                 },
             }
         }
+        e.blocks[b]
+    };
+    // The first block does the same for every entry, up to where it goes.
+    let pcs = f.entries();
+    let first = |i: usize| if i + 1 == pcs.len() { kept.get(1).copied() } else { None };
+    let entries = pcs.iter().enumerate().map(|(i, &pc)| (pc, block(0, i, first(i)))).collect();
+    for (i, &b) in kept.iter().enumerate().skip(1) {
+        block(b, 0, kept.get(i + 1).copied());
     }
+    e.out.entries = entries;
     e.finish()
 }
 
@@ -950,7 +959,7 @@ impl Emit<'_> {
                 self.out.map.extend(args.iter().map(|&a| (0, place(a))));
             }
             M::Leave(how, exit) => self.leave(how, exit, regs),
-            M::Jump | M::Branch(_) => unreachable!("handled with the blocks"),
+            M::Jump | M::Branch(_) | M::Enter => unreachable!("handled with the blocks"),
         }
     }
 

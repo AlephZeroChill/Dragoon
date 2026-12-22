@@ -32,7 +32,7 @@ impl Cfg {
         let (mut order, mut seen, mut stack) = (vec![], vec![false; n], vec![(0, 0)]);
         seen[0] = true;
         while let Some((b, i)) = stack.pop() {
-            if let Some(e) = f.blocks[b].term.edges().nth(i) {
+            if let Some(e) = f.blocks[b].term.edge(i) {
                 stack.push((b, i + 1));
                 let to = e.to.0 as usize;
                 if !std::mem::replace(&mut seen[to], true) {

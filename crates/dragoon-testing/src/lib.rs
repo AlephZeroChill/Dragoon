@@ -82,6 +82,14 @@ pub struct Mode {
     pub how: How,
 }
 
+impl Mode {
+    /// The same without what the backend cannot do.
+    pub fn possible(mut self) -> Self {
+        self.shape.entries &= matches!(self.how, How::X64(_));
+        self
+    }
+}
+
 /// What compiling and running took.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Totals {

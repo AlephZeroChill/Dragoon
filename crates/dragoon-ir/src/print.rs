@@ -112,6 +112,10 @@ impl Display for Text<'_> {
             }
             match &b.term {
                 Term::Jump(e) => writeln!(o, "    jump {}", edge(e))?,
+                Term::Enter(all) => {
+                    let all: Vec<_> = all.iter().map(|(pc, e)| format!("{pc:#x}: {}", edge(e))).collect();
+                    writeln!(o, "    enter {}", all.join(", "))?;
+                }
                 Term::Branch(c, t, e) => writeln!(o, "    branch v{}, {}, {}", c.0, edge(t), edge(e))?,
                 Term::Leave(how, s) => {
                     let how = match how {

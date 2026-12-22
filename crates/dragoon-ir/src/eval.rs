@@ -72,9 +72,9 @@ pub enum Exit {
     Check,
 }
 
-/// Runs `f` from its entry. The guest state is exact when it returns.
+/// Runs `f` from the entry for the pc. The guest state is exact when it returns.
 pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Exit {
-    assert_eq!((m.pc, m.next), (f.entry, None), "entered at the wrong pc");
+    assert!(f.entries().contains(&m.pc) && m.next.is_none(), "entered at the wrong pc");
     for a in &f.assumptions {
         assert_eq!(host.assumed(a.key), a.value, "ran a region whose assumption {:#x} no longer holds", a.key);
     }
@@ -199,6 +199,7 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
         }
         let edge = match &f.blocks[b].term {
             Term::Jump(e) => e,
+            Term::Enter(all) => &all.iter().find(|e| e.0 == m.pc).unwrap().1,
             Term::Branch(c, t, e) => {
                 if v[c.0 as usize] == 1 {
                     t

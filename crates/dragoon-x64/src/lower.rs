@@ -104,6 +104,8 @@ pub(crate) enum M {
     Leave(Leave, Snap),
     /// none; the target's parameters are passed on the edge
     Jump,
+    /// The region's entries. The first block is there once for each.
+    Enter,
     /// the condition's
     Branch(Cond),
 }
@@ -370,10 +372,11 @@ impl regalloc2::Function for Code {
         matches!(self.insts[i.index()], M::Leave(..))
     }
     fn is_branch(&self, i: Inst) -> bool {
-        matches!(self.insts[i.index()], M::Jump | M::Branch(_))
+        matches!(self.insts[i.index()], M::Jump | M::Branch(_) | M::Enter)
     }
     fn branch_blockparams(&self, b: Block, _: Inst, succ: usize) -> &[VReg] {
-        &self.regs[range(self.blocks[b.index()].args[succ])]
+        // An entry's block has no parameters.
+        self.blocks[b.index()].args.get(succ).map_or(&[], |&args| &self.regs[range(args)])
     }
     fn inst_operands(&self, i: Inst) -> &[Operand] {
         let from = if i.index() == 0 { 0 } else { self.ends[i.index() - 1] };
@@ -450,7 +453,7 @@ fn postorder(f: &Function, out: &mut Vec<usize>) {
     let (mut seen, mut stack) = (vec![false; f.blocks.len()], vec![(0, 0)]);
     seen[0] = true;
     while let Some((b, i)) = stack.pop() {
-        match f.blocks[b].term.edges().nth(i) {
+        match f.blocks[b].term.edge(i) {
             Some(e) => {
                 stack.push((b, i + 1));
                 let to = e.to.0 as usize;
@@ -491,7 +494,7 @@ impl Lower<'_> {
         match &data.term {
             Term::Branch(c, ..) => self.count_cond(*c),
             Term::Leave(_, s) => self.count_exit(*s),
-            Term::Jump(_) => {}
+            Term::Jump(_) | Term::Enter(_) => {}
         }
         for &a in data.term.edges().flat_map(|e| &e.args) {
             self.uses[a.0 as usize].all += 1;
@@ -568,7 +571,7 @@ impl Lower<'_> {
         for b in &f.blocks {
             b.term.edges().for_each(|e| preds[e.to.0 as usize] += 1);
         }
-        let split = |b: usize, e: &Edge| f.blocks[b].term.edges().count() > 1 && preds[e.to.0 as usize] > 1;
+        let split = |b: usize, e: &Edge| f.blocks[b].term.edge(1).is_some() && preds[e.to.0 as usize] > 1;
         // Machine blocks in order, each followed by the ones that split its edges.
         let mut place = vec![0u32; f.blocks.len()];
         let mut n = 0;
@@ -617,6 +620,19 @@ impl Lower<'_> {
                         self.c.lists.push(Block::new(to as usize));
                     }
                     self.push(M::Branch(cond), &regs.map(used)[..cond.regs()]);
+                }
+                Term::Enter(all) => {
+                    let mut next = place[b] + 1;
+                    for (_, e) in all {
+                        let to = if split(b, e) {
+                            next += 1;
+                            next - 1
+                        } else {
+                            place[e.to.0 as usize]
+                        };
+                        self.c.lists.push(Block::new(to as usize));
+                    }
+                    self.push(M::Enter, &[]);
                 }
             }
             block.succs = (first, self.c.lists.len() as u32);

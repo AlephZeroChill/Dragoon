@@ -298,7 +298,7 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
         .into_iter()
         .enumerate()
         {
-            let shape = Shape { size, follow: i != 4, live, inline };
+            let shape = Shape { size, follow: i != 4, live, inline, entries: (seed + i as u64).is_multiple_of(2) };
             want.restore(&start, 0..0x8000 >> LINE);
             got.restore(&start, 0..0x8000 >> LINE);
             let code = KSEG0 + all.start..KSEG0 + all.end;
@@ -377,6 +377,89 @@ fn edges(how: How) {
             }
         }
     }
+}
+
+/// A region has an entry wherever the guest comes back to it, so that such places need no regions of their own.
+#[test]
+fn entries() {
+    let jal = |to: u32| 3 << 26 | to >> 2;
+    let bne = |by: i32| 5 << 26 | 1 << 21 | 2 << 16 | (by & 0xffff) as u32;
+    let (add, mfc0, jalr, jr) =
+        (9 << 26 | 1 << 21 | 1 << 16 | 1, 16 << 26 | 3 << 16, 5 << 21 | 31 << 11 | 9, 31 << 21 | 8);
+    let code = [
+        // 1000: a call to code that is not there
+        jal(0x2000),
+        0,
+        // 1008: an ordinary instruction, then a loop at 100c
+        add,
+        add,
+        bne(-2),
+        0,
+        // 1018: a branch over 1020. Two ways lead to 1024.
+        bne(2),
+        0,
+        add,
+        // 1024: an instruction the emulator runs
+        mfc0,
+        // 1028: a call to anything
+        jalr,
+        0,
+        // 1030: a loop with a branch over 103c. It keeps its registers, so nothing enters it at 1040.
+        add,
+        bne(2),
+        0,
+        add,
+        add,
+        bne(-6),
+        0,
+        // 104c: the same, but behind a call. The guest comes back to 1058, so this one keeps nothing, and 1068 is an entry.
+        add,
+        jal(0x2000),
+        0,
+        add,
+        bne(2),
+        0,
+        add,
+        add,
+        bne(-9),
+        0,
+        // 1074: a call of a small function, which gets a copy here
+        jal(0x108c),
+        0,
+        // 107c: a call of one that calls something else, which returns to the copy
+        jal(0x1098),
+        0,
+        // 1084: the way out
+        jr,
+        0,
+        // 108c: the first function
+        add,
+        jr,
+        0,
+        // 1098: the second one
+        add,
+        jal(0x2000),
+        0,
+        jr,
+        0,
+    ];
+    let guest = dragoon_mips::guest(OFFSETS, 1 << 40);
+    let fetch = |pc: u64| code.get((pc.wrapping_sub(KSEG0 + CODE) / 4) as usize).copied();
+    let found = |entries| {
+        let f = dragoon_mips::lift(&guest, &fetch, true, KSEG0 + CODE, Shape { entries, ..Shape::BEST });
+        assert_eq!(f.entries()[0], KSEG0 + CODE);
+        let mut all: Vec<u64> = f.entries().iter().map(|pc| pc - KSEG0).collect();
+        all.sort_unstable();
+        (all, f.code.iter().map(|pc| pc - KSEG0).collect::<Vec<_>>())
+    };
+    // Delay slots belong to their branches.
+    let slots = [0x1004, 0x1014, 0x101c, 0x102c, 0x1038, 0x1048, 0x1054, 0x1060, 0x1070, 0x1078, 0x1080, 0x1088];
+    let own: Vec<u64> = (0x1000..0x108c).step_by(4).filter(|pc| !slots.contains(pc)).collect();
+    assert_eq!(
+        found(true),
+        (vec![0x1000, 0x1008, 0x100c, 0x1024, 0x1028, 0x1030, 0x104c, 0x1058, 0x1068, 0x1084], own)
+    );
+    assert_eq!(found(false), (vec![0x1000], vec![0x1000]));
 }
 
 #[test]

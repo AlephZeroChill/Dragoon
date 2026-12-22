@@ -8,7 +8,7 @@ it.
 it calls. Registers go back to the guest state wherever paths join. They stay in host registers in two cases:
 
 - **From a block to the next if nothing else goes there,** which makes the two like one block.
-- **In innermost loops of at most 32 instructions.**
+- **In innermost loops of at most 32 instructions,** unless the guest may enter them in the middle.
 
 `Shape::BEST` is this combination.
 
@@ -64,6 +64,35 @@ and compiling 26% slower. A limit of 16 gained half as much. 64 gained no more, 
 - **The registers are known on both sides,** so most of what the caller writes back and the function reads again is gone.
   Between regions, 8 to 11% of all instructions were such repeated loads and stores. Inside them it was 2 to 3%.
 
+## Several entries
+
+A game comes back to the middle of functions all the time: after a call, after an instruction the emulator runs, after an
+interrupt. When a region could only be entered at its beginning, each such place got a region of its own with mostly the
+same code. **In Greedent64, Smash Remix compiled every instruction about ten times.** The benchmark here did not show
+that, because it runs short pieces.
+
+Regions now have an entry wherever the guest comes back to, and wherever paths join. Over the first 4,300 frames of Smash
+Remix:
+
+| | One entry | Several |
+| --- | --- | --- |
+| Times each instruction was compiled | 10 | 2 |
+| Time spent compiling | 1,080 ms | 450 ms |
+
+**It costs 5% of the speed of compiled code.** In the benchmark, "warm" goes from 0.81 to 0.86 cycles per guest
+instruction and "half-cold" from 0.88 to 0.92. The tables above are from before. The code runs 8% more instructions,
+mostly address checks: one check only covers what cannot be reached without it. Half of that comes from the entries where
+paths join.
+
+That is still the better deal where events are frequent. Without entries at joins, the emulator interpreted 1.6% of all
+instructions on the way to the next entry, and 1.1% with them. An interpreted instruction costs dozens of cycles.
+
+**Two ways to get the 5% back,** neither of them tried:
+
+- **Going on in place after an event.** 99% of the events in Smash Remix do not interrupt the guest, and the region could
+  simply continue. Entries at joins would then hardly be needed.
+- **A check of its own at each entry,** for what the code behind it takes as checked.
+
 ## What the first measurements were good for
 
 Step 4 measured the small programs with Cranelift. Two findings from then still hold:
@@ -76,4 +105,4 @@ Step 4 measured the small programs with Cranelift. Two findings from then still 
 
 - **One CPU, and one that favors sync.** Recent x86-64 CPUs pass a stored value to a following load almost for free. Older
   x86-64 and small AArch64 cores may not, so step 6 measures this again. The IR does both, chosen per region.
-- **One game.** See [x64.md](x64.md#limits).
+- **One game, and short pieces of it.** See [x64.md](x64.md#limits). [Greedent64](greedent64.md) shows more.

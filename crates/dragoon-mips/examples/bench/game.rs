@@ -27,6 +27,7 @@ pub fn load(path: &str) -> Option<(Emu, u64, usize)> {
     s.regs.copy_from_slice(&head[..34]);
     s.fpr.copy_from_slice(&head[34..66]);
     s.fcr31 = head[66];
+    s.flush = State::flushes(s.fcr31);
     s.cop0.copy_from_slice(&head[67..99]);
     (s.pc, s.cycles, s.next) = (head[99], head[100], NO_NEXT);
     Some((e, head[101], head[102] as usize))

@@ -25,7 +25,8 @@ pub struct Linker(HashMap<u64, Place>);
 /// Everything about one pc.
 #[derive(Default, Debug)]
 struct Place {
-    region: Option<usize>,
+    /// The code for it, if there is a region.
+    code: Option<usize>,
     /// The jumps that go there.
     jumps: Vec<Jump>,
 }
@@ -39,22 +40,23 @@ impl Linker {
         for &jump in &region.jumps {
             let place = self.0.entry(jump.pc).or_default();
             place.jumps.push(jump);
-            if let Some(to) = place.region {
+            if let Some(to) = place.code {
                 unsafe { (jump.set)(jump.at, to) };
             }
         }
     }
 
-    /// Makes all jumps to `pc` go to `region`, or to their exits if there is none. Whatever is linked may run at any time,
-    /// so this must happen before a region stops being valid: when its code changes, or an assumption no longer holds.
+    /// Makes all jumps to `pc` go to `code`, which is one of [`Region::entries`], or to their exits if there is none.
+    /// Whatever is linked may run at any time, so this must happen before a region stops being valid: when its code changes,
+    /// or an assumption no longer holds.
     ///
     /// # Safety
     /// The region must be valid at `pc`, and be in the same memory as all others.
-    pub unsafe fn link(&mut self, pc: u64, region: Option<&Region>) {
+    pub unsafe fn link(&mut self, pc: u64, code: Option<usize>) {
         let place = self.0.entry(pc).or_default();
-        place.region = region.map(|r| r.address);
+        place.code = code;
         for jump in &place.jumps {
-            unsafe { (jump.set)(jump.at, place.region.unwrap_or(jump.exit)) };
+            unsafe { (jump.set)(jump.at, place.code.unwrap_or(jump.exit)) };
         }
     }
 

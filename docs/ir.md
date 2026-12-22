@@ -41,7 +41,7 @@ s2: pc=0x80001010, cycles+0, r3=v6, r4=v2, r5=v4, others=clean
 
 ## Regions
 
-A region is a graph of blocks with one entry, in SSA form with block parameters. A value has type `i1`, `i32` or `i64`.
+A region is a graph of blocks in SSA form with block parameters. A value has type `i1`, `i32` or `i64`.
 Every operation has a defined result for every input: shifts take their amount modulo the width, and division by zero
 gives a fixed answer (`ir.rs`). A guest that needs something else tests for it first. A condition (`i1`) can only be
 combined with `and`, `or` and `xor`, tested for equality, selected and converted. Helpers do not take or return any.
@@ -52,6 +52,36 @@ The emulator describes its guest once, as plain data (`guest.rs`):
   can change is a register, except the pc, the pending branch of a delay slot and the cycle counter.
 - **Memory spaces:** how to recognize plain memory, where it is, and its dirty and protection tables.
 - **Helpers:** functions compiled code may call, with the registers each may change.
+
+### Several entries
+
+A region can have more entries than its own, for places the guest comes back to. `b0` then ends in `enter`, which goes to
+the block for the pc. This is `r4 += r5; r4 += 1`, where the guest may also begin with the second instruction:
+
+```
+region 0x80001000
+b0():
+    enter 0x80001000: b1(), 0x80001004: b2()
+b1():
+    v0:i32 = get r4
+    v1:i32 = get r5
+    v2:i32 = add v0, v1
+    sync  exit=s0
+    tick 1
+    jump b2()
+b2():
+    v5:i32 = get r4
+    v6:i32 = const 1
+    v7:i32 = add v5, v6
+    leave  exit=s1
+s0: pc=0x80001000, cycles+1, r4=v2, others=clean
+s1: pc=0x80001008, cycles+1, r4=v7, others=clean
+```
+
+- **An entry's block reads its registers from the guest state,** so other blocks must `sync` before they go there.
+- **`shape.rs` chooses the entries:** the code after a call or after an instruction that the emulator runs, loops, and
+  blocks where paths join. A real game showed that they are [necessary](registers.md#several-entries).
+- **`Function::code` lists the region's guest instructions,** without delay slots, so an emulator knows which code is compiled already.
 
 ## Floating point
 
@@ -239,6 +269,7 @@ adds before the last poll it covers. If that holds, those polls would do nothing
 
 - **It fails like a merged check:** nothing has happened yet, and the emulator goes on in a region that has not been
   through this pass. There every poll is in its place, so events still happen at the same points.
+- **A region with several entries stays as it is.** It would need a check for each of them.
 - **It covers no loops and nothing after them or after a helper call,** because nobody knows how many cycles those add.
 - **It needs one more promise:** a slow path that adds cycles or brings the deadline nearer **leaves** instead of
   resuming, before it has done anything. The emulator then runs that instruction itself.
@@ -261,13 +292,14 @@ The R4300 decoder uses one for the floating-point unit's mode, which most games 
 
 ## What the emulator must do
 
-1. Enter a region only at its entry pc, with an exact guest state and its assumptions true.
+1. Enter a region only at one of its entries, with an exact guest state and its assumptions true.
 2. Discard a region when its guest code changes. A guest store that changes compiled code must **leave** from its slow
    path, never resume. The emulator then runs the store itself and continues in fresh code, exactly as an interpreter
    would. Protection entries send such stores to the slow path. Stores that only share a page with code may resume.
    If regions jump to each other, a region must also be unlinked before it stops being valid.
 3. Keep the slow path and helper rules above, and the promises for merged checks and merged polls if it uses them.
-4. Interpret with the same results, cycle counts and polls.
+4. Interpret with the same results, cycle counts and polls. That includes an instruction that a slow path has run before it
+   leaves: an event that is due still waits for the next poll.
 
 **If several cores share compiled code,** each on its own thread, there are three more:
 
@@ -283,7 +315,9 @@ The R4300 decoder uses one for the floating-point unit's mode, which most games 
 
 ## Rules the verifier checks
 
-- Every block is reachable, and nothing jumps to the entry block.
+- Every block is reachable, and nothing jumps to the first block.
+- Only the first block ends in `enter`. Nothing in it can leave, the first entry is the region's own, and no pc is there
+  twice.
 - Every value is defined once, before its uses, with matching types.
 - Snapshots list registers in order. A register listed in one snapshot appears in every later one until a helper call or
   a `sync`.
@@ -303,8 +337,8 @@ number of rounds. What is left over is correct, only slower.
 ## Not tested yet
 
 The toy guest in `tests/toy` covers everything except delay slots, which the MIPS programs in `dragoon-mips` have, and
-changing code and several cores, which the PowerPC programs in `dragoon-ppc` have. No real game has tested any of this in
-an emulator.
+changing code and several cores, which the PowerPC programs in `dragoon-ppc` have. [Greedent64](greedent64.md) runs real
+games with it, but on one core and without guarded spaces or merged polls.
 
 ## Not in version 0
 

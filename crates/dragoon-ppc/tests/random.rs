@@ -295,7 +295,7 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
         .into_iter()
         .enumerate()
         {
-            let shape = Shape { size, follow: i != 4, live, inline };
+            let shape = Shape { size, follow: i != 4, live, inline, entries: (seed + i as u64).is_multiple_of(2) };
             left.copy(&mut first);
             right.copy(&mut first);
             want.copy(&start);

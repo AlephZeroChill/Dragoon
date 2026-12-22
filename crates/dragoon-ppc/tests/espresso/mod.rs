@@ -14,8 +14,8 @@ use dragoon_runtime::*;
 use dragoon_testing::{Linking, Mode, Totals};
 use std::collections::{HashMap, HashSet};
 use std::mem::offset_of;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::*};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 /// Returning here ends a run.
@@ -181,7 +181,7 @@ unsafe extern "C" fn slow_store(state: *mut u8, exit: *const Exit, addr: u64, va
 }
 
 struct Compiled {
-    region: Box<Region>,
+    region: Region,
     pages: Vec<u32>,
 }
 
@@ -193,10 +193,10 @@ pub struct Jit {
     memory: Memory,
     entry: Entry,
     /// By pc, and whether they had to do without merged checks.
-    regions: HashMap<(u32, bool), Compiled>,
+    /// Each region is here for every pc where it can be entered, unless there was one already.
+    regions: HashMap<(u32, bool), Arc<Compiled>>,
     /// Regions that are no longer valid. Another core may still be in them, so they stay where they are.
-    #[expect(clippy::vec_box)]
-    old: Vec<Box<Region>>,
+    old: Vec<Arc<Compiled>>,
     /// The code that may be compiled.
     code: std::ops::Range<u32>,
     pub totals: Totals,
@@ -233,6 +233,7 @@ pub enum Next {
 impl Jit {
     pub fn new(mode: Mode, plan: Plan, code: std::ops::Range<u32>) -> Self {
         assert!(!mode.guard, "every address is plain memory here");
+        let mode = mode.possible();
         let (guest, mut memory) = (plan.guest(), Memory::new(64 << 20));
         let handlers = Handlers { load: slow_load, store: slow_store, helpers: vec![] };
         let layout = Layout { patch: mode.link == Linking::Patch, ..plan.layout() };
@@ -300,7 +301,7 @@ impl Jit {
             }
         }
         let lift = start.elapsed();
-        let region = Box::new(self.compiler.compile(&f, &mut self.memory));
+        let region = self.compiler.compile(&f, &mut self.memory);
         self.totals.region(&f, lift, region.cost);
         dragoon_testing::dump(&self.guest, &f, &region);
         // This emulator never turns floating point off.
@@ -313,7 +314,7 @@ impl Jit {
     }
 
     /// The region at the state's pc, and the way into it, if there may be one.
-    pub fn find(&mut self, s: &State, careful: bool) -> Result<Option<(Entry, *const Region)>, NotYet> {
+    pub fn find(&mut self, s: &State, careful: bool) -> Result<Option<(Entry, usize)>, NotYet> {
         let pc = s.pc as u32;
         if u64::from(pc) != s.pc || !self.code.contains(&pc) {
             return Ok(None);
@@ -322,21 +323,27 @@ impl Jit {
         if !self.regions.contains_key(&(pc, careful)) {
             let new = self.compile(s, pc, careful)?;
             unsafe { self.linker.add(&new.region) };
-            if self.mode.link != Linking::Never && !careful {
-                self.link(s, pc, Some(&new.region));
+            let new = Arc::new(new);
+            for (pc, code) in new.region.entries.iter().map(|e| (e.0 as u32, e.1)) {
+                if self.regions.contains_key(&(pc, careful)) {
+                    continue;
+                }
+                self.regions.insert((pc, careful), new.clone());
+                if self.mode.link != Linking::Never && !careful {
+                    self.link(s, pc, Some(code));
+                }
             }
-            self.regions.insert((pc, careful), new);
         }
         self.totals.entered += 1;
-        Ok(Some((self.entry, &raw const *self.regions[&(pc, careful)].region)))
+        Ok(self.regions[&(pc, careful)].region.at(pc.into()).map(|code| (self.entry, code)))
     }
 
     /// Runs a region.
     ///
     /// # Safety
     /// It must come from [`Self::find`] for this state, and its `Jit` must still exist.
-    pub unsafe fn enter(s: &mut State, (entry, region): (Entry, *const Region)) -> Next {
-        match unsafe { entry.run(&*region, (&raw mut *s).cast(), &LAYOUT) } {
+    pub unsafe fn enter(s: &mut State, (entry, code): (Entry, usize)) -> Next {
+        match unsafe { entry.run_at(code, (&raw mut *s).cast(), &LAYOUT) } {
             Why::Deadline if s.cycles > s.deadline => Next::Stop,
             // It was asked to stop.
             Why::Deadline => Next::Enter,
@@ -364,21 +371,21 @@ impl Jit {
         self.unlink(s, gone);
     }
 
-    fn unlink(&mut self, s: &State, gone: Vec<((u32, bool), Compiled)>) {
+    fn unlink(&mut self, s: &State, gone: Vec<((u32, bool), Arc<Compiled>)>) {
         for ((pc, careful), c) in gone {
             if !careful {
                 self.link(s, pc, None);
             }
-            self.old.push(c.region);
+            self.old.push(c);
         }
     }
 
-    /// Makes other regions go to this one for `pc`, or leave.
-    fn link(&mut self, s: &State, pc: u32, region: Option<&Region>) {
+    /// Makes other regions go to `code` for `pc`, or leave.
+    fn link(&mut self, s: &State, pc: u32, code: Option<usize>) {
         if let Some(link) = s.link(pc) {
-            link.store(region.map_or(0, |r| r.address as u64), Release);
+            link.store(code.unwrap_or(0) as u64, Release);
         }
-        unsafe { self.linker.link(pc.into(), region) };
+        unsafe { self.linker.link(pc.into(), code) };
     }
 
     /// Runs until the deadline passes or the pc is [`HALT`].

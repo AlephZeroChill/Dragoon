@@ -112,7 +112,7 @@ impl Backend for Compiler {
             checker.prepare(places);
             checker.run().unwrap_or_else(|e| panic!("wrong registers: {e:?}\n{:?}", self.code));
         }
-        let emit::Emitted { mut asm, cold, map, constants, pointer, stub, extra, faults, jumps } =
+        let emit::Emitted { mut asm, cold, map, constants, pointer, stub, extra, faults, jumps, entries } =
             emit::emit(&self.setup, f, &self.code, places);
 
         let code = memory.next();
@@ -132,6 +132,7 @@ impl Backend for Compiler {
         let jump =
             |&(pc, at, exit): &(u64, usize, usize)| Jump { pc, at: code + at, exit: code + exit, set: exits::set_jump };
         let jumps = jumps.iter().map(jump).collect();
-        Region { address: code, assumptions: f.assumptions.clone(), cost, jumps, tables }
+        let entries = entries.iter().map(|&(pc, at)| (pc, code + at)).collect();
+        Region { address: code, entries, assumptions: f.assumptions.clone(), cost, jumps, tables }
     }
 }

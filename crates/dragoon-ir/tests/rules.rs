@@ -1,5 +1,6 @@
 //! The printed form, and the verifier against regions broken one rule at a time.
 
+use dragoon_ir::eval::{Exit, Host, Machine, Slow, run};
 use dragoon_ir::guest::*;
 use dragoon_ir::ir::*;
 use dragoon_ir::verify::verify;
@@ -59,14 +60,70 @@ fn sum(g: &Guest) -> Function {
     b.finish()
 }
 
+/// Two instructions, `r4 += r5` and `r4 += 1`. The guest may come to either.
+fn two(g: &Guest) -> Function {
+    let r4 = Reg(4);
+    let mut b = Builder::new(g, 0x8000_1000);
+    let (first, second) = (b.block(), b.block());
+    b.enter(&[(0x8000_1000, first), (0x8000_1004, second)]);
+    b.switch(first);
+    b.at(0x8000_1000);
+    let (x, y) = (b.read(r4), b.read(Reg(5)));
+    let v = b.bin(Bin::Add, x, y);
+    b.write(r4, v);
+    b.cycles(1);
+    b.sync();
+    b.jump(second);
+    b.switch(second);
+    b.at(0x8000_1004);
+    let x = b.read(r4);
+    let v = b.bin_imm(Bin::Add, x, 1);
+    b.write(r4, v);
+    b.cycles(1);
+    b.at(0x8000_1008);
+    b.leave(Leave::Jump);
+    b.finish()
+}
+
+/// For regions that never ask the emulator for anything.
+struct Nobody;
+
+impl Host for Nobody {
+    fn load(&mut self, _: &mut Machine, _: Access, _: u64) -> Slow<u64> {
+        unreachable!()
+    }
+    fn store(&mut self, _: &mut Machine, _: Access, _: u64, _: u64) -> Slow<()> {
+        unreachable!()
+    }
+    fn call(&mut self, _: &mut Machine, _: HelperId, _: &[u64]) -> u64 {
+        unreachable!()
+    }
+    fn assumed(&mut self, _: u64) -> u64 {
+        unreachable!()
+    }
+}
+
+#[test]
+fn a_region_runs_from_the_entry_for_the_pc() {
+    let g = guest();
+    let f = two(&g);
+    for (pc, r4, cycles) in [(0x8000_1000, 16, 2), (0x8000_1004, 11, 1)] {
+        let regs = vec![0, 0, 0, 0, 10, 5, 0, 0];
+        let mut m = Machine { regs, pc, next: None, cycles: 0, deadline: 100, spaces: vec![] };
+        assert_eq!(run(&g, &f, &mut m, &mut Nobody), Exit::Left(Leave::Jump));
+        assert_eq!((m.pc, m.regs[4], m.cycles), (0x8000_1008, r4, cycles));
+    }
+}
+
 #[test]
 fn the_specification_shows_what_is_printed() {
     let g = guest();
-    let f = sum(&g);
-    verify(&g, &f).unwrap();
-    let text = f.display(&g).to_string();
-    let spec = include_str!("../../../docs/ir.md");
-    assert!(spec.contains(&text), "docs/ir.md should contain:\n{text}");
+    for f in [sum(&g), two(&g)] {
+        verify(&g, &f).unwrap();
+        let text = f.display(&g).to_string();
+        let spec = include_str!("../../../docs/ir.md");
+        assert!(spec.contains(&text), "docs/ir.md should contain:\n{text}");
+    }
 }
 
 /// The processor may take tiny numbers for zero when the region runs, but not when it is compiled.
@@ -163,8 +220,31 @@ fn the_verifier_rejects_broken_regions() {
             f.blocks.push(BlockData { params: vec![], insts: vec![], term: t });
         }),
     ];
-    for (want, break_it) in cases {
-        let mut f = sum(&g);
+    let entries: &[(&str, Break)] = &[
+        ("is not the first", &|f| f.blocks[2].term = f.blocks[0].term.clone()),
+        ("an exit before the entries", &|f| {
+            let m = map(f, Snap(0));
+            f.maps[m].clear();
+            f.snaps[0].cycles = 0;
+            f.insts.push(Inst { op: Op::Poll { exit: Snap(0) }, ty: None });
+            let v = Value(f.insts.len() as u32 - 1);
+            f.blocks[0].insts.push(v);
+        }),
+        ("the first entry has another pc", &|f| f.entry += 4),
+        ("two entries with the same pc", &|f| {
+            if let Term::Enter(all) = &mut f.blocks[0].term {
+                all[1].0 = all[0].0;
+            }
+        }),
+        ("reads a dirty register", &|f| {
+            // One way into the second block no longer brings the state up to date.
+            let i = find(f, |o| matches!(o, Op::Sync { .. }));
+            (f.insts[i].op, f.snaps[0].cycles) = (Op::Poll { exit: Snap(0) }, 0);
+        }),
+    ];
+    let cases = cases.iter().map(|c| (c, sum as fn(&Guest) -> Function));
+    for ((want, break_it), whole) in cases.chain(entries.iter().map(|c| (c, two as _))) {
+        let mut f = whole(&g);
         verify(&g, &f).unwrap();
         break_it(&mut f);
         let got = verify(&g, &f).expect_err(want);

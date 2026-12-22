@@ -11,8 +11,10 @@ use dragoon_mips::{FLOATS, FPR, INTERPRET, Offsets, floats, guest, lift};
 use dragoon_runtime::faults::{self, Guarded};
 use dragoon_runtime::*;
 use dragoon_testing::{Linking, Mode, Totals};
+use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::collections::{HashMap, HashSet};
 use std::mem::offset_of;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 /// Bytes of RDRAM.
@@ -63,7 +65,7 @@ const LINES: usize = RDRAM_SIZE as usize >> LINE;
 /// be there. Nobody else does, and the operating system only takes memory for those that something was written to.
 const REST: usize = (1 << (32 - LINE)) - LINES + 64;
 const LINKS: Hashed = Hashed { table: offset_of!(State, links) as i32, bits: 16, shift: 2 };
-const OFFSETS: Offsets = Offsets {
+pub const OFFSETS: Offsets = Offsets {
     regs: offset_of!(State, regs) as u32,
     hi: offset_of!(State, regs) as u32 + HI as u32 * 8,
     lo: offset_of!(State, regs) as u32 + LO as u32 * 8,
@@ -573,7 +575,8 @@ pub struct Jit {
     compiler: Box<dyn Backend>,
     memory: Memory,
     entry: Entry,
-    regions: HashMap<Key, Box<Region>>,
+    /// Each region is here for every pc where it can be entered, unless there was one already.
+    regions: HashMap<Key, Rc<Region>>,
     /// The pcs of accesses with a check of their own, and for all others the regions that have them without one.
     own: HashSet<u64>,
     sites: HashMap<u64, Vec<Key>>,
@@ -594,20 +597,21 @@ type Key = (u64, bool, bool);
 /// How to find regions.
 struct Known {
     /// Those used recently, and the same for compiled code, which only gets them if it may link.
-    recent: Vec<(u64, *const Region)>,
+    recent: Vec<(u64, usize)>,
     links: Vec<Link>,
     linker: Linker,
 }
 
 impl Known {
     fn new() -> Self {
-        let recent = vec![(1, std::ptr::null()); 1 << LINKS.bits];
+        let recent = vec![(1, 0); 1 << LINKS.bits];
         Self { recent, links: vec![EMPTY; 1 << LINKS.bits], linker: Linker::default() }
     }
 }
 
 impl Jit {
     pub fn new(mode: Mode, code: std::ops::Range<u64>, near: bool) -> Self {
+        let mode = mode.possible();
         let handlers = Handlers { load: slow_load, store: slow_store, helpers: vec![] };
         let mut guest = guest(OFFSETS, RDRAM_SIZE);
         if near {
@@ -646,8 +650,9 @@ impl Jit {
         self.memory.add(&vec![0xcc; bytes]);
     }
 
+    /// Gives the code for `pc`.
     #[cold]
-    fn compile(&mut self, s: &mut State, pc: u64, careful: bool, floats: bool) -> *const Region {
+    fn compile(&mut self, s: &mut State, pc: u64, careful: bool, floats: bool) -> usize {
         let known = &mut self.known[usize::from(floats)];
         if !self.regions.contains_key(&(pc, careful, floats)) {
             let start = std::time::Instant::now();
@@ -694,20 +699,25 @@ impl Jit {
             let read = f.insts.iter().filter_map(|i| if let Op::Get(r) = i.op { Some(r) } else { None });
             assert!(!r.assumptions.is_empty() || written.chain(read).all(|r| r.0 < FPR));
             unsafe { known.linker.add(&r) };
-            if self.mode.link != Linking::Never && !careful {
-                unsafe { known.linker.link(pc, Some(&r)) };
+            let r = Rc::new(r);
+            for &(pc, code) in &r.entries {
+                if let Vacant(place) = self.regions.entry((pc, careful, floats)) {
+                    place.insert(r.clone());
+                    if self.mode.link != Linking::Never && !careful {
+                        unsafe { known.linker.link(pc, Some(code)) };
+                    }
+                }
             }
-            self.regions.insert((pc, careful, floats), Box::new(r));
         }
-        let r = &raw const *self.regions[&(pc, careful, floats)];
+        let code = self.regions[&(pc, careful, floats)].at(pc).unwrap();
         if careful {
-            return r;
+            return code;
         }
-        known.recent[LINKS.index(pc)] = (pc, r);
+        known.recent[LINKS.index(pc)] = (pc, code);
         if self.mode.link != Linking::Never {
-            known.links[LINKS.index(pc)] = Link { pc, code: unsafe { (*r).address } };
+            known.links[LINKS.index(pc)] = Link { pc, code };
         }
-        r
+        code
     }
 
     /// Forgets all regions where the access at `pc` has no check of its own. The next ones will have it.
@@ -726,15 +736,24 @@ impl Jit {
     }
 
     fn discard(&mut self, key: Key) {
-        let Some(region) = self.regions.remove(&key) else { return };
+        let Some(region) = self.regions.get(&key).cloned() else { return };
         let known = &mut self.known[usize::from(key.2)];
-        unsafe { known.linker.link(key.0, None) };
-        known.linker.forget(&region);
-        let i = LINKS.index(key.0);
-        if known.recent[i].0 == key.0 {
-            known.recent[i] = (1, std::ptr::null());
-            known.links[i] = EMPTY;
+        for &(pc, _) in &region.entries {
+            let Occupied(place) = self.regions.entry((pc, key.1, key.2)) else { continue };
+            if !Rc::ptr_eq(place.get(), &region) {
+                continue;
+            }
+            place.remove();
+            if !key.1 {
+                unsafe { known.linker.link(pc, None) };
+            }
+            let i = LINKS.index(pc);
+            if known.recent[i].0 == pc {
+                known.recent[i] = (1, 0);
+                known.links[i] = EMPTY;
+            }
         }
+        known.linker.forget(&region);
     }
 
     /// Runs until the deadline passes or the pc is [`HALT`].
@@ -767,10 +786,10 @@ impl Jit {
             let known = &self.known[usize::from(floats)];
             s.links = known.links.as_ptr();
             if s.next == NO_NEXT && self.code.contains(&s.pc) {
-                let (pc, r) = known.recent[LINKS.index(s.pc)];
-                let r = if pc == s.pc && !careful { r } else { self.compile(s, s.pc, careful, floats) };
+                let (pc, code) = known.recent[LINKS.index(s.pc)];
+                let code = if pc == s.pc && !careful { code } else { self.compile(s, s.pc, careful, floats) };
                 self.totals.entered += 1;
-                let why = unsafe { self.entry.run(&*r, (&raw mut *s).cast(), &LAYOUT) };
+                let why = unsafe { self.entry.run_at(code, (&raw mut *s).cast(), &LAYOUT) };
                 assert_eq!(s.flush, State::flushes(s.fcr31), "nobody told the processor about tiny numbers");
                 match why {
                     Why::Deadline => return,

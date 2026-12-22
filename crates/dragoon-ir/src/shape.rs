@@ -15,11 +15,15 @@ pub struct Shape {
     pub live: Live,
     /// The most guest instructions in a function that is compiled into its callers. None are if this is 0.
     pub inline: usize,
+    /// Whether a region has several entries. The code after a call then belongs to it too, and can be entered when the called
+    /// function returns. So can loops, for coming back after an event. Without this, each such place needs a region of its
+    /// own, which has most of the same code. Not with [`Live::Everywhere`].
+    pub entries: bool,
 }
 
 impl Shape {
     /// The fastest one in the benchmarks (`docs/registers.md`).
-    pub const BEST: Self = Self { size: 1024, follow: true, live: Live::Loops, inline: 32 };
+    pub const BEST: Self = Self { size: 1024, follow: true, live: Live::Loops, inline: 32, entries: true };
 }
 
 /// Where registers stay in host registers from one block to the next. Elsewhere every block writes changed ones back to the
@@ -42,6 +46,9 @@ const LONGEST: u64 = 128;
 /// The most calls inside each other that are compiled into one region.
 const DEPTH: usize = 4;
 
+/// The most entries of a region.
+const ENTRIES: usize = 256;
+
 /// A place in a region.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Place {
@@ -58,8 +65,11 @@ pub struct Next {
     pub plain: Option<u64>,
     /// Where it may jump to otherwise. Each is the start of a block.
     pub jumps: [Option<u64>; 2],
-    /// The function it calls, and where that returns to.
-    pub call: Option<(u64, u64)>,
+    /// The function it calls, if that is known.
+    pub call: Option<u64>,
+    /// Where the guest probably goes on after it has left the region here: behind a call, or behind an instruction that the
+    /// emulator runs.
+    pub back: Option<u64>,
     /// Whether it may return from a function.
     pub returns: bool,
     /// Whether it writes the register that holds the return address. For a call, that is after the call itself has done so,
@@ -94,6 +104,8 @@ pub struct Outline {
     shape: Shape,
     inside: Set<Place>,
     starts: Vec<Place>,
+    /// Where it can be entered. The first is the region's own.
+    entries: Vec<u64>,
     /// Whether something in the region goes to its entry.
     again: bool,
     calls: Vec<Call>,
@@ -113,12 +125,14 @@ impl Outline {
             shape,
             inside: Set::default(),
             starts: vec![],
+            entries: vec![pc],
             again: false,
             calls: vec![],
             copies: Map::default(),
             single: Set::default(),
             loops: vec![],
         };
+        let several = shape.entries && shape.follow && shape.live != Live::Everywhere;
         let (mut heads, mut ways, mut plain, mut todo) = (BTreeSet::new(), vec![], vec![], vec![entry]);
         let mut small = Map::default();
         while let Some(at) = todo.pop() {
@@ -143,16 +157,30 @@ impl Outline {
                     to.push(call.back);
                 }
             }
-            if let Some((entry, back)) = n.call {
+            let mut leaves = n.back.is_some();
+            if let (Some(entry), Some(back)) = (n.call, n.back) {
                 if o.inlines(at, entry) && *small.entry(entry).or_insert_with(|| is_small(shape.inline, entry, next)) {
                     let depth = o.depth(at) + 1;
                     o.calls.push(Call { entry, back: there(back), depth, relinked: n.relinks });
                     let copy = o.calls.len() as u32;
                     o.copies.insert(at, copy);
                     to.push(Place { copy, pc: entry });
+                    leaves = false;
                 } else {
                     // It leaves, unless something else makes the function part of the region.
                     ways.push(Way { to: there(entry), from: at, last: n.slot.unwrap_or(at.pc) });
+                }
+            }
+            if let Some(mut back) = n.back.map(there).filter(|_| several && leaves) {
+                // A function in its caller has no entries, as it is only there for this call. But it will return.
+                while let Some(call) = back.copy.checked_sub(1) {
+                    back = o.calls[call as usize].back;
+                }
+                // There is nothing to enter for code that must not be compiled.
+                if next(back.pc).is_some() {
+                    o.add_entry(back.pc);
+                    heads.insert(back);
+                    todo.push(back);
                 }
             }
             for to in to {
@@ -172,9 +200,28 @@ impl Outline {
         heads.retain(|h| o.inside.contains(h));
         o.again = heads.contains(&entry);
         ways.extend(plain.into_iter().filter(|w| heads.contains(&w.to)));
+        o.find_loops(&ways);
+        if several {
+            // Blocks that several ways go to, such as loops. They read what they need from the guest state anyway.
+            let mut count: Map<Place, usize> = Map::default();
+            for w in ways.iter().filter(|w| w.to.copy == 0 && heads.contains(&w.to)) {
+                *count.entry(w.to).or_insert(0) += 1;
+            }
+            let middle = |at| o.around(at).is_some_and(|l| l.1 != at.pc);
+            let mut more: Vec<u64> = count.into_iter().filter(|c| c.1 > 1 && !middle(c.0)).map(|c| c.0.pc).collect();
+            more.sort_unstable();
+            more.into_iter().for_each(|pc| o.add_entry(pc));
+        }
+        o.entries.retain(|&pc| pc == entry.pc || heads.contains(&Place { pc, ..entry }));
         o.order(entry, heads, &ways);
         o.shared(entry, &ways);
         o
+    }
+
+    fn add_entry(&mut self, pc: u64) {
+        if self.entries.len() < ENTRIES && !self.entries.contains(&pc) {
+            self.entries.push(pc);
+        }
     }
 
     fn depth(&self, at: Place) -> usize {
@@ -201,42 +248,46 @@ impl Outline {
             let block = heads.range(..=w.from).next_back().unwrap();
             to.entry(*block).or_default().push(w.to);
         }
-        // Depth-first postorder, reversed.
-        let (mut seen, mut todo) = (Set::from_iter([entry]), vec![(entry, 0)]);
-        while let Some((block, i)) = todo.pop() {
-            match to.get(&block).and_then(|to| to.get(i)) {
-                Some(&to) => {
-                    todo.push((block, i + 1));
-                    if seen.insert(to) {
-                        todo.push((to, 0));
+        // Depth-first postorder, reversed. The region's own entry has to come out first.
+        let mut seen = Set::default();
+        for root in self.entries.iter().rev().map(|&pc| Place { pc, ..entry }) {
+            let mut todo = if seen.insert(root) { vec![(root, 0)] } else { vec![] };
+            while let Some((block, i)) = todo.pop() {
+                match to.get(&block).and_then(|to| to.get(i)) {
+                    Some(&to) => {
+                        todo.push((block, i + 1));
+                        if seen.insert(to) {
+                            todo.push((to, 0));
+                        }
                     }
+                    None => self.starts.push(block),
                 }
-                None => self.starts.push(block),
             }
         }
         self.starts.reverse();
     }
 
-    /// Finds the blocks that only one way goes to, and the loops. If a way does not go forward, the code between its ends
-    /// counts as a loop.
-    fn shared(&mut self, entry: Place, ways: &[Way]) {
-        let mut count = Map::from_iter([(entry, 1)]);
-        ways.iter().for_each(|w| *count.entry(w.to).or_insert(0) += 1);
-        self.single = count.into_iter().filter(|e| e.1 == 1).map(|e| e.0).collect();
+    /// Finds the loops that keep registers. If a way does not go forward, the code between its ends counts as a loop. But one
+    /// that the guest may enter in the middle, such as after a call, would have to read all of them there.
+    fn find_loops(&mut self, ways: &[Way]) {
         let back = |w: &&Way| self.shape.live == Live::Loops && w.to.copy == w.from.copy && w.to.pc <= w.last;
         let all = ways.iter().filter(back).map(|w| (w.to.copy, w.to.pc, w.last));
-        self.loops = innermost(all.collect());
-        self.loops.retain(|l| l.2 - l.1 < LONGEST);
+        let mut loops = innermost(all.collect());
+        let entered = |l: &(u32, u64, u64)| l.0 == 0 && self.entries.iter().any(|&pc| l.1 < pc && pc <= l.2);
+        loops.retain(|l| l.2 - l.1 < LONGEST && !entered(l));
+        self.loops = loops;
+    }
+
+    /// Finds the blocks that only one way goes to.
+    fn shared(&mut self, entry: Place, ways: &[Way]) {
+        let mut count: Map<Place, usize> = self.entries.iter().map(|&pc| (Place { pc, ..entry }, 1)).collect();
+        ways.iter().for_each(|w| *count.entry(w.to).or_insert(0) += 1);
+        self.single = count.into_iter().filter(|e| e.1 == 1).map(|e| e.0).collect();
     }
 
     /// Where the blocks start. The region's entry is the first.
     pub fn starts(&self) -> &[Place] {
         &self.starts
-    }
-
-    /// Whether something in the region goes to its entry.
-    pub fn again(&self) -> bool {
-        self.again
     }
 
     /// Every instruction, in no order.
@@ -276,12 +327,34 @@ impl Outline {
         self.loops.iter().find(|l| l.0 == at.copy && (l.1..=l.2).contains(&at.pc))
     }
 
-    /// Goes from the region's first block to `block`, which starts at the same place: something in the region goes there too.
-    pub fn enter(&self, b: &mut Builder, block: Block) {
-        if self.shape.live != Live::Everywhere && self.around(self.starts[0]).is_none() {
-            b.reload(block);
+    /// Makes a block for every start, and the ways into them from outside. If the region has a single entry and nothing in it
+    /// goes there, the code there belongs to the region's first block, which then has none here.
+    pub fn blocks(&self, b: &mut Builder) -> Map<Place, Block> {
+        b.code(self.inside.iter().filter(|at| at.copy == 0).map(|at| at.pc).collect());
+        let (first, several) = (self.starts[0], self.entries.len() > 1);
+        // The first block of all cannot be a target.
+        let own = |at: &&Place| **at != first || self.again || several;
+        let blocks: Map<Place, Block> = self.starts.iter().filter(own).map(|&at| (at, b.block())).collect();
+        if several {
+            // A loop that keeps registers gets them from a block before it.
+            let places: Vec<_> = self.entries.iter().map(|&pc| Place { pc, ..first }).collect();
+            let ways: Vec<_> = places
+                .iter()
+                .map(|at| (at.pc, if self.around(*at).is_some() { b.block() } else { blocks[at] }))
+                .collect();
+            b.enter(&ways);
+            for (at, &(pc, way)) in places.iter().zip(&ways).filter(|(at, w)| blocks[at] != w.1) {
+                b.switch(way);
+                b.at(pc);
+                b.jump(blocks[at]);
+            }
+        } else if let Some(&block) = blocks.get(&first) {
+            if self.shape.live != Live::Everywhere && self.around(first).is_none() {
+                b.reload(block);
+            }
+            b.jump(block);
         }
-        b.jump(block);
+        blocks
     }
 
     /// Goes to `block`, which starts at `to`. `last` is the last instruction that ran.
@@ -317,7 +390,7 @@ fn is_small(most: usize, entry: u64, next: &dyn Fn(u64) -> Option<Next>) -> bool
         }
         let Some(n) = next(at).filter(|_| inside.len() <= most) else { return false };
         let before = todo.len();
-        todo.extend(n.plain.into_iter().chain(n.jumps.into_iter().flatten()).chain(n.call.map(|c| c.1)));
+        todo.extend(n.plain.into_iter().chain(n.jumps.into_iter().flatten()).chain(n.call.and(n.back)));
         if todo.len() == before && !n.returns {
             return false;
         }

@@ -122,7 +122,7 @@ fn order(f: &Function) -> Vec<usize> {
     let (mut out, mut seen, mut stack) = (vec![], vec![false; f.blocks.len()], vec![(0, 0)]);
     seen[0] = true;
     while let Some((b, i)) = stack.pop() {
-        match f.blocks[b].term.edges().nth(i) {
+        match f.blocks[b].term.edge(i) {
             Some(e) => {
                 stack.push((b, i + 1));
                 let to = e.to.0 as usize;
@@ -209,6 +209,7 @@ impl Lower<'_, '_> {
                 }
                 self.leave(*s);
             }
+            Term::Enter(_) => panic!("a function of Cranelift has one entry"),
         }
     }
 

@@ -9,6 +9,8 @@
 //! A check that fails leaves the region with nothing done. The emulator must then go on with a region that has not been
 //! through this pass. It has one more promise to keep (`docs/ir.md`, "Merged polls"): a slow path that adds cycles or
 //! brings the deadline nearer leaves instead.
+//!
+//! A region with several entries stays as it is. It would need a check for each of them.
 
 use crate::cfg::Cfg;
 use crate::ir::*;
@@ -19,6 +21,9 @@ pub const LEAST: f64 = 2.0;
 /// Merges what can be merged, if a run through the region would otherwise look at the deadline at least this often, with
 /// every branch going either way half of the time. Gives false if it does not.
 pub fn merge(f: &mut Function, least: f64) -> bool {
+    if matches!(f.blocks[0].term, Term::Enter(_)) {
+        return false;
+    }
     let cfg = Cfg::new(f).expect("the region is broken");
     // Whether the check speaks for the start of each block, and for its end.
     let (mut starts, mut ends) = (vec![false; f.blocks.len()], vec![false; f.blocks.len()]);

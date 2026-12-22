@@ -5,14 +5,15 @@ registers, memory and exits, while the emulator keeps control of its own runtime
 
 **It is a prototype.** What exists is the IR and its specification, a reference evaluator that defines what every
 operation means, decoders for R4300 and PowerPC code, and an x86-64 backend. A second backend on Cranelift is there to
-test against. No emulator uses it yet.
+test against. An [experimental branch of Greedent64](docs/greedent64.md) runs games with it, in half the CPU time per
+frame of its own JIT.
 
 | Step | State |
 | --- | --- |
 | 1. Profile Greedent64 | Done: [worth continuing](docs/profile-greedent64.md) |
 | 2. Specify the IR | [Version 0](docs/ir.md) |
-| 3. Test harness | Started: random programs against independent interpreters. No hardware test ROMs yet |
-| 4. MIPS prototype | Done: [whole functions pay, live registers do not](docs/registers.md), [merged checks do](docs/x64.md#memory-checks) |
+| 3. Test harness | Random programs against independent interpreters, and whole games in lockstep. Hardware test ROMs through Greedent64 |
+| 4. MIPS prototype | Done, and [in an emulator](docs/greedent64.md): [whole functions pay, live registers do not](docs/registers.md), [merged checks do](docs/x64.md#memory-checks) |
 | 5. Own x86-64 backend | Works: [a quarter of the cycles](docs/x64.md) of Greedent64's JIT, 6x to 10x faster to compile |
 | 6. AArch64 and PowerPC slices | PowerPC works: [the design fits Cemu-Poyo](docs/ppc.md), and small programs run as fast. AArch64 not started |
 

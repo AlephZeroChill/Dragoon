@@ -95,6 +95,7 @@ impl Backend for Compiler {
         };
         Region {
             address: at as usize,
+            entries: vec![(f.entry, at as usize)],
             assumptions: f.assumptions.clone(),
             cost,
             jumps: vec![],
