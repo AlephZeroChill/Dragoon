@@ -187,7 +187,7 @@ pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, floats: bool, pc: u64
         }
     }
     if let Some(&again) = blocks.get(&out.starts()[0]) {
-        b.jump(again);
+        out.enter(&mut b, again);
     }
     let mut l = Lift { b, blocks, flag: None, later: Map::default(), at: out.starts()[0], out: &out };
     for &start in out.starts() {
@@ -766,9 +766,16 @@ impl Lift<'_> {
             }
             // mult, multu
             24 | 25 => {
-                let ext = if w.funct() == 24 { Cast::SExt } else { Cast::ZExt };
-                let (a, b) = (self.get32(rs), self.get32(rt));
-                let (a, b) = (self.b.cast(ext, Type::I64, a), self.b.cast(ext, Type::I64, b));
+                let (a, b) = if w.funct() == 24 {
+                    // The hardware takes all of the first number and 35 bits of the second. That only matters if they are not
+                    // sign-extended, which the manual forbids.
+                    let (a, b) = (self.get(rs), self.get(rt));
+                    let b = self.b.bin_imm(Bin::Shl, b, 29);
+                    (a, self.b.bin_imm(Bin::ShrS, b, 29))
+                } else {
+                    let (a, b) = (self.get32(rs), self.get32(rt));
+                    (self.b.cast(Cast::ZExt, Type::I64, a), self.b.cast(Cast::ZExt, Type::I64, b))
+                };
                 let v = self.b.bin(Bin::Mul, a, b);
                 let lo = self.b.cast(Cast::Trunc, Type::I32, v);
                 self.set32(LO, lo);

@@ -249,7 +249,8 @@ impl State {
                     let narrow = |x: i32| x as i64 as u64;
                     let (lo, hi) = match funct {
                         0o30 => {
-                            let p = i64::from(a) * i64::from(b);
+                            // As measured on hardware by n64-systemtest: 64 bits times 35.
+                            let p = s.wrapping_mul(t << 29 >> 29);
                             (narrow(p as i32), narrow((p >> 32) as i32))
                         }
                         0o31 => {

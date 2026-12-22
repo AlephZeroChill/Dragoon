@@ -92,7 +92,9 @@ back, and the builder's `reload` makes a block read its registers with `get`. Ev
 `sync`. This is the better way so far where [paths join](registers.md).
 
 **A block that only one other goes to needs neither.** The builder's `pass` lets it go on with that one's registers and
-pending cycles, as if both were one block.
+pending cycles, as if both were one block. That needs one more condition: the block must know every register that is
+dirty by now (`complete`). A block inside a loop may not, as some of them come from the blocks before it. Then it has to
+`sync` first. The builder refuses to `pass` otherwise.
 
 ## Exits
 

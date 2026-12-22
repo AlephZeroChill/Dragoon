@@ -54,7 +54,7 @@ pub fn lift(g: &Guest, fetch: &dyn Fn(u32) -> Option<u32>, pc: u32, shape: Shape
         }
     }
     if let Some(&again) = blocks.get(&out.starts()[0]) {
-        b.jump(again);
+        out.enter(&mut b, again);
     }
     let mut l = Lift { b, blocks, known: Known::default(), later: Map::default(), at: out.starts()[0], out: &out };
     for &start in out.starts() {

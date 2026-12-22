@@ -271,16 +271,29 @@ impl Outline {
         b.pass(&sides);
     }
 
+    /// The loop that `at` is in, if registers stay in it.
+    fn around(&self, at: Place) -> Option<&(u32, u64, u64)> {
+        self.loops.iter().find(|l| l.0 == at.copy && (l.1..=l.2).contains(&at.pc))
+    }
+
+    /// Goes from the region's first block to `block`, which starts at the same place: something in the region goes there too.
+    pub fn enter(&self, b: &mut Builder, block: Block) {
+        if self.shape.live != Live::Everywhere && self.around(self.starts[0]).is_none() {
+            b.reload(block);
+        }
+        b.jump(block);
+    }
+
     /// Goes to `block`, which starts at `to`. `last` is the last instruction that ran.
     pub fn go(&self, b: &mut Builder, last: Place, to: Place, block: Block) {
         if self.shape.live != Live::Everywhere {
-            let around = |p: Place| self.loops.iter().find(|l| l.0 == p.copy && (l.1..=l.2).contains(&p.pc));
-            let inside = around(to);
-            let stay = inside.is_some() && inside == around(last);
+            let inside = self.around(to);
+            let stay = inside.is_some() && inside == self.around(last);
             if !stay {
                 let single = self.single(to) && inside.is_none();
-                // The writes can wait too, but not until after a loop that has other registers.
-                if !single || around(last).is_some() {
+                // The writes can wait too, but not until after a loop that has other registers. A block may also begin in a
+                // loop and end behind it, if something jumps into the loop's last delay slot.
+                if !single || self.around(last).is_some() || !b.complete() {
                     b.sync();
                 }
                 if inside.is_none() {

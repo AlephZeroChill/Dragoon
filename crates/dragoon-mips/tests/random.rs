@@ -166,6 +166,23 @@ fn program(rng: &mut Rng) -> Vec<u32> {
                 let to = |r: u32, f: u32| 17 << 26 | 4 << 21 | r << 16 | f << 11;
                 code.extend([half(rng), to(r, fs), half(rng), to(r, fs + 1)]);
             }
+            // A loop that something leaves by jumping into its last delay slot. That goes on to code behind the loop.
+            15..18 => {
+                let branch = |code: &mut Vec<u32>, rng: &mut Rng, to: i64| {
+                    let near = (to - code.len() as i64 - 1) as u32 & 0xffff;
+                    code.push(rng.pick(&[4, 5, 6, 7]) << 26 | rng.reg() << 21 | near);
+                };
+                let start = code.len() as i64;
+                (0..1 + rng.below(3)).for_each(|_| code.push(plain(rng)));
+                let slot = code.len() as i64 + 4;
+                branch(&mut code, rng, slot);
+                (0..2).for_each(|_| code.push(plain(rng)));
+                branch(&mut code, rng, start);
+                (0..1 + rng.below(2)).for_each(|_| code.push(plain(rng)));
+                let after = code.len() as i64 + 2 + rng.below(3) as i64;
+                branch(&mut code, rng, after);
+                (0..4).for_each(|_| code.push(plain(rng)));
+            }
             _ => {}
         }
         if rng.below(5) != 0 {

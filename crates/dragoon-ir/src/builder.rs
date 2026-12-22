@@ -27,6 +27,8 @@ struct State {
     pending: u32,
     /// Whether registers are read from the guest state at the start, instead of coming from the predecessors.
     reload: bool,
+    /// Whether `now` has every register that is dirty by now, because none was at the start.
+    complete: bool,
     /// Those reads.
     gets: Vec<Value>,
     insts: Vec<Value>,
@@ -71,6 +73,7 @@ impl<'g> Builder<'g> {
             params: vec![],
             pending: 0,
             reload: self.blocks.is_empty(),
+            complete: self.blocks.is_empty(),
             gets: vec![],
             insts: vec![],
             term: None,
@@ -99,18 +102,27 @@ impl<'g> Builder<'g> {
     /// Makes `b` read registers from the guest state when it starts. Every predecessor must end with all of them clean,
     /// for example after [`Self::sync`].
     pub fn reload(&mut self, b: Block) {
-        self.blocks[b.0 as usize].reload = true;
+        let b = &mut self.blocks[b.0 as usize];
+        (b.reload, b.complete) = (true, true);
+    }
+
+    /// Whether the current block knows every register that is dirty by now. Otherwise some may be from the blocks before it,
+    /// and only [`Self::sync`] can clean those.
+    pub fn complete(&self) -> bool {
+        self.blocks[self.cur].complete
     }
 
     /// Lets the blocks this one will go to go on with its registers and pending cycles, as if they were part of it. Nothing
     /// else may go to them, and they must be empty so far.
     pub fn pass(&mut self, blocks: &[Block]) {
         let from = &self.blocks[self.cur];
-        let (now, dirty, pending) = (from.now.clone(), from.dirty.clone(), std::mem::take(&mut self.pending));
+        let (now, dirty, complete) = (from.now.clone(), from.dirty.clone(), from.complete);
+        let pending = std::mem::take(&mut self.pending);
         for b in blocks {
             let to = &mut self.blocks[b.0 as usize];
             assert!(to.insts.is_empty() && to.gets.is_empty() && to.term.is_none(), "block {} is not empty", b.0);
-            (to.now, to.dirty, to.pending) = (now.clone(), dirty.clone(), pending);
+            assert!(complete || !to.reload, "block {} would read a register that may be dirty", b.0);
+            (to.now, to.dirty, to.complete, to.pending) = (now.clone(), dirty.clone(), complete, pending);
         }
     }
 
@@ -123,7 +135,7 @@ impl<'g> Builder<'g> {
 
     fn clean(&mut self) {
         let s = &mut self.blocks[self.cur];
-        s.synced = true;
+        (s.synced, s.complete) = (true, true);
         s.dirty.fill(false);
         s.map = None;
     }
