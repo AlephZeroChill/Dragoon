@@ -62,5 +62,5 @@ What they found, besides plain mistakes:
 
 ## Limits
 
-- **No game yet,** and no measurements.
+- **No real game yet.** What was measured is a [made-up game](opensmash.md) and [a whole library](engine.md#a-whole-game-at-once).
 - **Memory order between threads** is only right on a host that keeps the order of stores and of loads, such as x86-64.
