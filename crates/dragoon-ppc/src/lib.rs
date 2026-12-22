@@ -102,6 +102,7 @@ pub fn guest(at: Offsets, memory: Space) -> Guest {
         helpers: ["fres", "frsqrte"]
             .map(|name| Helper { name: name.into(), params: vec![Type::I64], ret: Some(Type::I64), writes: vec![] })
             .into(),
+        ..Default::default()
     }
 }
 

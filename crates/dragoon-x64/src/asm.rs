@@ -33,8 +33,10 @@ pub(crate) struct Mem {
 pub(crate) enum Rm {
     R(u8),
     M(Mem),
+    /// Memory near the code. Its distance is filled in with [`Asm::patch_pool`].
+    Pool,
 }
-use Rm::{M, R};
+use Rm::{M, Pool, R};
 
 /// Two-operand arithmetic; the value is the `/n` of the immediate form and selects the opcode of the others.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,6 +112,109 @@ pub(crate) enum Fp {
     Sqrt = 0x51,
 }
 
+/// An instruction on 128-bit vectors.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct V {
+    prefix: u8,
+    map: u8,
+    wide: bool,
+    opcode: u8,
+}
+
+/// The vector instructions by name, some of them for lanes of 8, 16, 32 and 64 bits.
+#[rustfmt::skip]
+pub(crate) mod v {
+    use super::{M0F, M0F3A, M0F38, NONE, V};
+
+    const fn op(prefix: u8, map: u8, opcode: u8) -> V {
+        V { prefix, map, wide: false, opcode }
+    }
+    const fn wide(prefix: u8, map: u8, opcode: u8) -> V {
+        V { prefix, map, wide: true, opcode }
+    }
+    const fn int(opcode: u8) -> V {
+        op(0x66, M0F, opcode)
+    }
+    const fn more(opcode: u8) -> V {
+        op(0x66, M0F38, opcode)
+    }
+
+    pub const ADD: [V; 4] = [int(0xfc), int(0xfd), int(0xfe), int(0xd4)];
+    pub const SUB: [V; 4] = [int(0xf8), int(0xf9), int(0xfa), int(0xfb)];
+    pub const MUL16: V = int(0xd5);
+    pub const MUL32: V = more(0x40);
+    pub const MUL_LOW_S: V = more(0x28);
+    pub const MUL_LOW_U: V = int(0xf4);
+    pub const MIN_S: [V; 3] = [more(0x38), int(0xea), more(0x39)];
+    pub const MIN_U: [V; 3] = [int(0xda), more(0x3a), more(0x3b)];
+    pub const MAX_S: [V; 3] = [more(0x3c), int(0xee), more(0x3d)];
+    pub const MAX_U: [V; 3] = [int(0xde), more(0x3e), more(0x3f)];
+    pub const EQ: [V; 4] = [int(0x74), int(0x75), int(0x76), more(0x29)];
+    pub const GT: [V; 4] = [int(0x64), int(0x65), int(0x66), more(0x37)];
+    pub const ADD_SAT_U8: V = int(0xdc);
+    pub const AND: V = op(NONE, M0F, 0x54);
+    /// Not the first, and the second.
+    pub const AND_NOT: V = op(NONE, M0F, 0x55);
+    pub const OR: V = op(NONE, M0F, 0x56);
+    pub const XOR: V = op(NONE, M0F, 0x57);
+
+    pub const ABS: [V; 3] = [more(0x1c), more(0x1d), more(0x1e)];
+    /// The lower lanes extended to the next width.
+    pub const WIDEN_S: [V; 3] = [more(0x20), more(0x23), more(0x25)];
+    pub const WIDEN_U: [V; 3] = [more(0x30), more(0x33), more(0x35)];
+    /// The lowest lane in all of them.
+    pub const SPLAT: [V; 4] = [more(0x78), more(0x79), more(0x58), more(0x59)];
+    /// The lower half with zeros above it.
+    pub const LOW_HALF: V = op(0xf3, M0F, 0x7e);
+
+    /// The lower or upper lanes of both, in turns.
+    pub const ZIP_LOW: [V; 4] = [int(0x60), int(0x61), int(0x62), int(0x6c)];
+    pub const ZIP_HIGH: [V; 4] = [int(0x68), int(0x69), int(0x6a), int(0x6d)];
+    pub const PICK_BYTES: V = more(0x00);
+    // These have one more byte.
+    pub const PICK_WORDS: V = int(0x70);
+    pub const PICK_BOTH: V = op(NONE, M0F, 0xc6);
+    pub const BYTES_FROM: V = op(0x66, M0F3A, 0x0f);
+    pub const BLEND16: V = op(0x66, M0F3A, 0x0e);
+    pub const BLEND32: V = op(0x66, M0F3A, 0x0c);
+    /// The register for the mask is in the byte.
+    pub const BLEND_BY: V = op(0x66, M0F3A, 0x4a);
+    pub const INSERT_FLOAT: V = op(0x66, M0F3A, 0x21);
+    /// From a general-purpose register.
+    pub const INSERT: [V; 4] = [op(0x66, M0F3A, 0x20), int(0xc4), op(0x66, M0F3A, 0x22), wide(0x66, M0F3A, 0x22)];
+    /// To one, which is the last operand.
+    pub const EXTRACT: [V; 4] =
+        [op(0x66, M0F3A, 0x14), op(0x66, M0F3A, 0x15), op(0x66, M0F3A, 0x16), wide(0x66, M0F3A, 0x16)];
+
+    /// Floating-point arithmetic by the opcode of [`Fp`](super::Fp), and that of the least and the greatest.
+    pub const fn float(opcode: u8, double: bool) -> V {
+        op(if double { 0x66 } else { NONE }, M0F, opcode)
+    }
+    pub const FMIN: u8 = 0x5d;
+    pub const FMAX: u8 = 0x5f;
+    /// With the comparison in the byte.
+    pub const FCMP: u8 = 0xc2;
+    /// The same for the lowest lane only.
+    pub const fn compare_one(double: bool) -> V {
+        op(if double { 0xf2 } else { 0xf3 }, M0F, FCMP)
+    }
+    pub const FROM_INT: V = op(NONE, M0F, 0x5b);
+    pub const TO_INT: V = op(0xf3, M0F, 0x5b);
+    /// With the direction in the byte.
+    pub const ROUND: [V; 2] = [op(0x66, M0F3A, 0x08), op(0x66, M0F3A, 0x09)];
+}
+
+/// Shifts of vectors by a constant, for lanes of 16, 32 and 64 bits, and of the whole one by bytes. The value is the `/n`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum VShiftOp {
+    Shr = 2,
+    BytesDown = 3,
+    /// Not for lanes of 64 bits.
+    Sar = 4,
+    Shl = 6,
+    BytesUp = 7,
+}
+
 /// Bytes being assembled.
 #[derive(Default, Debug)]
 pub(crate) struct Asm {
@@ -140,6 +245,10 @@ impl Asm {
         let reg = (reg & 7) << 3;
         match rm {
             R(r) => self.b(0xc0 | reg | (r & 7)),
+            Pool => {
+                self.b(reg | 5);
+                self.d(0);
+            }
             M(Mem { base, index, disp }) => {
                 // rbp and r13 as a base always need a displacement.
                 let mode = match disp {
@@ -166,6 +275,7 @@ impl Asm {
     fn rex_bits(reg: u8, rm: Rm) -> u8 {
         let (x, b) = match rm {
             R(r) => (0, r),
+            Pool => (0, 0),
             M(m) => {
                 debug_assert!(m.index.is_none_or(|i| i.0 != RSP && i.1 < 4));
                 (m.index.map_or(0, |i| i.0), m.base)
@@ -446,9 +556,10 @@ impl Asm {
         self.vex(Self::scalar(double), M0F, false, op as u8, to, a, R(b));
     }
 
-    /// `to = a * to + c`, or minus `c`.
-    pub fn fma(&mut self, sub: bool, double: bool, to: u8, a: u8, c: Rm) {
-        self.vex(0x66, M0F38, double, if sub { 0xab } else { 0xa9 }, to, a, c);
+    /// `to = a * to + c`, or minus `c`, or with the opposite of the product. For one number or for whole vectors.
+    pub fn fma(&mut self, [neg, sub, packed]: [bool; 3], double: bool, to: u8, a: u8, c: Rm) {
+        let opcode = 0xa8 | u8::from(neg) << 2 | u8::from(sub) << 1 | u8::from(!packed);
+        self.vex(0x66, M0F38, double, opcode, to, a, c);
     }
 
     /// Reads or writes the register that says how to round, and what has happened since it was written.
@@ -513,6 +624,56 @@ impl Asm {
         self.b(0xe1);
     }
 
+    // Vectors.
+
+    /// `to = a op b`, or `op b` with 0 for `a`.
+    pub fn v(&mut self, op: V, to: u8, a: u8, b: Rm) {
+        self.vex(op.prefix, op.map, op.wide, op.opcode, to, a, b);
+    }
+
+    /// The same with another byte.
+    pub fn v_imm(&mut self, op: V, to: u8, a: u8, b: Rm, x: u8) {
+        self.v(op, to, a, b);
+        self.b(x);
+    }
+
+    /// Shifts lanes of this many bits.
+    pub fn v_shift(&mut self, op: VShiftOp, bits: u32, to: u8, a: u8, n: u8) {
+        let opcode = match bits {
+            16 => 0x71,
+            32 => 0x72,
+            _ => 0x73,
+        };
+        self.vex(0x66, M0F, false, opcode, op as u8, to, R(a));
+        self.b(n);
+    }
+
+    pub fn v_load(&mut self, to: u8, from: Rm) {
+        self.vex(NONE, M0F, false, 0x10, to, 0, from);
+    }
+
+    pub fn v_store(&mut self, to: Mem, from: u8) {
+        self.vex(NONE, M0F, false, 0x11, from, 0, M(to));
+    }
+
+    /// Clears the zero flag if any lane of 32 bits has a sign.
+    pub fn v_signs(&mut self, a: u8) {
+        self.vex(0x66, M0F38, false, 0x0e, a, 0, R(a));
+    }
+
+    /// Puts everything before this in order with everything after it, for other threads.
+    pub fn fence(&mut self) {
+        // Nothing changes, but this is how processors do it fastest.
+        self.b(0xf0);
+        self.alu_imm(Alu::Or, false, M(Mem { base: RSP, index: None, disp: 0 }), 0);
+    }
+
+    /// Fills in the distance of a [`Pool`] operand. `end` is where its instruction ends, with this many bytes after it.
+    pub fn patch_pool(&mut self, end: usize, after: usize, to: usize) {
+        let at = end - after - 4;
+        self.code[at..at + 4].copy_from_slice(&((to as i64 - end as i64) as i32).to_le_bytes());
+    }
+
     // Control flow. Targets are filled in with `patch`.
 
     pub fn push(&mut self, r: u8) {
@@ -541,6 +702,12 @@ impl Asm {
 
     pub fn ret(&mut self) {
         self.b(0xc3);
+    }
+
+    /// Also takes the 8 bytes that were pushed before the call.
+    pub fn ret_pop(&mut self) {
+        self.b(0xc2);
+        self.code.extend(8u16.to_le_bytes());
     }
 
     pub fn jmp_rm(&mut self, to: Rm) {
@@ -785,7 +952,9 @@ mod tests {
             assert_eq!(text(|s| s.fload(true, r, m)), format!("vmovsd xmm{r},{at}"));
             assert_eq!(text(|s| s.fstore(false, m, r)), format!("vmovss {at},xmm{r}"));
             assert_eq!(text(|s| s.fstore(true, m, r)), format!("vmovsd {at},xmm{r}"));
-            assert_eq!(text(|s| s.fma(false, true, r, 3, M(m))), format!("vfmadd213sd xmm{r},xmm3,{at}"));
+            assert_eq!(text(|s| s.fma([false; 3], true, r, 3, M(m))), format!("vfmadd213sd xmm{r},xmm3,{at}"));
+            assert_eq!(text(|s| s.v_load(r, M(m))), format!("vmovups xmm{r},{at}"));
+            assert_eq!(text(|s| s.v_store(m, r)), format!("vmovups {at},xmm{r}"));
             assert_eq!(text(|s| s.mxcsr(true, m)), format!("stmxcsr {at}"));
             assert_eq!(text(|s| s.mxcsr(false, m)), format!("ldmxcsr {at}"));
         });
@@ -801,8 +970,13 @@ mod tests {
                 assert_eq!(text(|s| s.fp(op, false, a, 9, b)), format!("{name}s xmm{a},xmm9,xmm{b}"));
                 assert_eq!(text(|s| s.fp(op, true, 9, a, b)), format!("{name}d xmm9,xmm{a},xmm{b}"));
             }
-            assert_eq!(text(|s| s.fma(false, false, a, 9, R(b))), format!("vfmadd213ss xmm{a},xmm9,xmm{b}"));
-            assert_eq!(text(|s| s.fma(true, true, a, b, R(9))), format!("vfmsub213sd xmm{a},xmm{b},xmm9"));
+            for (i, name) in ["madd", "msub", "nmadd", "nmsub"].into_iter().enumerate() {
+                let (neg, sub) = (i & 2 != 0, i & 1 != 0);
+                let one = text(|s| s.fma([neg, sub, false], false, a, 9, R(b)));
+                assert_eq!(one, format!("vf{name}213ss xmm{a},xmm9,xmm{b}"));
+                let all = text(|s| s.fma([neg, sub, true], true, a, b, R(9)));
+                assert_eq!(all, format!("vf{name}213pd xmm{a},xmm{b},xmm9"));
+            }
             assert_eq!(text(|s| s.round(3, false, a, b)), format!("vroundss xmm{a},xmm{b},xmm{b},0xb"));
             assert_eq!(text(|s| s.round(0, true, a, b)), format!("vroundsd xmm{a},xmm{b},xmm{b},0x8"));
             assert_eq!(text(|s| s.ucomis(false, a, b)), format!("vucomiss xmm{a},xmm{b}"));
@@ -823,6 +997,118 @@ mod tests {
             }
         });
         assert_eq!(text(|s| s.fzero(15)), "vxorps xmm15,xmm15,xmm15");
+    }
+
+    #[test]
+    fn vectors() {
+        let lanes = |all: &[V], names: &str| {
+            let names: Vec<_> = names.split(' ').map(str::to_owned).collect();
+            assert_eq!(all.len(), names.len());
+            all.iter().copied().zip(names).collect::<Vec<_>>()
+        };
+        let mut two = [
+            lanes(&v::ADD, "vpaddb vpaddw vpaddd vpaddq"),
+            lanes(&v::SUB, "vpsubb vpsubw vpsubd vpsubq"),
+            lanes(&[v::MUL16, v::MUL32, v::MUL_LOW_S, v::MUL_LOW_U], "vpmullw vpmulld vpmuldq vpmuludq"),
+            lanes(&v::MIN_S, "vpminsb vpminsw vpminsd"),
+            lanes(&v::MIN_U, "vpminub vpminuw vpminud"),
+            lanes(&v::MAX_S, "vpmaxsb vpmaxsw vpmaxsd"),
+            lanes(&v::MAX_U, "vpmaxub vpmaxuw vpmaxud"),
+            lanes(&v::EQ, "vpcmpeqb vpcmpeqw vpcmpeqd vpcmpeqq"),
+            lanes(&v::GT, "vpcmpgtb vpcmpgtw vpcmpgtd vpcmpgtq"),
+            lanes(&[v::AND, v::AND_NOT, v::OR, v::XOR], "vandps vandnps vorps vxorps"),
+            lanes(&v::ZIP_LOW, "vpunpcklbw vpunpcklwd vpunpckldq vpunpcklqdq"),
+            lanes(&v::ZIP_HIGH, "vpunpckhbw vpunpckhwd vpunpckhdq vpunpckhqdq"),
+            lanes(&[v::PICK_BYTES, v::ADD_SAT_U8], "vpshufb vpaddusb"),
+        ]
+        .concat();
+        for (opcode, name) in [(Fp::Add as u8, "vadd"), (Fp::Mul as u8, "vmul"), (Fp::Sub as u8, "vsub")]
+            .into_iter()
+            .chain([(Fp::Div as u8, "vdiv"), (v::FMIN, "vmin"), (v::FMAX, "vmax")])
+        {
+            two.push((v::float(opcode, false), format!("{name}ps")));
+            two.push((v::float(opcode, true), format!("{name}pd")));
+        }
+        let mut one = [
+            lanes(&v::ABS, "vpabsb vpabsw vpabsd"),
+            lanes(&v::WIDEN_S, "vpmovsxbw vpmovsxwd vpmovsxdq"),
+            lanes(&v::WIDEN_U, "vpmovzxbw vpmovzxwd vpmovzxdq"),
+            lanes(&v::SPLAT, "vpbroadcastb vpbroadcastw vpbroadcastd vpbroadcastq"),
+            lanes(&[v::LOW_HALF, v::FROM_INT, v::TO_INT], "vmovq vcvtdq2ps vcvttps2dq"),
+        ]
+        .concat();
+        one.push((v::float(Fp::Sqrt as u8, false), "vsqrtps".into()));
+        one.push((v::float(Fp::Sqrt as u8, true), "vsqrtpd".into()));
+        // The disassembler writes comparisons as names of their own.
+        let compare = |name: &str| ["eq", "unord", "lt_oq", "ge_oq"].map(|c| name.replace('$', c));
+        pairs(|a, b| {
+            for (op, name) in &two {
+                assert_eq!(text(|s| s.v(*op, a, 9, R(b))), format!("{name} xmm{a},xmm9,xmm{b}"));
+                assert_eq!(text(|s| s.v(*op, 9, a, R(b))), format!("{name} xmm9,xmm{a},xmm{b}"));
+            }
+            for (op, name) in &one {
+                assert_eq!(text(|s| s.v(*op, a, 0, R(b))), format!("{name} xmm{a},xmm{b}"));
+            }
+            for (op, name) in lanes(
+                &[v::PICK_BOTH, v::BYTES_FROM, v::BLEND16, v::BLEND32, v::INSERT_FLOAT],
+                "vshufps vpalignr vpblendw vblendps vinsertps",
+            ) {
+                assert_eq!(text(|s| s.v_imm(op, a, 9, R(b), 0x1b)), format!("{name} xmm{a},xmm9,xmm{b},0x1b"));
+            }
+            for (op, name) in lanes(&[v::PICK_WORDS, v::ROUND[0], v::ROUND[1]], "vpshufd vroundps vroundpd") {
+                assert_eq!(text(|s| s.v_imm(op, a, 0, R(b), 0xb)), format!("{name} xmm{a},xmm{b},0xb"));
+            }
+            assert_eq!(
+                text(|s| s.v_imm(v::BLEND_BY, a, 9, R(b), b << 4)),
+                format!("vblendvps xmm{a},xmm9,xmm{b},xmm{b}")
+            );
+            for (op, name) in [
+                (v::float(v::FCMP, false), "vcmp$ps"),
+                (v::float(v::FCMP, true), "vcmp$pd"),
+                (v::compare_one(false), "vcmp$ss"),
+                (v::compare_one(true), "vcmp$sd"),
+            ] {
+                for (x, name) in [0, 3, 0x11, 0x1d].into_iter().zip(compare(name)) {
+                    assert_eq!(text(|s| s.v_imm(op, a, 9, R(b), x)), format!("{name} xmm{a},xmm9,xmm{b}"));
+                }
+            }
+            for (i, (to, from)) in v::INSERT.into_iter().zip(v::EXTRACT).enumerate() {
+                let (r, n) = (if i == 3 { Q } else { D }[b as usize], ["b", "w", "d", "q"][i]);
+                assert_eq!(text(|s| s.v_imm(to, a, 9, R(b), 1)), format!("vpinsr{n} xmm{a},xmm9,{r},0x1"));
+                assert_eq!(text(|s| s.v_imm(from, a, 0, R(b), 1)), format!("vpextr{n} {r},xmm{a},0x1"));
+            }
+            for (op, bits, name) in [
+                (VShiftOp::Shr, 16, "vpsrlw"),
+                (VShiftOp::Shr, 32, "vpsrld"),
+                (VShiftOp::Shr, 64, "vpsrlq"),
+                (VShiftOp::Sar, 16, "vpsraw"),
+                (VShiftOp::Sar, 32, "vpsrad"),
+                (VShiftOp::Shl, 16, "vpsllw"),
+                (VShiftOp::Shl, 32, "vpslld"),
+                (VShiftOp::Shl, 64, "vpsllq"),
+                (VShiftOp::BytesDown, 128, "vpsrldq"),
+                (VShiftOp::BytesUp, 128, "vpslldq"),
+            ] {
+                assert_eq!(text(|s| s.v_shift(op, bits, a, b, 7)), format!("{name} xmm{a},xmm{b},0x7"));
+            }
+        });
+        for a in 0..16 {
+            assert_eq!(text(|s| s.v_signs(a)), format!("vtestps xmm{a},xmm{a}"));
+            let near = text(|s| {
+                s.v(v::XOR, a, 3, Pool);
+                let end = s.here();
+                s.patch_pool(end, 0, 0x100);
+            });
+            assert_eq!(near, format!("vxorps xmm{a},xmm3,[rip+0xf8]"));
+            let near = text(|s| {
+                s.v_imm(v::BLEND32, a, 3, Pool, 5);
+                let end = s.here();
+                s.patch_pool(end, 1, 0x100);
+            });
+            assert_eq!(near, format!("vblendps xmm{a},xmm3,[rip+0xf6],0x5"));
+        }
+        assert_eq!(text(|s| s.fence()), "lock or [rsp],0x0");
+        assert_eq!(text(|s| s.ret_pop()), "ret 0x8");
     }
 
     #[test]

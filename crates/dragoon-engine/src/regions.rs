@@ -241,8 +241,10 @@ impl Inner {
                 let shape = if kind == Kind::Original { one } else { self.config.shape };
                 let mut f = self.decoder.lift(&self.setup.guest, &fetch, context.as_ref(), pc, shape);
                 self.check(&f);
-                if kind == Kind::Usual && self.setup.guest.spaces.iter().any(|s| s.piece().is_some() || s.open()) {
-                    dragoon_ir::checks::merge(&self.setup.guest, &mut f, &|_| false);
+                if kind == Kind::Usual {
+                    if self.setup.guest.spaces.iter().any(|s| s.piece().is_some() || s.open() && !s.flat()) {
+                        dragoon_ir::checks::merge(&self.setup.guest, &mut f, &|_| false);
+                    }
                     if let Some(least) = self.config.polls {
                         dragoon_ir::polls::merge(&mut f, least);
                     }

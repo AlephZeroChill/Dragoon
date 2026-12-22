@@ -7,8 +7,8 @@
   [memory-ordering.md](memory-ordering.md#rounds-parallel-cores-with-rollback).
 - **How to keep guest memory order on AArch64** if cores run freely instead.
 - **Tail calls or host return prediction.** See [below](#one-entry-convention).
-- **Which NaN an operation gives on AArch64.** The [IR's rule](ir.md#floating-point) is x86-64's. Step 6 decides whether
-  other hosts can keep it cheaply.
+- **Whether an AArch64 host can keep x86-64's rule for NaN cheaply.** The other way round costs a comparison for every
+  result, see the [IR](ir.md#floating-point).
 
 ## Made
 

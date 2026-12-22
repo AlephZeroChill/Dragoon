@@ -1,7 +1,7 @@
 //! The reference evaluator: the meaning of a region, written to be read rather than to be fast. Compiled code, the C
 //! interpreter and every pass are tested against it.
 
-use crate::guest::{ByteMap, Guest, HelperId, SpaceId, near};
+use crate::guest::{ByteMap, Guest, HelperId, Reg, SpaceId, near};
 use crate::ir::*;
 use crate::sem;
 
@@ -10,6 +10,8 @@ use crate::sem;
 pub struct Memory {
     /// The bytes.
     pub bytes: Vec<u8>,
+    /// The address of the first one. Only in a [flat](crate::guest::Space::flat) space it is not 0.
+    pub start: u64,
     /// One entry per dirty granule, if the space tracks them.
     pub dirty: Vec<u8>,
     /// One entry per protected granule, if the space has them.
@@ -19,8 +21,10 @@ pub struct Memory {
 /// The guest state.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct Machine {
-    /// The registers, zero-extended.
+    /// The registers, zero-extended, and of vectors the lower halves.
     pub regs: Vec<u64>,
+    /// The upper halves of the vectors, with zeros for other registers. A guest without vectors can leave it empty.
+    pub high: Vec<u64>,
     /// The pc.
     pub pc: u64,
     /// Where the guest goes after the instruction at `pc`, if that is not simply the next one.
@@ -31,6 +35,24 @@ pub struct Machine {
     pub deadline: u64,
     /// Memory, by space.
     pub spaces: Vec<Memory>,
+}
+
+impl Machine {
+    /// A register.
+    pub fn get(&self, Reg(r): Reg) -> u128 {
+        let high = self.high.get(r as usize).copied().unwrap_or(0);
+        u128::from(high) << 64 | u128::from(self.regs[r as usize])
+    }
+
+    /// Changes a register.
+    pub fn set(&mut self, Reg(r): Reg, x: u128) {
+        self.regs[r as usize] = x as u64;
+        if let Some(high) = self.high.get_mut(r as usize) {
+            *high = (x >> 64) as u64;
+        } else {
+            assert!(x >> 64 == 0, "register {r} has no upper half");
+        }
+    }
 }
 
 /// What a slow path decided.
@@ -57,7 +79,7 @@ pub trait Host {
     }
     /// The current value of an assumption's key.
     fn assumed(&mut self, key: u64) -> u64;
-    /// Told of every store on the fast path, so that tests can compare them.
+    /// Told of every store on the fast path, so that tests can compare them. A vector's are two.
     fn stored(&mut self, _acc: Access, _addr: u64, _value: u64) {}
 }
 
@@ -82,24 +104,43 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
     for a in &f.assumptions {
         assert_eq!(host.assumed(a.key), a.value, "ran a region whose assumption {:#x} no longer holds", a.key);
     }
-    let mut v = vec![0u64; f.insts.len()];
+    let mut v = vec![0u128; f.insts.len()];
     let mut b = 0;
     loop {
         for &id in &f.blocks[b].insts {
             let inst = f.inst(id);
-            let x = |a: Value| v[a.0 as usize];
+            let x = |a: Value| v[a.0 as usize] as u64;
+            let wide = |a: Value| v[a.0 as usize];
             let of = |a: Value| f.inst(a).ty.unwrap();
-            let r = match inst.op {
+            let r: u128 = match inst.op {
                 Op::Param => unreachable!(),
-                Op::Const(c) => c,
-                Op::Assumed(i) => f.assumptions[i as usize].value,
-                Op::Bin(op, a, b) => sem::bin(op, of(a), x(a), x(b)),
-                Op::Un(op, a) => sem::un(op, of(a), x(a)),
-                Op::Cast(op, a) => sem::cast(op, of(a), inst.ty.unwrap(), x(a)),
+                Op::Const(c) => c.into(),
+                Op::Assumed(i) => f.assumptions[i as usize].value.into(),
+                Op::Bin(Bin::And, a, b) if of(a) == Type::V128 => wide(a) & wide(b),
+                Op::Bin(Bin::Or, a, b) if of(a) == Type::V128 => wide(a) | wide(b),
+                Op::Bin(Bin::Xor, a, b) if of(a) == Type::V128 => wide(a) ^ wide(b),
+                Op::Bin(op, a, b) => sem::bin(g.nan, op, of(a), x(a), x(b)).into(),
+                Op::Un(op, a) => sem::un(g.nan, op, of(a), x(a)).into(),
+                Op::Cast(Cast::ZExt, a) => x(a).into(),
+                Op::Cast(op, a) => sem::cast(op, of(a), inst.ty.unwrap(), x(a)).into(),
                 Op::Cmp(op, a, b) => sem::cmp(op, of(a), x(a), x(b)).into(),
-                Op::Fma { sub, a, b, c } => sem::fma(sub, (of(a), inst.ty.unwrap()), x(a), x(b), x(c)),
-                Op::Select(c, a, b) => x(if x(c) == 1 { a } else { b }),
-                Op::Get(r) => m.regs[r.0 as usize],
+                Op::Fma { sub, a, b, c } => sem::fma(g.nan, sub, (of(a), inst.ty.unwrap()), x(a), x(b), x(c)).into(),
+                Op::VBin(op, l, a, b) => sem::vbin(g.nan, op, l, wide(a), wide(b)),
+                Op::VUn(op, l, a) => sem::vun(g.nan, op, l, wide(a)),
+                Op::VShift(op, l, a, n) => sem::vshift(op, l, wide(a), n),
+                Op::VFma { lane, sub, a, b, c } => sem::vfma(g.nan, lane, sub, wide(a), wide(b), wide(c)),
+                Op::Vector(i) => f.vectors[i as usize],
+                Op::Splat(l, a) => sem::join(l, std::iter::repeat_n(x(a), l.count() as usize)),
+                Op::Extract(l, i, a) => sem::lanes(l, wide(a)).nth(i.into()).unwrap().into(),
+                Op::Insert(l, i, a, b) => {
+                    sem::join(l, sem::lanes(l, wide(a)).enumerate().map(|(j, y)| if j == i.into() { x(b) } else { y }))
+                }
+                Op::Shuffle(from, a, b) => sem::shuffle(f.vectors[from as usize], wide(a), wide(b)),
+                Op::Lookup(a, b) => sem::lookup(wide(a), wide(b)),
+                Op::Select(c, a, b) => wide(if x(c) == 1 { a } else { b }),
+                Op::Get(r) => m.get(r),
+                // Nobody else is here.
+                Op::Fence => 0,
                 Op::Load { acc, base, offset, known, exit } => {
                     let addr = of(base).cut(x(base).wrapping_add(offset as u64));
                     assert!(
@@ -107,7 +148,17 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                         "v{} may be anywhere",
                         id.0
                     );
-                    let raw = match fast(g, m, acc, addr, false) {
+                    let at = fast(g, m, acc, addr, false);
+                    if acc.bytes == 16 {
+                        let Some(at) = at else {
+                            sync(f, &v, m, exit);
+                            return Exit::Guard;
+                        };
+                        let bytes = &m.spaces[acc.space.0 as usize].bytes[at..at + 16];
+                        v[id.0 as usize] = u128::from_le_bytes(bytes.try_into().unwrap());
+                        continue;
+                    }
+                    let raw = match at {
                         Some(at) => read(&m.spaces[acc.space.0 as usize].bytes, acc, at),
                         None => match slow(f, &v, m, exit, |m| host.load(m, acc, addr)) {
                             Some(raw) => raw,
@@ -115,12 +166,13 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                         },
                     };
                     let unused = 64 - u32::from(acc.bytes) * 8;
-                    let wide = if acc.signed { (((raw << unused) as i64) >> unused) as u64 } else { raw };
-                    inst.ty.unwrap().cut(wide)
+                    let x = if acc.signed { (((raw << unused) as i64) >> unused) as u64 } else { raw };
+                    inst.ty.unwrap().cut(x).into()
                 }
                 Op::Store { acc, base, offset, value, known, exit } => {
                     let addr = of(base).cut(x(base).wrapping_add(offset as u64));
-                    let value = x(value) & (u64::MAX >> (64 - u32::from(acc.bytes) * 8));
+                    let whole = wide(value);
+                    let value = x(value) & (u64::MAX >> 64u32.saturating_sub(u32::from(acc.bytes) * 8));
                     assert!(
                         known == Known::Nothing || fair(g, acc, (x(base), offset), known),
                         "v{} may be anywhere",
@@ -134,7 +186,17 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                         let marked = |d: ByteMap| dirty[entries(d, at, acc)].iter().all(|&x| x == 1);
                         assert!(marks.is_none_or(marked), "v{} stores to memory that is not marked", id.0);
                     }
-                    if let Some(at) = at {
+                    if acc.bytes == 16 {
+                        let Some(at) = at else {
+                            sync(f, &v, m, exit);
+                            return Exit::Guard;
+                        };
+                        for (i, half) in [value, (whole >> 64) as u64].into_iter().enumerate() {
+                            let acc = Access { bytes: 8, ..acc };
+                            put(g, m, acc, at + 8 * i, half);
+                            host.stored(acc, addr.wrapping_add(8 * i as u64), half);
+                        }
+                    } else if let Some(at) = at {
                         put(g, m, acc, at, value);
                         host.stored(acc, addr, value);
                     } else if slow(f, &v, m, exit, |m| host.store(m, acc, addr, value)).is_none() {
@@ -157,7 +219,7 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                     }
                     // Its entry is marked in any case.
                     put(g, m, acc, at, if found == cut(old) { cut(new) } else { found });
-                    found
+                    found.into()
                 }
                 Op::Check { space, base, lo, hi, align, ask, exit } => {
                     if !check(g, m, space, x(base), (lo, hi), align, ask) {
@@ -193,7 +255,7 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                 }
                 Op::Sync { exit } => {
                     for &(r, x) in f.snap(exit).1 {
-                        m.regs[r.0 as usize] = v[x.0 as usize];
+                        m.set(r, v[x.0 as usize]);
                     }
                     0
                 }
@@ -201,19 +263,21 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                     let args: Vec<u64> = f.args[args as usize..][..n as usize].iter().map(|&a| x(a)).collect();
                     let pc = (m.pc, m.next);
                     sync(f, &v, m, exit);
-                    let synced = m.regs.clone();
+                    let synced = (m.regs.clone(), m.high.clone());
                     let r = host.call(m, helper, &args);
                     m.cycles -= u64::from(f.snap(exit).0.cycles);
                     (m.pc, m.next) = pc;
-                    for (i, (new, old)) in m.regs.iter().zip(&synced).enumerate() {
-                        let may = g.helpers[helper.0 as usize].writes.iter().any(|w| w.0 as usize == i);
-                        assert!(may || new == old, "helper changed register {i}, which it does not declare");
+                    for (new, old) in [(&m.regs, &synced.0), (&m.high, &synced.1)] {
+                        for (i, (new, old)) in new.iter().zip(old).enumerate() {
+                            let may = g.helpers[helper.0 as usize].writes.iter().any(|w| w.0 as usize == i);
+                            assert!(may || new == old, "helper changed register {i}, which it does not declare");
+                        }
                     }
-                    r
+                    r.into()
                 }
                 Op::Compute { helper, args, n } => {
                     let args: Vec<u64> = f.args[args as usize..][..n as usize].iter().map(|&a| x(a)).collect();
-                    inst.ty.unwrap().cut(host.compute(helper, &args))
+                    inst.ty.unwrap().cut(host.compute(helper, &args)).into()
                 }
             };
             v[id.0 as usize] = r;
@@ -235,7 +299,7 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
         };
         b = edge.to.0 as usize;
         // All at once: an argument may be another parameter of the same block.
-        let args: Vec<u64> = edge.args.iter().map(|a| v[a.0 as usize]).collect();
+        let args: Vec<u128> = edge.args.iter().map(|a| v[a.0 as usize]).collect();
         for (p, a) in f.blocks[b].params.iter().zip(args) {
             v[p.0 as usize] = a;
         }
@@ -243,30 +307,37 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
 }
 
 /// Makes the guest state exact at `exit`.
-fn sync(f: &Function, v: &[u64], m: &mut Machine, exit: Snap) {
+fn sync(f: &Function, v: &[u128], m: &mut Machine, exit: Snap) {
     let (s, map) = f.snap(exit);
     for &(r, x) in map {
-        m.regs[r.0 as usize] = v[x.0 as usize];
+        m.set(r, v[x.0 as usize]);
     }
     m.cycles += u64::from(s.cycles);
     let pc = |pc| match pc {
         Pc::Const(pc) => pc,
-        Pc::Value(x) => v[x.0 as usize],
+        Pc::Value(x) => v[x.0 as usize] as u64,
     };
     (m.pc, m.next) = (pc(s.pc), s.next.map(pc));
 }
 
 /// Runs a slow path with the exact state. If it resumes, dirty registers go back to being stale in the state, so that
 /// an exit that forgets one is caught.
-fn slow<T>(f: &Function, v: &[u64], m: &mut Machine, exit: Snap, h: impl FnOnce(&mut Machine) -> Slow<T>) -> Option<T> {
-    let (regs, pc) = (m.regs.clone(), (m.pc, m.next));
+fn slow<T>(
+    f: &Function,
+    v: &[u128],
+    m: &mut Machine,
+    exit: Snap,
+    h: impl FnOnce(&mut Machine) -> Slow<T>,
+) -> Option<T> {
+    let all = |m: &Machine| (m.regs.clone(), m.high.clone());
+    let (regs, pc) = (all(m), (m.pc, m.next));
     sync(f, v, m, exit);
-    let (exact, at) = (m.regs.clone(), (m.pc, m.next));
+    let (exact, at) = (all(m), (m.pc, m.next));
     match h(m) {
         Slow::Leave => None,
         Slow::Resume(x) => {
-            assert!(m.regs == exact && (m.pc, m.next) == at, "a slow path changed registers and resumed");
-            (m.regs, (m.pc, m.next)) = (regs, pc);
+            assert!(all(m) == exact && (m.pc, m.next) == at, "a slow path changed registers and resumed");
+            ((m.regs, m.high), (m.pc, m.next)) = (regs, pc);
             m.cycles -= u64::from(f.snap(exit).0.cycles);
             Some(x)
         }
@@ -300,6 +371,7 @@ fn entries(t: ByteMap, at: usize, acc: Access) -> std::ops::RangeInclusive<usize
 fn fast(g: &Guest, m: &Machine, acc: Access, addr: u64, store: bool) -> Option<usize> {
     let SpaceId(i) = acc.space;
     let at = plain(g, acc, addr)?;
+    let at = if g.spaces[i as usize].flat() { at.wrapping_sub(m.spaces[i as usize].start as usize) } else { at };
     let protected = |t| entries(t, at, acc).any(|e| m.spaces[i as usize].protect[e] != 0);
     let blocked = store && g.spaces[i as usize].protect.is_some_and(protected);
     (!blocked).then_some(at)

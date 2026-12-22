@@ -308,7 +308,8 @@ impl Pass<'_> {
             before: None,
         };
         let address = (fixed.is_none() && !open).then(|| {
-            self.join(new, if s.guarded { i64::MAX } else { SPAN }, |_, g| {
+            let span = if s.guarded { i64::MAX } else { SPAN };
+            self.join(new, span.min(s.piece().unwrap() as i64), |_, g| {
                 // Whether the smaller alignment follows from the larger one. A stricter one may only be asked for if this
                 // access certainly runs as well. Otherwise it may be the very thing that a branch in between tests.
                 (start - g.phase) % new.align.min(g.align) == 0 && (new.align <= g.align || g.block == block)

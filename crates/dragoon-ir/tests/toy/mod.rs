@@ -251,6 +251,7 @@ pub fn guest() -> Guest {
             },
             Helper { name: "blend32".into(), params: vec![Type::I32, Type::I64], ret: Some(Type::I32), writes: vec![] },
         ],
+        ..Default::default()
     }
 }
 
@@ -716,12 +717,14 @@ impl<'a> Emu<'a> {
             bytes: (0..4096).map(|_| rng.next() as u8).collect(),
             dirty: vec![0; 64],
             protect: (0..16).map(|_| rng.below(3) as u8 / 2).collect(),
+            ..Default::default()
         };
         let pad = Memory { bytes: (0..256).map(|_| rng.next() as u8).collect(), ..Default::default() };
         let window = Memory {
             bytes: (0..WINDOW + SPARE).map(|_| rng.next() as u8).collect(),
             dirty: vec![0; WINDOW / 64 + 1],
             protect: (0..WINDOW / 256 + 1).map(|i| if i == 15 { 1 } else { rng.below(3) as u8 / 2 }).collect(),
+            ..Default::default()
         };
         let m = Machine { regs, spaces: vec![ram, pad, window], ..Default::default() };
         Self { code, m, world: World::default() }
@@ -1261,9 +1264,14 @@ pub fn check_operations() {
     };
     for (i, j) in (0..26).flat_map(|i| (0..26).map(move |j| (i, j))) {
         for op in BINS {
-            let x = sem::bin(op, Type::I32, i32s[i], i32s[j]);
+            let x = sem::bin(NanRule::First, op, Type::I32, i32s[i], i32s[j]);
             same(&op, &[i32s[i], i32s[j]], x, alu32(op, narrow[i], narrow[j]).into());
-            same(&op, &[wide[i], wide[j]], sem::bin(op, Type::I64, wide[i], wide[j]), alu64(op, wide[i], wide[j]));
+            same(
+                &op,
+                &[wide[i], wide[j]],
+                sem::bin(NanRule::First, op, Type::I64, wide[i], wide[j]),
+                alu64(op, wide[i], wide[j]),
+            );
         }
         for op in CMPS {
             let x = sem::cmp(op, Type::I32, i32s[i], i32s[j]);
@@ -1274,20 +1282,24 @@ pub fn check_operations() {
         let at = [i / 26, i % 26, j];
         let (x, y) = (at.map(|i| i32s[i]), at.map(|i| wide[i]));
         let same_type = |ty| (ty, ty);
-        let got = sem::fma(sub, same_type(Type::I32), x[0], x[1], x[2]);
+        let got = sem::fma(NanRule::First, sub, same_type(Type::I32), x[0], x[1], x[2]);
         same(&"fma", &x, got, fma32(sub, at.map(|i| narrow[i])).into());
-        same(&"fma", &y, sem::fma(sub, same_type(Type::I64), y[0], y[1], y[2]), fma64(sub, y));
+        same(&"fma", &y, sem::fma(NanRule::First, sub, same_type(Type::I64), y[0], y[1], y[2]), fma64(sub, y));
     }
     let near =
         middles().chain((0..26 * 26 * 26).step_by(5).map(|i| [i / 26 / 26, i / 26 % 26, i % 26].map(|i| wide[i])));
     for (i, x) in near.enumerate() {
         let sub = i % 2 == 0;
-        let got = sem::fma(sub, (Type::I64, Type::I32), x[0], x[1], x[2]);
+        let got = sem::fma(NanRule::First, sub, (Type::I64, Type::I32), x[0], x[1], x[2]);
         same(&"fma to single", &x, got, fma_once(sub, x).into());
     }
     for op in &UNS[3..] {
-        (0..26).for_each(|i| same(op, &[i32s[i]], sem::un(*op, Type::I32, i32s[i]), float32(*op, narrow[i]).into()));
-        (0..26).for_each(|i| same(op, &[wide[i]], sem::un(*op, Type::I64, wide[i]), float64(*op, wide[i])));
+        (0..26).for_each(|i| {
+            same(op, &[i32s[i]], sem::un(NanRule::First, *op, Type::I32, i32s[i]), float32(*op, narrow[i]).into())
+        });
+        (0..26).for_each(|i| {
+            same(op, &[wide[i]], sem::un(NanRule::First, *op, Type::I64, wide[i]), float64(*op, wide[i]))
+        });
     }
     for (op, from, to) in conversions().filter(|c| !matches!(c.0, Cast::ZExt | Cast::SExt | Cast::Trunc)) {
         let numbers = numbers(from);

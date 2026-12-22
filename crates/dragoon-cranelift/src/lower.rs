@@ -140,6 +140,7 @@ fn ty(t: Type) -> clif::Type {
         Type::I1 => types::I8,
         Type::I32 => types::I32,
         Type::I64 => types::I64,
+        Type::V128 => unimplemented!("vectors"),
     }
 }
 
@@ -545,6 +546,20 @@ impl Lower<'_, '_> {
                 self.tick(n);
                 return None;
             }
+            Op::Fence => {
+                self.fb.ins().fence();
+                return None;
+            }
+            Op::VBin(..)
+            | Op::VUn(..)
+            | Op::VShift(..)
+            | Op::VFma { .. }
+            | Op::Vector(_)
+            | Op::Splat(..)
+            | Op::Extract(..)
+            | Op::Insert(..)
+            | Op::Shuffle(..)
+            | Op::Lookup(..) => unimplemented!("vectors"),
             Op::Poll { exit } | Op::CheckCycles { exit, .. } => {
                 let c = self.fb.use_var(self.count);
                 let ahead = if let Op::CheckCycles { cycles, .. } = op { cycles } else { 0 };
@@ -827,7 +842,7 @@ impl Lower<'_, '_> {
         if self.ty(from[0]) != t {
             // Rare enough in tests to leave it to the evaluator.
             extern "C" fn single(sub: u64, a: u64, b: u64, c: u64, _: u64, _: u64) -> u64 {
-                dragoon_ir::sem::fma(sub != 0, (Type::I64, Type::I32), a, b, c)
+                dragoon_ir::sem::fma(dragoon_ir::guest::NanRule::First, sub != 0, (Type::I64, Type::I32), a, b, c)
             }
             let [a, b, c] = from.map(|x| self.v(x));
             let zero = self.imm64(0);

@@ -11,6 +11,8 @@ pub enum Type {
     I32,
     /// A 64-bit integer.
     I64,
+    /// 128 bits: a vector of [`Lane`]s. Which ones is up to each operation.
+    V128,
 }
 
 impl Type {
@@ -20,18 +22,52 @@ impl Type {
             Type::I1 => 1,
             Type::I32 => 32,
             Type::I64 => 64,
+            Type::V128 => 128,
         }
     }
 
-    /// `x` cut to this type's width.
+    /// `x` cut to this type's width. Of a vector, this is the lower half.
     pub fn cut(self, x: u64) -> u64 {
-        x & (u64::MAX >> (64 - self.bits()))
+        x & (u64::MAX >> 64u32.saturating_sub(self.bits()))
     }
 
     /// `x`, a value of this type, sign-extended to 64 bits.
     pub fn signed(self, x: u64) -> i64 {
-        let s = 64 - self.bits();
+        let s = 64u32.saturating_sub(self.bits());
         ((x << s) as i64) >> s
+    }
+}
+
+/// How an operation divides a vector. Lane 0 has the lowest bits, and is first in memory for a little-endian access.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub enum Lane {
+    /// 16 lanes of 8 bits.
+    L8,
+    /// 8 lanes of 16 bits.
+    L16,
+    /// 4 lanes of 32 bits.
+    L32,
+    /// 2 lanes of 64 bits.
+    L64,
+}
+
+impl Lane {
+    /// All of them.
+    pub const ALL: [Self; 4] = [Self::L8, Self::L16, Self::L32, Self::L64];
+
+    /// Width in bits.
+    pub fn bits(self) -> u32 {
+        8 << self as u32
+    }
+
+    /// How many there are.
+    pub fn count(self) -> u32 {
+        128 / self.bits()
+    }
+
+    /// The type of a value that comes from one or goes into one. Smaller ones are zero-extended.
+    pub fn ty(self) -> Type {
+        if self == Lane::L64 { Type::I64 } else { Type::I32 }
     }
 }
 
@@ -51,7 +87,9 @@ pub struct Snap(pub u32);
 ///
 /// Floating-point values are IEEE 754 bit patterns: single precision in an `i32`, double in an `i64`. How results are
 /// rounded, and whether tiny ones become zero, is what the emulator has told the processor. That must not change while a
-/// region runs. A NaN result is the first operand that is NaN, made quiet, or else the negative default NaN.
+/// region runs. Which NaN a result is follows the guest's [`NanRule`](crate::guest::NanRule).
+///
+/// The only ones for vectors are `And`, `Or` and `Xor`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[allow(missing_docs)]
 pub enum Bin {
@@ -102,7 +140,7 @@ pub enum Un {
     FFloor,
 }
 
-/// Conversions between types.
+/// Conversions between types. For vectors there are only `ZExt`, from a type of 32 or 64 bits, and `Trunc`, to one.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[allow(missing_docs)]
 pub enum Cast {
@@ -141,12 +179,76 @@ pub enum Cmp {
     FUn,
 }
 
+/// Two-operand arithmetic on each pair of lanes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[allow(missing_docs)]
+pub enum VBin {
+    Add,
+    Sub,
+    /// For lanes of 16 and 32 bits.
+    Mul,
+    /// The lower halves multiplied, for lanes of 64 bits.
+    MulLowS,
+    MulLowU,
+    /// These four are not for lanes of 64 bits.
+    MinS,
+    MinU,
+    MaxS,
+    MaxU,
+    /// Comparisons set all bits of a lane or none.
+    Eq,
+    GtS,
+    /// From here on, lanes have 32 or 64 bits.
+    FAdd,
+    FSub,
+    FMul,
+    FDiv,
+    /// `a < b ? a : b`, so `b` if either is NaN or both are zero.
+    FMin,
+    /// `a > b ? a : b`, likewise.
+    FMax,
+    FEq,
+    FLt,
+    FLe,
+    FUn,
+}
+
+/// One-operand arithmetic on each lane.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[allow(missing_docs)]
+pub enum VUn {
+    /// The absolute value, not for lanes of 64 bits.
+    Abs,
+    /// The lower half of the lanes, each extended to twice its width. Not for lanes of 64 bits.
+    WidenS,
+    WidenU,
+    /// From here on, lanes have 32 or 64 bits.
+    FSqrt,
+    FNearest,
+    FTrunc,
+    FCeil,
+    FFloor,
+    /// These two are only for lanes of 32 bits, and convert to and from numbers of the same width as [`Cast`] does.
+    SToF,
+    FToS,
+}
+
+/// Shifts of each lane by a constant smaller than its width.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[allow(missing_docs)]
+pub enum VShift {
+    Shl,
+    ShrS,
+    ShrU,
+}
+
 /// The shape of a guest memory access.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Access {
     /// The space accessed.
     pub space: SpaceId,
-    /// 1, 2, 4 or 8.
+    /// 1, 2, 4 or 8, or 16 for a vector. A vector is always little-endian, and has no slow path that resumes: the emulator
+    /// has to run the instruction itself.
     pub bytes: u8,
     /// Whether the first byte is the most significant.
     pub big: bool,
@@ -201,8 +303,7 @@ pub enum Op {
     /// Comparison.
     Cmp(Cmp, Value, Value),
     /// The first two operands multiplied, plus the third, or minus it if `sub`. Rounded only once, even if the operands are
-    /// double and the result is single precision. A NaN result follows the rule of [`Bin`]; subtracting does not change the
-    /// sign of a NaN.
+    /// double and the result is single precision. Subtracting does not change the sign of a NaN.
     Fma {
         /** Whether to subtract. */
         sub: bool,
@@ -213,6 +314,38 @@ pub enum Op {
         /** What is added or subtracted. */
         c: Value,
     },
+    /// Two-operand arithmetic on lanes.
+    VBin(VBin, Lane, Value, Value),
+    /// One-operand arithmetic on lanes.
+    VUn(VUn, Lane, Value),
+    /// Lanes shifted by a constant.
+    VShift(VShift, Lane, Value, u8),
+    /// As [`Op::Fma`], for lanes of 32 or 64 bits.
+    VFma {
+        /** Lanes. */
+        lane: Lane,
+        /** Whether to subtract. */
+        sub: bool,
+        /** A factor. */
+        a: Value,
+        /** The other one. */
+        b: Value,
+        /** What is added or subtracted. */
+        c: Value,
+    },
+    /// A constant vector: `Function::vectors[i]`.
+    Vector(u32),
+    /// Every lane is this value, cut to its width.
+    Splat(Lane, Value),
+    /// One lane as a value of [`Lane::ty`].
+    Extract(Lane, u8, Value),
+    /// The vector with one lane replaced by a value, cut to its width.
+    Insert(Lane, u8, Value, Value),
+    /// Bytes chosen from two vectors. Byte `i` of `Function::vectors[index]` says where byte `i` comes from: 0 to 15 are the
+    /// first vector's, 16 to 31 the second's, and 255 is a zero.
+    Shuffle(u32, Value, Value),
+    /// Each byte of the second operand replaced by the byte with that number of the first, or by 0 from 16 on.
+    Lookup(Value, Value),
     /// The second operand if the first is 1, else the third.
     Select(Value, Value, Value),
     /// Reads a guest register from the guest state. Only valid while the state holds its current value.
@@ -294,6 +427,8 @@ pub enum Op {
         /** State to leave with. */
         exit: Snap,
     },
+    /// All accesses before this one happen before all after it, for other threads.
+    Fence,
     /// Adds to the cycle counter.
     Tick(u32),
     /// Leaves the region when the cycle counter, plus the exit's pending cycles, is past the deadline.
@@ -434,6 +569,8 @@ pub struct Function {
     pub maps: Vec<Vec<(Reg, Value)>>,
     /// Arguments of helper calls.
     pub args: Vec<Value>,
+    /// Constant vectors.
+    pub vectors: Vec<u128>,
     /// What the region assumes.
     pub assumptions: Vec<Assumption>,
     /// The pcs of the guest instructions in it, sorted. Functions compiled into their callers are not listed. An emulator can
@@ -487,6 +624,8 @@ impl Op {
             | Op::Const(_)
             | Op::Assumed(_)
             | Op::Get(_)
+            | Op::Vector(_)
+            | Op::Fence
             | Op::Tick(_)
             | Op::Poll { .. }
             | Op::CheckCycles { .. }
@@ -495,14 +634,27 @@ impl Op {
             | Op::Compute { .. } => {}
             Op::Un(_, a)
             | Op::Cast(_, a)
+            | Op::VUn(_, _, a)
+            | Op::VShift(_, _, a, _)
+            | Op::Splat(_, a)
+            | Op::Extract(_, _, a)
             | Op::Load { base: a, .. }
             | Op::Check { base: a, .. }
             | Op::Guard { cond: a, .. } => f(a),
-            Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store { base: a, value: b, .. } => {
+            Op::Bin(_, a, b)
+            | Op::Cmp(_, a, b)
+            | Op::VBin(_, _, a, b)
+            | Op::Insert(_, _, a, b)
+            | Op::Shuffle(_, a, b)
+            | Op::Lookup(a, b)
+            | Op::Store { base: a, value: b, .. } => {
                 f(a);
                 f(b);
             }
-            Op::Select(a, b, c) | Op::Fma { a, b, c, .. } | Op::Cas { base: a, old: b, new: c, .. } => {
+            Op::Select(a, b, c)
+            | Op::Fma { a, b, c, .. }
+            | Op::VFma { a, b, c, .. }
+            | Op::Cas { base: a, old: b, new: c, .. } => {
                 f(a);
                 f(b);
                 f(c);

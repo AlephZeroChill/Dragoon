@@ -245,10 +245,18 @@ impl<'g> Builder<'g> {
     /// `a` converted to `ty`.
     pub fn cast(&mut self, op: Cast, ty: Type, a: Value) -> Value {
         // Guests with registers wider than most of their arithmetic extend every result and cut it again.
-        if let (Cast::Trunc, Op::Cast(Cast::ZExt | Cast::SExt, narrow)) = (op, self.f.inst(a).op)
-            && self.ty(narrow) == ty
-        {
-            return narrow;
+        if let (Cast::Trunc, Op::Cast(how @ (Cast::ZExt | Cast::SExt), narrow)) = (op, self.f.inst(a).op) {
+            return match self.ty(narrow) {
+                t if t == ty => narrow,
+                t if t.bits() > ty.bits() => self.cast(Cast::Trunc, ty, narrow),
+                _ => self.cast(how, ty, narrow),
+            };
+        }
+        if let (Cast::Trunc, Op::Vector(i)) = (op, self.f.inst(a).op) {
+            return self.iconst(ty, self.f.vectors[i as usize] as u64);
+        }
+        if let (Cast::ZExt, Type::V128, Some(x)) = (op, ty, self.constant(a)) {
+            return self.vector(x.into());
         }
         self.push(Op::Cast(op, a), Some(ty))
     }
@@ -296,6 +304,86 @@ impl<'g> Builder<'g> {
     pub fn select(&mut self, cond: Value, a: Value, b: Value) -> Value {
         let ty = self.ty(a);
         self.push(Op::Select(cond, a, b), Some(ty))
+    }
+
+    /// A constant vector.
+    pub fn vector(&mut self, x: u128) -> Value {
+        let i = self.table(x);
+        self.push(Op::Vector(i), Some(Type::V128))
+    }
+
+    /// Where `x` is in [`Function::vectors`].
+    fn table(&mut self, x: u128) -> u32 {
+        // Only among the last ones, so that this takes the same time in a large region.
+        let all = &mut self.f.vectors;
+        let from = all.len().saturating_sub(32);
+        let i = all[from..].iter().position(|&y| y == x).map_or(all.len(), |i| from + i);
+        if i == all.len() {
+            all.push(x);
+        }
+        i as u32
+    }
+
+    /// The value of `v`, if it is a constant vector.
+    pub fn constant_vector(&self, v: Value) -> Option<u128> {
+        if let Op::Vector(i) = self.f.inst(v).op { Some(self.f.vectors[i as usize]) } else { None }
+    }
+
+    /// `a op b` on lanes.
+    pub fn vbin(&mut self, op: VBin, l: Lane, a: Value, b: Value) -> Value {
+        self.push(Op::VBin(op, l, a, b), Some(Type::V128))
+    }
+
+    /// `op a` on lanes.
+    pub fn vun(&mut self, op: VUn, l: Lane, a: Value) -> Value {
+        self.push(Op::VUn(op, l, a), Some(Type::V128))
+    }
+
+    /// Lanes shifted by a constant.
+    pub fn vshift(&mut self, op: VShift, l: Lane, a: Value, n: u8) -> Value {
+        if n == 0 { a } else { self.push(Op::VShift(op, l, a, n), Some(Type::V128)) }
+    }
+
+    /// `a * b + c`, or `a * b - c` if `sub`, on lanes, each rounded once.
+    pub fn vfma(&mut self, lane: Lane, sub: bool, a: Value, b: Value, c: Value) -> Value {
+        self.push(Op::VFma { lane, sub, a, b, c }, Some(Type::V128))
+    }
+
+    /// A vector with this value in every lane.
+    pub fn splat(&mut self, l: Lane, a: Value) -> Value {
+        match self.constant(a) {
+            Some(x) => self.vector(sem::join(l, std::iter::repeat_n(x, l.count() as usize))),
+            None => self.push(Op::Splat(l, a), Some(Type::V128)),
+        }
+    }
+
+    /// One lane as a value, zero-extended.
+    pub fn extract(&mut self, l: Lane, i: u8, a: Value) -> Value {
+        if i == 0 && l.ty().bits() == l.bits() {
+            return self.cast(Cast::Trunc, l.ty(), a);
+        }
+        self.push(Op::Extract(l, i, a), Some(l.ty()))
+    }
+
+    /// The vector with one lane replaced.
+    pub fn insert(&mut self, l: Lane, i: u8, a: Value, x: Value) -> Value {
+        self.push(Op::Insert(l, i, a, x), Some(Type::V128))
+    }
+
+    /// Bytes chosen from two vectors: 0 to 15 are the first one's, 16 to 31 the second's, and 255 is a zero.
+    pub fn shuffle(&mut self, from: [u8; 16], a: Value, b: Value) -> Value {
+        let from = self.table(u128::from_le_bytes(from));
+        self.push(Op::Shuffle(from, a, b), Some(Type::V128))
+    }
+
+    /// Each byte of `b` replaced by the byte of `a` with that number, or by 0 from 16 on.
+    pub fn lookup(&mut self, a: Value, b: Value) -> Value {
+        self.push(Op::Lookup(a, b), Some(Type::V128))
+    }
+
+    /// Keeps the accesses before this in order with those after it.
+    pub fn fence(&mut self) {
+        self.push(Op::Fence, None);
     }
 
     /// Reads guest memory. The exit is the state as it is now, before the guest instruction has any effect.

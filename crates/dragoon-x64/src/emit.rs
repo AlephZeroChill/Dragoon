@@ -1,9 +1,9 @@
 //! Machine instructions with allocated registers to bytes, and exits to tables.
 
 use crate::asm::*;
-use crate::exits::{COUNT, Cold, FRAME, FTEMP, Kind, Place, RAM, STATE, STATE_BIAS, Stubs, TEMP};
+use crate::exits::{COUNT, Cold, EXTENDED, FRAME, FTEMP, Kind, Nan, NanOp, Place, RAM, STATE, STATE_BIAS, Stubs, TEMP};
 use crate::lower::{Code, Cond, M, Plan, Range, Stored, Target, Test, bias, host_order, needs, plan, range, simm};
-use dragoon_ir::guest::{Base, ByteMap, Reg};
+use dragoon_ir::guest::{Base, ByteMap, NanRule, Reg};
 use dragoon_ir::ir::{Access, Ask, Bin, Function, Leave, Op, Pc, Snap, Type, Value};
 use dragoon_runtime::{Direct, Exit, Hashed, Links, NO_NEXT, Setup, Why};
 use regalloc2::{Allocation, AllocationKind, Block, Edit, Inst, InstOrEdit, Output, ProgPoint, RegClass};
@@ -44,13 +44,17 @@ enum Rare {
     Cut(u8, u8),
     /// [`M::FmaSingle`] for a result with zeros at the end, which is in both temporaries.
     Fma { sub: bool, to: u8, from: [u8; 3] },
+    /// An instruction whose result is NaN, if the guest's rule is not the processor's.
+    Nan(Nan),
 }
 
 struct Emit<'a> {
     s: &'a Setup,
     f: &'a Function,
-    clean: &'a [bool],
+    c: &'a Code,
     out: Emitted,
+    /// Where instructions with a constant from the pool end, how many bytes follow its distance, and which one it is.
+    pool: Vec<(usize, usize, u32)>,
     /// Jumps to exits and to blocks that still need their distance.
     exits: Vec<(usize, u32)>,
     jumps: Vec<(usize, usize)>,
@@ -74,8 +78,9 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
     let mut e = Emit {
         s,
         f,
-        clean: &c.clean,
+        c,
         out,
+        pool: vec![],
         exits: vec![],
         jumps: vec![],
         rare: vec![],
@@ -181,14 +186,17 @@ impl Emit<'_> {
 
     /// A move the register allocator asked for. It does not know how much of the register matters.
     fn shuffle(&mut self, from: Allocation, to: Allocation) {
+        let vectors = self.c.vectors;
         let a = &mut self.out.asm;
         match (from.as_reg(), to.as_reg()) {
             _ if from == to => {}
             (Some(x), Some(_)) if x.class() == RegClass::Int => a.mov(true, int(to), int(from)),
             (Some(_), Some(_)) => a.fmov(float(to), float(from)),
             (Some(x), None) if x.class() == RegClass::Int => a.store(8, slot(to), int(from)),
+            (Some(_), None) if vectors => a.v_store(slot(to), float(from)),
             (Some(_), None) => a.fstore(true, slot(to), float(from)),
             (None, Some(x)) if x.class() == RegClass::Int => a.load(true, int(to), slot(from)),
+            (None, Some(_)) if vectors => a.v_load(float(to), Rm::M(slot(from))),
             (None, Some(_)) => a.fload(true, float(to), slot(from)),
             (None, None) => unreachable!("the allocator makes no such move"),
         }
@@ -257,6 +265,16 @@ impl Emit<'_> {
         }
     }
 
+    fn vector(&self, v: Value) -> Option<u128> {
+        if let Op::Vector(i) = self.f.inst(v).op { Some(self.f.vectors[i as usize]) } else { None }
+    }
+
+    /// Both halves, one after the other.
+    fn fixed_wide(&mut self, x: u128) -> Place {
+        self.out.constants.extend([x as u64, (x >> 64) as u64]);
+        Place::constant(self.out.constants.len() - 2)
+    }
+
     fn fixed(&mut self, x: u64) -> Place {
         // Neighbors often share theirs.
         let list = &mut self.out.constants;
@@ -280,15 +298,28 @@ impl Emit<'_> {
         let (pc, next) = (pc(self, Some(snap.pc)), pc(self, snap.next));
         let from = self.out.map.len();
         for &(Reg(r), v) in map {
-            let p = match self.constant(v) {
-                Some(x) => self.fixed(x),
-                None => place(regs.next().unwrap()),
+            let (v, part) = self.source(v);
+            let p = match (self.constant(v), self.vector(v)) {
+                (Some(x), _) => self.fixed(x),
+                (_, Some(x)) => self.fixed_wide(x),
+                _ => place(regs.next().unwrap()),
             };
-            self.out.map.push((r, p));
+            self.out.map.push((r + part, p));
         }
         let resume = self.out.asm.here() as u32;
         let (map, n) = (from as u32, map.len() as u16);
         self.out.cold.push(Cold { kind, map, n, pc, next, cycles: snap.cycles, done: false, resume });
+    }
+
+    /// What an exit has of a value, and what to add to the register's number in the tables.
+    fn source(&self, v: Value) -> (Value, u16) {
+        let from = self.c.source(self.f, v);
+        let part = match self.f.inst(from).ty {
+            _ if from == v => 0,
+            Some(Type::I32) => EXTENDED[0],
+            _ => EXTENDED[1],
+        };
+        (from, part)
     }
 
     /// Writes an exit's registers to the state. Changes only the vector temporary.
@@ -300,7 +331,19 @@ impl Emit<'_> {
         while let Some(&(Reg(r), v)) = map.next() {
             let guest = &self.s.guest.regs;
             let d = &guest[r as usize];
-            let (mut bytes, to) = (if d.ty == Type::I64 { 8 } else { 4 }, state(d.offset as i32));
+            let to = state(d.offset as i32);
+            let mut bytes = match d.ty {
+                Type::V128 => {
+                    let (from, _) = self.source(v);
+                    let known = self.constant(from).is_some() || self.vector(from).is_some();
+                    let reg = if known { None } else { regs.next().copied() };
+                    self.write_wide(to, from, reg);
+                    continue;
+                }
+                Type::I64 => 8,
+                Type::I32 => 4,
+                Type::I1 => 1,
+            };
             // Two halves of eight bytes, of which the second is constant. That is what floating-point registers look like
             // after an operation with single precision.
             let second = map.peek().and_then(|&&(Reg(r), v)| {
@@ -316,7 +359,7 @@ impl Emit<'_> {
                 self.write_constant(bytes, to, x);
                 continue;
             }
-            if second == Some(0) && self.clean[v.0 as usize] {
+            if second == Some(0) && self.c.clean[v.0 as usize] {
                 bytes = 8;
                 map.next();
             }
@@ -325,12 +368,46 @@ impl Emit<'_> {
             match from.as_reg() {
                 Some(r) if r.class() == RegClass::Int => a.store(bytes, to, int(from)),
                 Some(_) => a.fstore(bytes == 8, to, float(from)),
+                None if bytes == 1 => {
+                    a.load(false, TEMP, slot(from));
+                    a.store(1, to, TEMP);
+                }
                 None => {
                     a.fload(bytes == 8, FTEMP, slot(from));
                     a.fstore(bytes == 8, to, FTEMP);
                 }
             }
         }
+    }
+
+    /// Writes a vector, or something smaller with zeros above it. That is a constant if it has no place.
+    fn write_wide(&mut self, to: Mem, v: Value, from: Option<Allocation>) {
+        let wide = self.f.inst(v).ty != Some(Type::I32);
+        let whole = self.f.inst(v).ty == Some(Type::V128);
+        let constant = self.vector(v).or(self.constant(v).map(u128::from));
+        let zero = self.c.zero[v.0 as usize];
+        let a = &mut self.out.asm;
+        let mut reg = FTEMP;
+        match (constant, from) {
+            (Some(0), _) => a.fzero(FTEMP),
+            (Some(x), _) => {
+                // Like the exit's own constants, this one is not among those that `lower` knows.
+                for (i, half) in [x as u64, (x >> 64) as u64].into_iter().enumerate() {
+                    self.write_constant(8, Mem { disp: to.disp + 8 * i as i32, ..to }, half);
+                }
+                return;
+            }
+            (_, Some(from)) => match from.as_reg() {
+                Some(r) if r.class() == RegClass::Int => a.mov_to_vector(wide, FTEMP, int(from)),
+                Some(_) if whole || zero => reg = float(from),
+                Some(_) if wide => a.v(v::LOW_HALF, FTEMP, 0, Rm::R(float(from))),
+                Some(_) => a.v_imm(v::INSERT_FLOAT, FTEMP, float(from), Rm::R(float(from)), 14),
+                None if whole => a.v_load(FTEMP, Rm::M(slot(from))),
+                None => a.fload(wide, FTEMP, slot(from)),
+            },
+            (None, None) => unreachable!(),
+        }
+        a.v_store(to, reg);
     }
 
     fn write_constant(&mut self, bytes: u8, to: Mem, x: u64) {
@@ -612,6 +689,9 @@ impl Emit<'_> {
             let at = to.fixed.unwrap().at.unwrap() ^ i32::from(p.flip);
             return Mem { base: pointer, index: None, disp: at + unbias };
         };
+        if p.flat {
+            return Mem { base, index: None, disp: to.offset };
+        }
         if p.direct {
             return Mem { base: RAM, index: Some((base, 0)), disp: to.offset };
         }
@@ -651,10 +731,12 @@ impl Emit<'_> {
             now.first().map(|&r| int(r))
         };
         let base = take(usize::from(to.fixed.is_none()));
+        let index = take(usize::from(to.index.is_some()));
         let pointer = take(usize::from(acc.space.0 != 0)).unwrap_or(RAM);
         let temp = take(p.temps);
         if self.locate(&to, &p, base, temp, false) {
             let from = self.host(&to, &p, base, pointer);
+            let from = Mem { index: index.zip(to.index).or(from.index), ..from };
             self.may_fault(&p);
             self.read(acc, &p, ty, vector, d, from);
         } else {
@@ -662,7 +744,11 @@ impl Emit<'_> {
         }
         if p.exit {
             let (base, offset) = self.address(&to, base);
-            self.exit(exit, Kind::Load { acc, to: ty, base, offset, result: place(d) }, rest);
+            let kind = match acc.bytes {
+                16 => Kind::Guard,
+                _ => Kind::Load { acc, to: ty, base, offset, result: place(d) },
+            };
+            self.exit(exit, kind, rest);
         }
     }
 
@@ -677,7 +763,9 @@ impl Emit<'_> {
     fn read(&mut self, acc: Access, p: &Plan, ty: Type, vector: bool, d: Allocation, from: Mem) {
         let a = &mut self.out.asm;
         let wide = ty == Type::I64;
-        if vector {
+        if acc.bytes == 16 {
+            a.v_load(float(d), Rm::M(from));
+        } else if vector {
             a.fload(acc.bytes == 8, float(d), from);
             if p.halves {
                 a.fswap(float(d), Rm::R(float(d)));
@@ -721,16 +809,19 @@ impl Emit<'_> {
             now
         };
         let base = take(usize::from(to.fixed.is_none())).first().map(|&r| int(r));
+        let index = take(usize::from(to.index.is_some())).first().map(|&r| int(r));
         let from = take(usize::from(!constant)).first().copied();
         let pointer = take(usize::from(acc.space.0 != 0)).first().map_or(RAM, |&r| int(r));
         let temps = take(p.temps);
         let temp = temps.first().map(|&r| int(r));
         if self.locate(&to, &p, base, temp, p.tables != [None, None]) {
-            self.write_memory(&to, &p, (value, from), base, pointer, temps);
+            self.write_memory(&to, &p, (value, from), (base, index), pointer, temps);
         } else {
             self.cold(None);
         }
-        if p.exit {
+        if p.exit && acc.bytes == 16 {
+            self.exit(exit, Kind::Guard, rest);
+        } else if p.exit {
             let value = match value {
                 // The slow path wants the guest's value again.
                 Stored::Const(x) => self.fixed(host_order(x as i64 as u64, acc.bytes, &p)),
@@ -750,7 +841,7 @@ impl Emit<'_> {
         let base = address.first().map(|&r| int(r));
         let pointer = pointer.first().map_or(RAM, |&r| int(r));
         if self.locate(&to, &p, base, temps.first().map(|&r| int(r)), p.tables != [None, None]) {
-            self.write_memory(&to, &p, (Stored::Exchange, Some(new)), base, pointer, temps);
+            self.write_memory(&to, &p, (Stored::Exchange, Some(new)), (base, None), pointer, temps);
         } else {
             self.cold(None);
         }
@@ -763,7 +854,7 @@ impl Emit<'_> {
         to: &Target,
         p: &Plan,
         (value, from): (Stored, Option<Allocation>),
-        base: Option<u8>,
+        (base, index): (Option<u8>, Option<u8>),
         pointer: u8,
         temps: &[Allocation],
     ) {
@@ -805,7 +896,9 @@ impl Emit<'_> {
             self.cold(Some(Cc::NE));
         }
         let bytes = to.acc.bytes;
+        let shift = to.index;
         let to = self.host(to, p, base, pointer);
+        let to = Mem { index: index.zip(shift).or(to.index), ..to };
         // The two words of a doubleword change places first.
         match (value, from) {
             (Stored::Int, Some(r)) if p.halves => self.asm().rorx(true, int(*temps.last().unwrap()), Rm::R(int(r)), 32),
@@ -817,6 +910,7 @@ impl Emit<'_> {
         match (value, from) {
             (Stored::Const(x), _) => a.store_imm(bytes, to, x),
             (Stored::Exchange, Some(r)) => a.exchange(bytes, to, int(r)),
+            (Stored::Float, Some(r)) if bytes == 16 => a.v_store(to, float(r)),
             (Stored::Float, Some(r)) => a.fstore(bytes == 8, to, if p.halves { FTEMP } else { float(r) }),
             (_, r) => {
                 let r = if p.halves { int(*temps.last().unwrap()) } else { int(r.unwrap()) };
@@ -936,6 +1030,7 @@ impl Emit<'_> {
                 (d, s, t) if d == t => a.alu(Alu::Add, wide, d, s),
                 (d, s, t) => a.lea(wide, d, Mem { base: s, index: Some((t, 0)), disp: 0 }),
             },
+            M::AddShifted(wide, n) => a.lea(wide, r(0), Mem { base: r(1), index: Some((r(2), n)), disp: 0 }),
             M::AddImm(wide, 0) => a.mov(wide, r(0), r(1)),
             M::AddImm(wide, c) if r(0) == r(1) => a.alu_imm(Alu::Add, wide, Rm::R(r(0)), c),
             M::AddImm(wide, c) => a.lea(wide, r(0), Mem { base: r(1), index: None, disp: c }),
@@ -949,11 +1044,31 @@ impl Emit<'_> {
             M::Shift(op, wide) => a.shift(op, wide, r(0), r(1), r(2)),
             M::Rotr(wide) => a.ror_cl(wide, r(0)),
             M::Clz(wide) => a.lzcnt(wide, r(0), r(1)),
-            M::F(op, double) => a.fp(op, double, x(0), x(1), x(2)),
-            M::Fma { sub, double } => a.fma(sub, double, x(0), x(2), Rm::R(x(3))),
+            M::F(op, double, packed) => {
+                if packed {
+                    a.v(v::float(op as u8, double), x(0), x(1), Rm::R(x(2)));
+                } else {
+                    a.fp(op, double, x(0), x(1), x(2));
+                }
+                let op = match op {
+                    Fp::Add => NanOp::Add,
+                    Fp::Sub => NanOp::Sub,
+                    Fp::Mul => NanOp::Mul,
+                    _ => NanOp::Div,
+                };
+                self.nan(Nan { op, double, packed, to: x(0), from: [x(1), x(2), 0] });
+            }
+            M::Fma { sub, neg, less, packed, double } => {
+                let op = NanOp::Fma { sub, neg, less };
+                if self.exact() {
+                    self.asm().fmov(x(0), x(1));
+                }
+                self.asm().fma([neg, sub, packed], double, x(0), x(2), Rm::R(x(3)));
+                self.nan(Nan { op, double, packed, to: x(0), from: [x(2), x(1), x(3)] });
+            }
             M::FmaSingle { sub } => {
                 a.fmov(FTEMP, x(1));
-                a.fma(sub, true, FTEMP, x(2), Rm::R(x(3)));
+                a.fma([false, sub, false], true, FTEMP, x(2), Rm::R(x(3)));
                 a.mov_from_vector(true, TEMP, FTEMP);
                 // Rounding again can only go wrong from the middle between two single numbers.
                 a.test_imm(false, TEMP, (1 << 28) - 1);
@@ -962,7 +1077,33 @@ impl Emit<'_> {
                 let next = a.here();
                 self.rare.push((maybe, Rare::Fma { sub, to: x(0), from: [x(2), x(1), x(3)] }, next));
             }
-            M::FSqrt(double) => a.fp(Fp::Sqrt, double, x(0), x(1), x(1)),
+            M::FSqrt(double, packed) => {
+                if packed {
+                    a.v(v::float(Fp::Sqrt as u8, double), x(0), 0, Rm::R(x(1)));
+                } else {
+                    a.fp(Fp::Sqrt, double, x(0), x(1), x(1));
+                }
+                self.nan(Nan { op: NanOp::Sqrt, double, packed, to: x(0), from: [x(1), 0, 0] });
+            }
+            M::V1(op) => a.v(op, x(0), 0, Rm::R(x(1))),
+            M::V1Imm(op, n) => a.v_imm(op, x(0), 0, Rm::R(x(1)), n),
+            M::V(op) => a.v(op, x(0), x(1), Rm::R(x(2))),
+            M::VImm(op, n) => a.v_imm(op, x(0), x(1), Rm::R(x(2)), n),
+            M::VPool(op, i) => {
+                a.v(op, x(0), x(1), Rm::Pool);
+                self.pool.push((a.here(), 0, i));
+            }
+            M::VConst(i) => {
+                a.v_load(x(0), Rm::Pool);
+                self.pool.push((a.here(), 0, i));
+            }
+            M::VOnes => a.v(v::EQ[2], x(0), x(0), Rm::R(x(0))),
+            M::VShift(op, bits, n) => a.v_shift(op, bits, x(0), x(1), n),
+            M::VBlend => a.v_imm(v::BLEND_BY, x(0), x(1), Rm::R(x(2)), x(3) << 4),
+            M::VLow32 => a.v_imm(v::INSERT_FLOAT, x(0), x(1), Rm::R(x(1)), 14),
+            M::VExtract(l, n) => a.v_imm(v::EXTRACT[l as usize], x(1), 0, Rm::R(r(0)), n),
+            M::VInsert(l, n) => a.v_imm(v::INSERT[l as usize], x(0), x(1), Rm::R(r(2)), n),
+            M::Fence => a.fence(),
             M::FRound(mode, double) => a.round(mode, double, x(0), x(1)),
             M::FConvert(double) => a.convert(double, x(0), x(1)),
             M::FWiden => {
@@ -1013,10 +1154,24 @@ impl Emit<'_> {
                     a.cmov(Cc::P, wide, r(0), r(2));
                 }
             }
+            M::SelectVector(c) => {
+                self.test(&c, &regs[3..]);
+                let a = &mut self.out.asm;
+                let nan = c.ordered.then(|| a.skip(Some(Cc::P)));
+                let over = a.skip(Some(c.cc));
+                nan.into_iter().for_each(|at| a.land(at));
+                a.fmov(x(0), x(2));
+                a.land(over);
+            }
             M::Get { reg, float: vector } => {
                 let d = &self.s.guest.regs[reg.0 as usize];
                 let (wide, from) = (d.ty == Type::I64, state(d.offset as i32));
-                if vector { a.fload(wide, x(0), from) } else { a.load(wide, r(0), from) }
+                match d.ty {
+                    Type::V128 => a.v_load(x(0), Rm::M(from)),
+                    Type::I1 => a.load_extend(1, false, false, r(0), Rm::M(from)),
+                    _ if vector => a.fload(wide, x(0), from),
+                    _ => a.load(wide, r(0), from),
+                }
             }
             M::Base(i) => {
                 let from = state(self.s.layout.bases[i as usize]);
@@ -1111,6 +1266,29 @@ impl Emit<'_> {
         a.alu_rm(Alu::Sub, true, COUNT, Rm::M(deadline));
     }
 
+    /// Whether the guest's rule for NaN is not the processor's.
+    fn exact(&self) -> bool {
+        self.s.guest.nan != NanRule::First
+    }
+
+    /// Looks at a result that may be NaN, and corrects it out of the way.
+    fn nan(&mut self, what: Nan) {
+        if !self.exact() {
+            return;
+        }
+        let a = &mut self.out.asm;
+        let at = if what.packed {
+            a.v_imm(v::float(v::FCMP, what.double), FTEMP, what.to, Rm::R(what.to), 3);
+            a.v_signs(FTEMP);
+            a.jcc(Cc::NE)
+        } else {
+            a.ucomis(what.double, what.to, what.to);
+            a.jcc(Cc::P)
+        };
+        let next = a.here();
+        self.rare.push((at, Rare::Nan(what), next));
+    }
+
     /// Division never traps: x / 0 is 0 with remainder x, and the one quotient that does not fit wraps around.
     fn div(&mut self, signed: bool, rem: bool, wide: bool, by: u8) {
         let a = &mut self.out.asm;
@@ -1183,6 +1361,10 @@ impl Emit<'_> {
                     a.clear_bit(TEMP, 51);
                     a.mov_to_vector(true, to, TEMP);
                 }
+                Rare::Nan(what) => {
+                    a.push_imm(what.code());
+                    self.out.shared.push((a.call(), |s| s.nan));
+                }
                 Rare::Cut(to, from) => {
                     a.mov(true, TEMP, from);
                     self.out.shared.push((a.call(), |s| s.cut));
@@ -1250,6 +1432,14 @@ impl Emit<'_> {
         jumps.chain(faults).for_each(|exit| *exit = starts[*exit]);
         for (at, block) in self.jumps {
             a.patch(at, self.blocks[block]);
+        }
+        if !self.pool.is_empty() {
+            a.code.resize(a.code.len().next_multiple_of(16), 0xcc);
+            let start = a.here();
+            self.c.pool.iter().for_each(|x| a.code.extend(x.to_le_bytes()));
+            for (end, after, i) in self.pool {
+                a.patch_pool(end, after, start + 16 * i as usize);
+            }
         }
         self.out
     }

@@ -41,7 +41,8 @@ s2: pc=0x80001010, cycles+0, r3=v6, r4=v2, r5=v4, others=clean
 
 ## Regions
 
-A region is a graph of blocks in SSA form with block parameters. A value has type `i1`, `i32` or `i64`.
+A region is a graph of blocks in SSA form with block parameters. A value has type `i1`, `i32`, `i64` or
+[`v128`](#vectors).
 Every operation has a defined result for every input: shifts take their amount modulo the width, and division by zero
 gives a fixed answer (`ir.rs`). A guest that needs something else tests for it first. A condition (`i1`) can only be
 combined with `and`, `or` and `xor`, tested for equality, selected and converted. Helpers do not take or return any.
@@ -106,12 +107,15 @@ registers, snapshots and memory need nothing new, and moving a value never chang
 
 - **Rounding** is as the emulator has told the processor. That must not change while a region runs. An operation that
   always rounds in one way says so in its name.
-- **NaN:** the result is the first operand that is NaN, made quiet. If neither is, it is the negative default NaN. That
-  is what x86-64 does, so it costs nothing there. AArch64's own rule differs slightly, so step 6 has to look at this
-  again.
+- **NaN:** the guest chooses one of two rules (`Guest::nan`).
+  - `First`: the result is the first operand that is NaN, made quiet, or else the negative default NaN. That is what
+    x86-64 does, so it costs nothing there.
+  - `Signaling`: a signaling NaN comes before a quiet one, the number that is added comes before the factors, and the
+    default NaN is positive. That is AArch64's rule. On x86-64 every result is then tested for NaN, which is one
+    comparison and a jump that is never taken. Only a NaN goes on to a function that finds the right one.
 - **Fused multiply-add** rounds once, even from double operands to a single result. That differs from rounding to double
-  and then to single, and it is what a guest needs that keeps single numbers in double registers. For NaN, the factors count before the number that is added, and subtracting that
-  number does not change a NaN's sign.
+  and then to single, and it is what a guest needs that keeps single numbers in double registers. Subtracting does not
+  change a NaN's sign.
 - **Conversion to an integer** gives the closest one if the number does not fit, and 0 for NaN.
 - **Tiny numbers,** smaller than all normal ones, are ordinary numbers. But an emulator may tell the processor to take
   them for zero, as operands, results or both, and must then do so for its interpreter as well. That must not change
@@ -126,6 +130,33 @@ A guest with other rules has to test for the cases that differ and leave them to
 exceptions. The R4300 decoder does **not** do so yet: it records no exceptions, and it leaves writes to FCR31 that change
 how the processor treats tiny numbers to the emulator. That was enough to follow Smash Remix's own path. Conversions to an
 integer follow the guest's rounding mode.
+
+## Vectors
+
+A `v128` is 128 bits. Each operation says how it divides them: into lanes of 8, 16, 32 or 64 bits. Lane 0 has the lowest
+bits and comes first in memory.
+
+There are few operations, and they are chosen to have one instruction on x86-64 and AArch64, or nearly. A decoder builds
+the rest from them. `and`, `or`, `xor` and `select` work on whole vectors.
+
+| | |
+| --- | --- |
+| `add.8 a, b` and the like | For each pair of lanes: sums, products, minimum, maximum, comparisons (all bits set or none), and floating point |
+| `shl.16 a, 3` | Every lane shifted by the same constant |
+| `fma.32 a, b, c` | As above, for each lane |
+| `splat`, `extract`, `insert` | A number into all lanes, or out of and into one of them. Small lanes are zero-extended |
+| `shuffle PATTERN, a, b` | Each byte is one of the 32 in both vectors, or zero, and the pattern is a constant. The backend knows which patterns have an instruction |
+| `lookup a, b` | Each byte of `b` replaced by the byte of `a` with that number, or by zero from 16 on |
+| `zext`, `trunc` | A number in the lowest lane with zeros above it, and back |
+
+- **`fmin` is `a < b ? a : b`,** which is not symmetric for NaN and zeros. Guests with their own rules need a few more
+  operations around it.
+- **A vector access has 16 bytes and is little-endian.** It may start anywhere the space allows. It has no slow path that
+  resumes: if it leaves the fast path, the emulator runs the instruction.
+- **Helpers take no vectors.** They can read and change those that are guest registers.
+
+Cranelift, which is there only to check the backend, does not support them here. The tests compare with the evaluator
+instead, which computes each lane in plain Rust.
 
 ## Registers, dirty and clean
 
@@ -211,6 +242,19 @@ protected, and loads read whatever the emulator put there.
 at the other end. So compiled code adds the two and drops the carry before it touches memory. With `margin`, the emulator
 says that it need not, for up to 64 KiB (`MARGIN`) on both sides: either host memory shows the other end there, or no guest
 does this. Only an open space with all 32-bit addresses can have one.
+
+### Flat memory
+
+An emulator may give the guest its own addresses, as some do for a 64-bit guest whose programs can lie anywhere. That is an
+open space where `offset_mask` has all bits set. An access is then a single instruction, without checks or tables. An
+address like `base + (index << 3) + 16` is part of it.
+
+Wrong addresses fault, and changed code must be noticed in another way, such as the guest's own instructions for that.
+
+### Fences
+
+`fence` keeps all accesses before it in order with those after it, for other threads. Ordinary accesses have the order that
+the host gives them. See [memory-ordering.md](memory-ordering.md).
 
 ### Merged checks
 
@@ -381,8 +425,7 @@ games with it, but on one core and without guarded spaces or merged polls.
 
 ## Not in version 0
 
-- **Floating-point exceptions and vectors.** See
-  [ppc.md](ppc.md#what-is-still-missing-for-poyo).
+- **Floating-point exceptions.** See [ppc.md](ppc.md#what-is-still-missing-for-poyo).
 - **Carry and overflow.** Decoders compute them with ordinary operations so far.
 - **Entry and link convention.** Each backend has its own. See [decisions.md](decisions.md#one-entry-convention).
 - **Memory order between cores** on hosts weaker than x86-64. See [memory-ordering.md](memory-ordering.md).

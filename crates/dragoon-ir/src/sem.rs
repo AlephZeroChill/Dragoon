@@ -1,10 +1,11 @@
 //! What arithmetic means. The evaluator and the constant folder share these, so folding cannot disagree with running.
-//! Values are held zero-extended in a `u64`.
+//! Values are held zero-extended in a `u64`, and vectors in a `u128`.
 
-use crate::ir::{Bin, Cast, Cmp, Function, Op, Type, Un, Value};
+use crate::guest::NanRule;
+use crate::ir::{Bin, Cast, Cmp, Function, Lane, Op, Type, Un, VBin, VShift, VUn, Value};
 
-/// `a op b` in type `ty`.
-pub fn bin(op: Bin, ty: Type, a: u64, b: u64) -> u64 {
+/// `a op b` in type `ty`, which is not a vector.
+pub fn bin(rule: NanRule, op: Bin, ty: Type, a: u64, b: u64) -> u64 {
     let (sa, sb) = (ty.signed(a), ty.signed(b));
     let w = ty.bits();
     let n = (b % u64::from(w)) as u32;
@@ -31,7 +32,7 @@ pub fn bin(op: Bin, ty: Type, a: u64, b: u64) -> u64 {
                 r.to_bits()
             }
         };
-        return fix_nan(ty, &[a, b], r);
+        return fix_nan(rule, ty, &[a, b], r);
     }
     ty.cut(match op {
         Bin::Add => a.wrapping_add(b),
@@ -58,7 +59,7 @@ pub fn bin(op: Bin, ty: Type, a: u64, b: u64) -> u64 {
 }
 
 /// `a * b + c`, or `a * b - c` if `sub`, for operands of type `ty`, rounded once to type `to`.
-pub fn fma(sub: bool, (ty, to): (Type, Type), a: u64, b: u64, c: u64) -> u64 {
+pub fn fma(rule: NanRule, sub: bool, (ty, to): (Type, Type), a: u64, b: u64, c: u64) -> u64 {
     let r = match ty {
         Type::I32 => {
             let [a, b, c] = [a, b, c].map(|x| f32::from_bits(x as u32));
@@ -69,7 +70,15 @@ pub fn fma(sub: bool, (ty, to): (Type, Type), a: u64, b: u64, c: u64) -> u64 {
             a.mul_add(b, if sub { -c } else { c }).to_bits()
         }
     };
-    let r = fix_nan(ty, &[a, b, c], r);
+    let r = match rule {
+        NanRule::First => fix_nan(rule, ty, &[a, b, c], r),
+        NanRule::Signaling => {
+            let quiet = is_nan(ty, c) && c & format(ty).1 != 0;
+            let default =
+                quiet && ![a, b].into_iter().any(|x| is_nan(ty, x)) && is_nan(ty, bin(rule, Bin::FMul, ty, a, b));
+            fix_nan(rule, ty, &[c, a, b][if default { 3 } else { 0 }..], r)
+        }
+    };
     if ty == to {
         return r;
     }
@@ -118,6 +127,9 @@ fn missing(sub: bool, a: u64, b: u64, c: u64, r: u64) -> i32 {
 pub fn fold(f: &Function, op: Op, ty: Option<Type>) -> Option<u64> {
     let x = |v: Value| if let Op::Const(x) = f.inst(v).op { Some(x) } else { None };
     let of = |v: Value| f.inst(v).ty.unwrap();
+    if ty == Some(Type::V128) {
+        return None;
+    }
     if let Op::Bin(Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv, ..)
     | Op::Cmp(Cmp::FEq | Cmp::FLt | Cmp::FLe | Cmp::FUn, ..)
     | Op::Un(Un::FSqrt | Un::FNearest | Un::FTrunc | Un::FCeil | Un::FFloor, _)
@@ -126,8 +138,8 @@ pub fn fold(f: &Function, op: Op, ty: Option<Type>) -> Option<u64> {
         return None;
     }
     Some(match op {
-        Op::Bin(op, a, b) => bin(op, of(a), x(a)?, x(b)?),
-        Op::Un(op, a) => un(op, of(a), x(a)?),
+        Op::Bin(op, a, b) => bin(NanRule::First, op, of(a), x(a)?, x(b)?),
+        Op::Un(op, a) => un(NanRule::First, op, of(a), x(a)?),
         Op::Cast(op, a) => cast(op, of(a), ty?, x(a)?),
         Op::Cmp(op, a, b) => cmp(op, of(a), x(a)?, x(b)?).into(),
         Op::Select(c, a, b) => x(if x(c)? == 1 { a } else { b })?,
@@ -145,11 +157,16 @@ fn is_nan(ty: Type, x: u64) -> bool {
 }
 
 /// `r`, computed from `from`, unless it is NaN: Rust does not promise which NaN an operation gives.
-fn fix_nan(ty: Type, from: &[u64], r: u64) -> u64 {
+fn fix_nan(rule: NanRule, ty: Type, from: &[u64], r: u64) -> u64 {
     let (exponent, quiet) = format(ty);
-    match from.iter().find(|&&x| is_nan(ty, x)) {
+    let mut nans = from.iter().copied().filter(|&x| is_nan(ty, x));
+    let (found, sign) = match rule {
+        NanRule::First => (nans.next(), 1 << (ty.bits() - 1)),
+        NanRule::Signaling => (nans.clone().find(|x| x & quiet == 0).or_else(|| nans.next()), 0),
+    };
+    match found {
         Some(x) => x | quiet,
-        None if is_nan(ty, r) => 1 << (ty.bits() - 1) | exponent | quiet,
+        None if is_nan(ty, r) => sign | exponent | quiet,
         None => r,
     }
 }
@@ -162,8 +179,8 @@ fn nearest(x: f64) -> f64 {
     if away { whole + 1f64.copysign(x) } else { whole }
 }
 
-/// `op a` in type `ty`.
-pub fn un(op: Un, ty: Type, a: u64) -> u64 {
+/// `op a` in type `ty`, which is not a vector.
+pub fn un(rule: NanRule, op: Un, ty: Type, a: u64) -> u64 {
     if let Un::FSqrt | Un::FNearest | Un::FTrunc | Un::FCeil | Un::FFloor = op {
         // Single precision is exact in double, and none of these round differently there.
         let x = if ty == Type::I32 { f32::from_bits(a as u32).into() } else { f64::from_bits(a) };
@@ -174,7 +191,7 @@ pub fn un(op: Un, ty: Type, a: u64) -> u64 {
             Un::FCeil => x.ceil(),
             _ => x.floor(),
         };
-        return fix_nan(ty, &[a], if ty == Type::I32 { (r as f32).to_bits().into() } else { r.to_bits() });
+        return fix_nan(rule, ty, &[a], if ty == Type::I32 { (r as f32).to_bits().into() } else { r.to_bits() });
     }
     ty.cut(match op {
         Un::Clz => u64::from(a.leading_zeros() - (64 - ty.bits())),
@@ -184,7 +201,7 @@ pub fn un(op: Un, ty: Type, a: u64) -> u64 {
     })
 }
 
-/// `a`, a value of type `from`, converted to `to`.
+/// `a`, a value of type `from`, converted to `to`. Neither is a vector.
 pub fn cast(op: Cast, from: Type, to: Type, a: u64) -> u64 {
     match op {
         Cast::ZExt => a,
@@ -251,4 +268,124 @@ pub fn cmp(op: Cmp, ty: Type, a: u64, b: u64) -> bool {
         Cmp::FLe => float(a) <= float(b),
         Cmp::FUn => is_nan(ty, a) || is_nan(ty, b),
     }
+}
+
+/// The lanes of a vector, zero-extended, from the lowest on.
+pub fn lanes(l: Lane, x: u128) -> impl Iterator<Item = u64> + Clone {
+    (0..l.count()).map(move |i| (x >> (i * l.bits())) as u64 & (u64::MAX >> (64 - l.bits())))
+}
+
+/// The vector with these lanes, each cut to its width. The rest is zero.
+pub fn join(l: Lane, lanes: impl IntoIterator<Item = u64>) -> u128 {
+    let one = |(i, x): (usize, u64)| u128::from(x & (u64::MAX >> (64 - l.bits()))) << (i as u32 * l.bits());
+    lanes.into_iter().enumerate().map(one).fold(0, |a, b| a | b)
+}
+
+/// A lane, sign-extended.
+fn signed(l: Lane, x: u64) -> i64 {
+    ((x << (64 - l.bits())) as i64) >> (64 - l.bits())
+}
+
+/// `a op b` for each pair of lanes.
+pub fn vbin(rule: NanRule, op: VBin, l: Lane, a: u128, b: u128) -> u128 {
+    let mask = |x: bool| if x { u64::MAX } else { 0 };
+    join(
+        l,
+        lanes(l, a).zip(lanes(l, b)).map(|(a, b)| {
+            let (sa, sb) = (signed(l, a), signed(l, b));
+            match op {
+                VBin::Add => a.wrapping_add(b),
+                VBin::Sub => a.wrapping_sub(b),
+                VBin::Mul => a.wrapping_mul(b),
+                VBin::MulLowS => (i64::from(a as i32) * i64::from(b as i32)) as u64,
+                VBin::MulLowU => u64::from(a as u32) * u64::from(b as u32),
+                VBin::MinS => sa.min(sb) as u64,
+                VBin::MinU => a.min(b),
+                VBin::MaxS => sa.max(sb) as u64,
+                VBin::MaxU => a.max(b),
+                VBin::Eq => mask(a == b),
+                VBin::GtS => mask(sa > sb),
+                VBin::FAdd => bin(rule, Bin::FAdd, l.ty(), a, b),
+                VBin::FSub => bin(rule, Bin::FSub, l.ty(), a, b),
+                VBin::FMul => bin(rule, Bin::FMul, l.ty(), a, b),
+                VBin::FDiv => bin(rule, Bin::FDiv, l.ty(), a, b),
+                VBin::FMin => {
+                    if cmp(Cmp::FLt, l.ty(), a, b) {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                VBin::FMax => {
+                    if cmp(Cmp::FLt, l.ty(), b, a) {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                VBin::FEq => mask(cmp(Cmp::FEq, l.ty(), a, b)),
+                VBin::FLt => mask(cmp(Cmp::FLt, l.ty(), a, b)),
+                VBin::FLe => mask(cmp(Cmp::FLe, l.ty(), a, b)),
+                VBin::FUn => mask(cmp(Cmp::FUn, l.ty(), a, b)),
+            }
+        }),
+    )
+}
+
+/// `op a` for each lane.
+pub fn vun(rule: NanRule, op: VUn, l: Lane, a: u128) -> u128 {
+    if let VUn::WidenS | VUn::WidenU = op {
+        let twice = Lane::ALL[l as usize + 1];
+        let half = lanes(l, a).take(twice.count() as usize);
+        return join(twice, half.map(|x| if op == VUn::WidenS { signed(l, x) as u64 } else { x }));
+    }
+    let ty = l.ty();
+    join(
+        l,
+        lanes(l, a).map(|x| match op {
+            VUn::Abs => signed(l, x).unsigned_abs(),
+            VUn::FSqrt => un(rule, Un::FSqrt, ty, x),
+            VUn::FNearest => un(rule, Un::FNearest, ty, x),
+            VUn::FTrunc => un(rule, Un::FTrunc, ty, x),
+            VUn::FCeil => un(rule, Un::FCeil, ty, x),
+            VUn::FFloor => un(rule, Un::FFloor, ty, x),
+            VUn::SToF => cast(Cast::SToF, ty, ty, x),
+            VUn::FToS => cast(Cast::FToS, ty, ty, x),
+            VUn::WidenS | VUn::WidenU => unreachable!(),
+        }),
+    )
+}
+
+/// Each lane shifted by `n`.
+pub fn vshift(op: VShift, l: Lane, a: u128, n: u8) -> u128 {
+    join(
+        l,
+        lanes(l, a).map(|x| match op {
+            VShift::Shl => x << n,
+            VShift::ShrS => (signed(l, x) >> n) as u64,
+            VShift::ShrU => x >> n,
+        }),
+    )
+}
+
+/// [`fma`] for each lane.
+pub fn vfma(rule: NanRule, l: Lane, sub: bool, a: u128, b: u128, c: u128) -> u128 {
+    let all = lanes(l, a).zip(lanes(l, b)).zip(lanes(l, c));
+    join(l, all.map(|((a, b), c)| fma(rule, sub, (l.ty(), l.ty()), a, b, c)))
+}
+
+/// [`Op::Shuffle`].
+pub fn shuffle(from: u128, a: u128, b: u128) -> u128 {
+    let byte = |i: u8| match i {
+        0..16 => a.to_le_bytes()[i as usize],
+        16..32 => b.to_le_bytes()[i as usize - 16],
+        _ => 0,
+    };
+    u128::from_le_bytes(from.to_le_bytes().map(byte))
+}
+
+/// [`Op::Lookup`].
+pub fn lookup(a: u128, b: u128) -> u128 {
+    let table = a.to_le_bytes();
+    u128::from_le_bytes(b.to_le_bytes().map(|i| table.get(i as usize).copied().unwrap_or(0)))
 }

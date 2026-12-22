@@ -7,13 +7,15 @@
 //! An instruction that can leave the region lists the values of its exit as extra operands that may be anywhere. That is
 //! all an exit costs here: `emit` writes their places in a table.
 
-use crate::asm::{Alu, Cc, Fp, R8, R9, R10, RAX, RCX, RDI, RDX, RSI, Shift};
-use dragoon_ir::guest::{Base, ByteMap, Reg, SpaceId, Storage};
-use dragoon_ir::ir::{Access, Ask, Bin, Cast, Cmp, Edge, Function, Known, Leave, Op, Pc, Snap, Term, Type, Un, Value};
+use crate::asm::{Alu, Cc, Fp, R8, R9, R10, RAX, RCX, RDI, RDX, RSI, Shift, V, VShiftOp, v};
+use crate::shuffle::{self, How};
+use dragoon_ir::guest::{Base, ByteMap, NanRule, Reg, SpaceId, Storage};
+use dragoon_ir::ir::*;
+use dragoon_ir::{Function, sem};
 use dragoon_runtime::Setup;
-use regalloc2::{
-    Block, Inst, InstRange, Operand, OperandConstraint, OperandKind, OperandPos, PReg, PRegSet, RegClass, VReg,
-};
+use regalloc2::{Inst, InstRange, Operand, OperandConstraint, OperandKind, OperandPos, PReg, PRegSet, RegClass, VReg};
+
+type MB = regalloc2::Block;
 
 /// A machine instruction. The comments name the operands in order; `d` is the result, and `d=a` shares its register.
 /// `wide` means 64 bits.
@@ -33,6 +35,8 @@ pub(crate) enum M {
     AluImm(Alu, bool, i32),
     /// d, a, b
     Add(bool),
+    /// d, a, b: with the last one shifted left
+    AddShifted(bool, u8),
     /// d, a
     AddImm(bool, i32),
     /// d=a
@@ -55,14 +59,15 @@ pub(crate) enum M {
     Rotr(bool),
     /// d, a
     Clz(bool),
-    /// d, a, b
-    F(Fp, bool),
-    /// d=b, a, c: a * b + c, or minus it
-    Fma { sub: bool, double: bool },
+    /// d, a, b: on one number, or on all lanes
+    F(Fp, bool, bool),
+    /// d=b, a, c: a * b + c, or minus it, or with the opposite of a. If NaN takes more care, d is not b, and `less` is whether
+    /// c is the opposite of what the region has.
+    Fma { sub: bool, neg: bool, less: bool, packed: bool, double: bool },
     /// d, b, a, c: of doubles, rounded once to a single
     FmaSingle { sub: bool },
-    /// d, a
-    FSqrt(bool),
+    /// d, a: double, and on all lanes
+    FSqrt(bool, bool),
     /// d, a: mode, double
     FRound(u8, bool),
     /// d, a: to double
@@ -83,6 +88,34 @@ pub(crate) enum M {
     Set(Cond),
     /// d=a, b, the condition's: a if it holds, else b
     Select(Cond, bool),
+    /// The same for vector registers.
+    SelectVector(Cond),
+    /// d, a
+    V1(V),
+    /// d, a
+    V1Imm(V, u8),
+    /// d, a, b
+    V(V),
+    /// d, a, b
+    VImm(V, u8),
+    /// d, a: with [`Code::pool`] for b
+    VPool(V, u32),
+    /// d
+    VConst(u32),
+    /// d: all bits set
+    VOnes,
+    /// d, a: lanes of so many bits, by so much
+    VShift(VShiftOp, u32, u8),
+    /// d, b, a, mask: a where the mask has a sign, else b
+    VBlend,
+    /// d, a: the lowest 32 bits, with zeros above
+    VLow32,
+    /// d, a
+    VExtract(Lane, u8),
+    /// d, a, b: with b in one lane
+    VInsert(Lane, u8),
+    /// none
+    Fence,
     /// d
     Get { reg: Reg, float: bool },
     /// d: the pointer to a memory space
@@ -136,6 +169,8 @@ pub(crate) struct Target {
     pub fixed: Option<Fixed>,
     /// Whether it is an exchange, which has to be aligned everywhere.
     pub cas: bool,
+    /// Whether the address is a sum. Its second part comes after the first and is shifted left by this.
+    pub index: Option<u8>,
 }
 
 /// A constant address.
@@ -211,6 +246,8 @@ pub(crate) struct Plan {
     pub halves: bool,
     /// The access can use the guest address itself: the space's pointer makes up for `value`.
     pub direct: bool,
+    /// Guest addresses are host addresses.
+    pub flat: bool,
     /// The address may be wrong, but touching it faults then. All 64 bits of it matter.
     pub faults: bool,
     /// Temporaries a store or a load needs.
@@ -242,6 +279,9 @@ pub(crate) fn simm(x: u64) -> Option<i32> {
 pub(crate) fn fixed(s: &Setup, space: SpaceId, addr: u64, align: u8) -> Option<Fixed> {
     let moved = if space.0 == 0 { bias(s).unwrap_or(0) } else { 0 };
     let space = &s.guest.spaces[space.0 as usize];
+    if space.flat() {
+        return None;
+    }
     let addr = space.addr.cut(addr);
     match space.plain(addr).filter(|_| addr.is_multiple_of(align.into())) {
         Some(at) => {
@@ -275,7 +315,8 @@ pub(crate) fn plan(s: &Setup, to: &Target, store: Option<bool>, float: bool) -> 
     };
     let halves = acc.bytes == 8 && space.storage == Storage::HostWords;
     // Unless only the lower half of the register counts, but `lower` sees to that.
-    let direct = index == 0 && flip == 0 && (bias(s).is_some() || space.in_margin(to.offset));
+    let flat = space.flat();
+    let direct = flat || index == 0 && flip == 0 && (bias(s).is_some() || space.in_margin(to.offset));
     let faults = space.guarded && matches!(to.known, Known::Address | Known::Marked) && to.fixed.is_none();
     // The first one holds large constants and table indexes, the second one a value on its way to memory.
     let fits = |x: u64| !wide || simm(x).is_some();
@@ -293,7 +334,7 @@ pub(crate) fn plan(s: &Setup, to: &Target, store: Option<bool>, float: bool) -> 
     }
     let plus = (value & space.offset_mask) as i32;
     let exit = mask != 0 || faults || to.fixed.is_some_and(|f| f.at.is_none()) || tables[0].is_some();
-    Plan { wide, mask, value, cut, plus, flip, swap, halves, direct, faults, temps, tables, last, exit }
+    Plan { wide, mask, value, cut, plus, flip, swap, halves, direct, flat, faults, temps, tables, last, exit }
 }
 
 /// Whether a check needs the space's pointer in a register, and a temporary: for a large constant, or if its ends have
@@ -340,11 +381,19 @@ pub(crate) struct Code {
     ops: Vec<Operand>,
     ends: Vec<u32>,
     pub blocks: Vec<MBlock>,
-    lists: Vec<Block>,
+    lists: Vec<MB>,
     regs: Vec<VReg>,
     vregs: usize,
     /// For each IR value with 32 bits, whether the upper half of its register is surely zero.
     pub clean: Vec<bool>,
+    /// For each IR value in a vector register, whether everything above it is surely zero.
+    pub zero: Vec<bool>,
+    /// For each IR value, whether it is a vector that only exits need, made from something smaller. They extend that.
+    pub extended: Vec<bool>,
+    /// Constants near the code.
+    pub pool: Vec<u128>,
+    /// Whether there are vectors.
+    pub vectors: bool,
 }
 
 pub(crate) fn range(r: (u32, u32)) -> std::ops::Range<usize> {
@@ -359,10 +408,19 @@ impl Code {
         self.blocks.clear();
         self.lists.clear();
         self.regs.clear();
+        self.pool.clear();
         self.vregs = 0;
     }
 
-    pub fn succs(&self, b: usize) -> &[Block] {
+    /// What an exit needs to know a value: often the value itself.
+    pub fn source(&self, f: &Function, v: Value) -> Value {
+        match f.inst(v).op {
+            Op::Cast(_, x) if self.extended[v.0 as usize] => x,
+            _ => v,
+        }
+    }
+
+    pub fn succs(&self, b: usize) -> &[MB] {
         &self.lists[range(self.blocks[b].succs)]
     }
 }
@@ -374,20 +432,20 @@ impl regalloc2::Function for Code {
     fn num_blocks(&self) -> usize {
         self.blocks.len()
     }
-    fn entry_block(&self) -> Block {
-        Block::new(0)
+    fn entry_block(&self) -> MB {
+        MB::new(0)
     }
-    fn block_insns(&self, b: Block) -> InstRange {
+    fn block_insns(&self, b: MB) -> InstRange {
         let (from, to) = self.blocks[b.index()].insts;
         InstRange::new(Inst::new(from as usize), Inst::new(to as usize))
     }
-    fn block_succs(&self, b: Block) -> &[Block] {
+    fn block_succs(&self, b: MB) -> &[MB] {
         self.succs(b.index())
     }
-    fn block_preds(&self, b: Block) -> &[Block] {
+    fn block_preds(&self, b: MB) -> &[MB] {
         &self.lists[range(self.blocks[b.index()].preds)]
     }
-    fn block_params(&self, b: Block) -> &[VReg] {
+    fn block_params(&self, b: MB) -> &[VReg] {
         &self.regs[range(self.blocks[b.index()].params)]
     }
     fn is_ret(&self, i: Inst) -> bool {
@@ -396,7 +454,7 @@ impl regalloc2::Function for Code {
     fn is_branch(&self, i: Inst) -> bool {
         matches!(self.insts[i.index()], M::Jump | M::Branch(_) | M::Enter)
     }
-    fn branch_blockparams(&self, b: Block, _: Inst, succ: usize) -> &[VReg] {
+    fn branch_blockparams(&self, b: MB, _: Inst, succ: usize) -> &[VReg] {
         // An entry's block has no parameters.
         self.blocks[b.index()].args.get(succ).map_or(&[], |&args| &self.regs[range(args)])
     }
@@ -423,8 +481,8 @@ impl regalloc2::Function for Code {
     fn num_vregs(&self) -> usize {
         self.vregs
     }
-    fn spillslot_size(&self, _: RegClass) -> usize {
-        1
+    fn spillslot_size(&self, class: RegClass) -> usize {
+        if self.vectors && class == RegClass::Float { 2 } else { 1 }
     }
 }
 
@@ -439,8 +497,11 @@ struct Uses {
     /// As a floating-point operand, and as an integer.
     float: u32,
     int: u32,
-    /// As a condition, which can be computed on the spot.
+    /// As a condition, which can be computed on the spot. Or, if it is no condition, as something that another instruction
+    /// can do on the side.
     cond: u32,
+    /// By an exit.
+    exit: u32,
 }
 
 /// Working memory.
@@ -477,6 +538,11 @@ pub(crate) fn lower(s: &Setup, f: &Function, c: &mut Code, scratch: &mut Scratch
     vals.resize(f.insts.len(), VReg::invalid());
     c.clean.clear();
     c.clean.resize(f.insts.len(), false);
+    c.zero.clear();
+    c.zero.resize(f.insts.len(), false);
+    c.extended.clear();
+    c.extended.resize(f.insts.len(), false);
+    c.vectors = f.insts.iter().any(|i| i.ty == Some(Type::V128));
     postorder(f, order);
     let mut l = Lower { s, f, c, needed, uses, vals, bases: [VReg::invalid(); 8] };
     l.need(order, work);
@@ -516,15 +582,44 @@ fn is_float(op: Bin) -> bool {
 /// Whether the instruction matters only for its result.
 fn pure(op: &Op) -> bool {
     use Op::*;
-    matches!(op, Const(_) | Assumed(_) | Bin(..) | Un(..) | Cast(..) | Cmp(..) | Select(..) | Get(_) | Compute { .. })
+    let vectors = matches!(
+        op,
+        VBin(..)
+            | VUn(..)
+            | VShift(..)
+            | VFma { .. }
+            | Vector(_)
+            | Splat(..)
+            | Extract(..)
+            | Insert(..)
+            | Shuffle(..)
+            | Lookup(..)
+    );
+    let compute = matches!(op, Bin(..) | Un(..) | Cast(..) | Cmp(..) | Fma { .. } | Select(..) | Compute { .. });
+    vectors || compute || matches!(op, Const(_) | Assumed(_) | Get(_))
 }
 
 fn used(v: VReg) -> Operand {
     Operand::reg_use(v)
 }
 
+/// Used, and still there when the result is.
+fn kept(v: VReg) -> Operand {
+    Operand::new(v, OperandConstraint::Reg, OperandKind::Use, OperandPos::Late)
+}
+
 fn made(v: VReg) -> Operand {
     Operand::reg_def(v)
+}
+
+/// The same byte 16 times.
+fn bytes(x: u8) -> u128 {
+    u128::from_le_bytes([x; 16])
+}
+
+/// The same lane in the whole vector.
+fn lanes(l: Lane, x: u64) -> u128 {
+    sem::join(l, std::iter::repeat_n(x, l.count() as usize))
 }
 
 impl Lower<'_> {
@@ -622,23 +717,68 @@ impl Lower<'_> {
                 self.count_exit(s);
             }
             match *op {
+                Op::Bin(op, x, y) if self.ty(x) == Type::V128 => {
+                    // One instruction inverts its first operand and combines it with the second.
+                    let not = [y, x].into_iter().find(|&x| op == Bin::And && self.inverted(x).is_some());
+                    for x in [x, y] {
+                        if Some(x) == not { self.count_cond(x) } else { self.count_float(x) }
+                    }
+                }
+                Op::VBin(_, _, x, y) | Op::Shuffle(_, x, y) | Op::Lookup(x, y) => {
+                    [x, y].into_iter().for_each(|x| self.count_float(x))
+                }
+                Op::VUn(_, _, x) | Op::VShift(_, _, x, _) | Op::Extract(_, _, x) => self.count_float(x),
+                Op::Splat(l, x) => self.count_lane(l, x),
+                Op::Insert(l, _, x, y) => {
+                    self.count_float(x);
+                    self.count_lane(l, y);
+                }
+                Op::Cast(Cast::Trunc, x) if self.ty(x) == Type::V128 => self.count_float(x),
+                Op::Cast(Cast::ZExt, x) if f.inst(v).ty == Some(Type::V128) => {
+                    let u = self.uses[v.0 as usize];
+                    if u.all == u.exit {
+                        self.c.extended[v.0 as usize] = true;
+                        self.count_exit_value(x);
+                    } else {
+                        self.count_float(x);
+                    }
+                }
+                // A shift that is part of an addition.
+                Op::Bin(Bin::Add, x, y) => {
+                    self.count_int(x);
+                    if self.shifted(y).is_some() && self.constant(x).is_none() {
+                        self.count_cond(y)
+                    } else {
+                        self.count_int(y)
+                    }
+                }
                 Op::Bin(op, x, y) if is_float(op) => [x, y].into_iter().for_each(|x| self.count_float(x)),
                 Op::Cmp(Cmp::FEq | Cmp::FLt | Cmp::FLe | Cmp::FUn, x, y) => {
                     [x, y].into_iter().for_each(|x| self.count_float(x))
                 }
                 Op::Bin(_, x, y) | Op::Cmp(_, x, y) => [x, y].into_iter().for_each(|x| self.count_int(x)),
-                Op::Fma { a, b, c, .. } => [a, b, c].into_iter().for_each(|x| self.count_float(x)),
+                Op::Fma { a, b, c, .. } if f.inst(v).ty != f.inst(a).ty => {
+                    [a, b, c].into_iter().for_each(|x| self.count_float(x))
+                }
+                Op::Fma { a, b, c, .. } | Op::VFma { a, b, c, .. } => {
+                    self.count_float(b);
+                    for x in [a, c] {
+                        if self.opposite(op, x).is_some() { self.count_cond(x) } else { self.count_float(x) }
+                    }
+                }
                 Op::Un(Un::Clz | Un::SExt8 | Un::SExt16, x) => self.count_int(x),
                 Op::Cast(Cast::FToF | Cast::FToS | Cast::FWiden, x) | Op::Un(_, x) => self.count_float(x),
                 Op::Cast(_, x) => self.count_int(x),
                 Op::Select(c, x, y) => {
                     self.count_cond(c);
-                    [x, y].into_iter().for_each(|x| self.count_int(x));
+                    // Either kind of register will do.
+                    [x, y].into_iter().for_each(|x| self.uses[x.0 as usize].all += 1);
                 }
                 Op::Guard { cond, .. } => self.count_cond(cond),
-                Op::Load { base, .. } | Op::Check { base, .. } => self.count_int(base),
-                Op::Store { base, value, .. } => {
-                    self.count_int(base);
+                Op::Load { acc, base, offset, .. } => self.count_address(acc, base, offset),
+                Op::Check { base, .. } => self.count_int(base),
+                Op::Store { acc, base, offset, value, .. } => {
+                    self.count_address(acc, base, offset);
                     self.uses[value.0 as usize].all += 1;
                 }
                 Op::Cas { base, old, new, .. } => [base, old, new].into_iter().for_each(|x| self.count_int(x)),
@@ -648,6 +788,21 @@ impl Lower<'_> {
                 _ => {}
             }
         }
+    }
+
+    /// A value that goes into a vector, or into all of its lanes.
+    fn count_lane(&mut self, l: Lane, v: Value) {
+        if l.bits() < 32 { self.count_int(v) } else { self.count_float(v) }
+    }
+
+    fn count_address(&mut self, acc: Access, base: Value, offset: i32) {
+        if self.sum(acc, base, offset).is_some() { self.count_cond(base) } else { self.count_int(base) }
+    }
+
+    fn count_exit_value(&mut self, v: Value) {
+        let u = &mut self.uses[v.0 as usize];
+        u.all += 1;
+        u.exit += 1;
     }
 
     fn count_int(&mut self, v: Value) {
@@ -670,11 +825,60 @@ impl Lower<'_> {
 
     fn count_exit(&mut self, s: Snap) {
         let (snap, map) = self.f.snap(s);
-        map.iter().for_each(|&(_, v)| self.uses[v.0 as usize].all += 1);
+        map.iter().for_each(|&(_, v)| self.count_exit_value(v));
         for pc in [Some(snap.pc), snap.next].into_iter().flatten() {
             if let Pc::Value(v) = pc {
                 self.count_int(v);
             }
+        }
+    }
+
+    // What other instructions can do on the side. The code for such a value is left out if all its uses do.
+
+    /// Whether that is so. The value is not a condition.
+    fn folded(&self, v: Value) -> bool {
+        let u = self.uses[v.0 as usize];
+        u.all > 0 && u.all == u.cond
+    }
+
+    /// If this is a vector with all bits inverted, the original.
+    fn inverted(&self, v: Value) -> Option<Value> {
+        match self.f.inst(v).op {
+            Op::Bin(Bin::Xor, x, y) if self.vector(y) == Some(u128::MAX) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// If this operand of a multiply-add is the opposite of something, that. For NaN it is only the same if the guest's rule
+    /// needs a correction anyway.
+    fn opposite(&self, op: &Op, v: Value) -> Option<Value> {
+        let Op::Bin(Bin::Xor, x, y) = self.f.inst(v).op else { return None };
+        let sign = match *op {
+            _ if !self.exact() => false,
+            Op::VFma { lane, .. } => self.vector(y) == Some(lanes(lane, 1 << (lane.bits() - 1))),
+            Op::Fma { .. } => self.constant(y) == Some(1 << (self.ty(v).bits() - 1)),
+            _ => false,
+        };
+        sign.then_some(x)
+    }
+
+    /// If this is a number shifted left by 1 to 3, that and by how much.
+    fn shifted(&self, v: Value) -> Option<(Value, u8)> {
+        let Op::Bin(Bin::Shl, x, n) = self.f.inst(v).op else { return None };
+        let n = self.constant(n)? % u64::from(self.ty(v).bits());
+        (1..=3).contains(&n).then_some((x, n as u8))
+    }
+
+    /// If this address is a sum that an access can compute itself: the first part, the second one, which may be shifted, and
+    /// the new offset. Only a flat space needs nothing else from an address.
+    fn sum(&self, acc: Access, base: Value, offset: i32) -> Option<(Value, Option<Value>, i32)> {
+        let Op::Bin(Bin::Add, x, y) = self.f.inst(base).op else { return None };
+        if !self.s.guest.spaces[acc.space.0 as usize].flat() || self.constant(x).is_some() {
+            return None;
+        }
+        match self.constant(y) {
+            Some(c) => Some((x, None, simm(c)?.checked_add(offset)?)),
+            None => Some((x, Some(y), offset)),
         }
     }
 
@@ -720,7 +924,7 @@ impl Lower<'_> {
                     self.push(M::Leave(*how, *s), &ops);
                 }
                 Term::Jump(e) => {
-                    self.c.lists.push(Block::new(place[e.to.0 as usize] as usize));
+                    self.c.lists.push(MB::new(place[e.to.0 as usize] as usize));
                     block.args[0] = self.args(e);
                     self.push(M::Jump, &[]);
                 }
@@ -736,7 +940,7 @@ impl Lower<'_> {
                             block.args[i] = self.args(e);
                             place[e.to.0 as usize]
                         };
-                        self.c.lists.push(Block::new(to as usize));
+                        self.c.lists.push(MB::new(to as usize));
                     }
                     self.push(M::Branch(cond), &regs.map(used)[..cond.regs()]);
                 }
@@ -749,7 +953,7 @@ impl Lower<'_> {
                         } else {
                             place[e.to.0 as usize]
                         };
-                        self.c.lists.push(Block::new(to as usize));
+                        self.c.lists.push(MB::new(to as usize));
                     }
                     self.push(M::Enter, &[]);
                 }
@@ -760,7 +964,7 @@ impl Lower<'_> {
             self.c.blocks.push(block);
             for e in data.term.edges().filter(|e| split(b, e)) {
                 let (from, first) = (self.c.insts.len() as u32, self.c.lists.len() as u32);
-                self.c.lists.push(Block::new(place[e.to.0 as usize] as usize));
+                self.c.lists.push(MB::new(place[e.to.0 as usize] as usize));
                 let args = [self.args(e), (0, 0)];
                 self.push(M::Jump, &[]);
                 let (insts, succs) = ((from, self.c.insts.len() as u32), (first, first + 1));
@@ -770,7 +974,7 @@ impl Lower<'_> {
         // Predecessors, now that every edge is known.
         let mut lists = vec![vec![]; self.c.blocks.len()];
         for b in 0..self.c.blocks.len() {
-            self.c.succs(b).iter().for_each(|s| lists[s.index()].push(Block::new(b)));
+            self.c.succs(b).iter().for_each(|s| lists[s.index()].push(MB::new(b)));
         }
         for (b, list) in lists.iter().enumerate() {
             let from = self.c.lists.len() as u32;
@@ -870,6 +1074,28 @@ impl Lower<'_> {
         }
     }
 
+    /// The value of a constant vector.
+    fn vector(&self, v: Value) -> Option<u128> {
+        if let Op::Vector(i) = self.f.inst(v).op { Some(self.f.vectors[i as usize]) } else { None }
+    }
+
+    /// Whether the guest's rule for NaN needs care.
+    fn exact(&self) -> bool {
+        self.s.guest.nan != NanRule::First
+    }
+
+    /// Where a constant is in the pool.
+    fn pool(&mut self, x: u128) -> u32 {
+        // Only among the last ones, so that this takes the same time in a large region.
+        let all = &mut self.c.pool;
+        let from = all.len().saturating_sub(32);
+        let i = all[from..].iter().position(|&y| y == x).map_or(all.len(), |i| from + i);
+        if i == all.len() {
+            all.push(x);
+        }
+        i as u32
+    }
+
     /// The value as an immediate operand of its own width.
     fn imm(&self, v: Value) -> Option<i32> {
         let x = self.constant(v)?;
@@ -890,6 +1116,15 @@ impl Lower<'_> {
 
     /// The value in a vector register.
     fn float(&mut self, v: Value) -> VReg {
+        match self.vector(v) {
+            None => {}
+            Some(0) => return self.make(M::FZero, RegClass::Float, &[]),
+            Some(u128::MAX) => return self.make(M::VOnes, RegClass::Float, &[]),
+            Some(x) => {
+                let i = self.pool(x);
+                return self.make(M::VConst(i), RegClass::Float, &[]);
+            }
+        }
         if self.constant(v) == Some(0) {
             return self.make(M::FZero, RegClass::Float, &[]);
         }
@@ -905,6 +1140,12 @@ impl Lower<'_> {
     fn clear(&self, v: Value) -> bool {
         let r = self.vals[v.0 as usize];
         self.constant(v).is_some() || r.class() == RegClass::Int || self.c.clean[v.0 as usize]
+    }
+
+    /// Whether [`Self::float`] gives a register with only zeros above the value.
+    fn alone(&self, v: Value) -> bool {
+        let r = self.vals[v.0 as usize];
+        self.constant(v).is_some() || r.class() == RegClass::Int || self.c.zero[v.0 as usize]
     }
 
     /// The value in a general-purpose register whose upper half is zero if the value is narrower.
@@ -928,7 +1169,8 @@ impl Lower<'_> {
             }
         }
         for &(_, v) in map {
-            if self.constant(v).is_none() {
+            let v = self.c.source(self.f, v);
+            if self.constant(v).is_none() && self.vector(v).is_none() {
                 ops.push(Operand::any_use(self.vals[v.0 as usize]));
             }
         }
@@ -983,39 +1225,94 @@ impl Lower<'_> {
         if pure(&i.op) && self.uses[v.0 as usize].all == 0 {
             return;
         }
+        if self.c.extended[v.0 as usize] || i.ty.is_some_and(|t| t != Type::I1) && self.folded(v) {
+            return;
+        }
+        // The same for what is above a value in a vector register.
+        self.c.zero[v.0 as usize] = match i.op {
+            Op::Bin(op, x, _) if is_float(op) => self.alone(x),
+            Op::Fma { b, .. } => self.ty(b) == i.ty.unwrap() && self.alone(b),
+            Op::Un(_, x) | Op::Cast(Cast::FWiden, x) => self.alone(x),
+            Op::Cast(Cast::FToF, x) => i.ty == Some(Type::I64) && self.alone(x),
+            Op::Select(_, x, y) => self.alone(x) && self.alone(y),
+            Op::Load { .. } | Op::Get(_) | Op::Cast(Cast::SToF, _) => true,
+            _ => false,
+        };
         // Every 32-bit instruction clears the upper half, but for one cast, and vector instructions that take the rest of
         // the register from their first operand.
         self.c.clean[v.0 as usize] = match i.op {
             Op::Bin(op, x, _) if is_float(op) => self.clear(x),
             Op::Fma { b, .. } => self.ty(b) == i.ty.unwrap() && self.clear(b),
             Op::Un(Un::FSqrt | Un::FNearest | Un::FFloor | Un::FCeil | Un::FTrunc, x) => self.clear(x),
-            Op::Cast(Cast::FToF, _) | Op::Call { .. } | Op::Compute { .. } => false,
+            Op::Cast(Cast::FToF, _) | Op::Call { .. } | Op::Compute { .. } | Op::Extract(..) => false,
             _ => true,
         };
         let r = match i.op {
             Op::Param => unreachable!(),
             Op::Const(_) | Op::Assumed(_) => return,
             Op::Bin(op, x, y) if is_float(op) => {
-                let regs = [self.float(x), self.float(y)];
                 let op = match op {
                     Bin::FAdd => Fp::Add,
                     Bin::FSub => Fp::Sub,
                     Bin::FMul => Fp::Mul,
                     _ => Fp::Div,
                 };
-                self.make(M::F(op, self.wide(x)), RegClass::Float, &regs)
+                self.arithmetic(M::F(op, self.wide(x), false), &[x, y])
             }
+            Op::Bin(op, x, y) if i.ty == Some(Type::V128) => self.bits(op, x, y),
+            Op::VBin(op, l, x, y) => self.vbin(op, l, x, y),
+            Op::VUn(op, l, x) => self.vun(op, l, x),
+            Op::VShift(op, l, x, n) => self.vshift(op, l, x, n),
+            Op::VFma { lane, sub, a, b, c } => self.fma([sub, true, lane == Lane::L64], &i.op, [a, b, c]),
+            Op::Vector(_) => return,
+            Op::Splat(l, x) => {
+                let r = self.lane(l, x);
+                self.make(M::V1(v::SPLAT[l as usize]), RegClass::Float, &[r])
+            }
+            Op::Extract(l, n, x) => {
+                let r = self.float(x);
+                match l {
+                    Lane::L32 if self.floats(v) => self.make(M::V1Imm(v::PICK_WORDS, n * 0x55), RegClass::Float, &[r]),
+                    Lane::L64 if self.floats(v) => {
+                        self.make(M::V1Imm(v::PICK_WORDS, [0x44, 0xee][n as usize]), RegClass::Float, &[r])
+                    }
+                    _ => self.make(M::VExtract(l, n), RegClass::Int, &[r]),
+                }
+            }
+            Op::Insert(l, n, x, y) => {
+                let a = self.float(x);
+                let from = self.vals[y.0 as usize];
+                if self.constant(y).is_some() || from.class() == RegClass::Int || l.bits() < 32 {
+                    let b = self.int(y);
+                    self.make(M::VInsert(l, n), RegClass::Float, &[a, b])
+                } else {
+                    let m = match (l, n) {
+                        (Lane::L32, _) => M::VImm(v::INSERT_FLOAT, n << 4),
+                        (_, 0) => M::VImm(v::BLEND32, 3),
+                        _ => M::V(v::ZIP_LOW[3]),
+                    };
+                    self.make(m, RegClass::Float, &[a, from])
+                }
+            }
+            Op::Shuffle(from, x, y) => self.shuffle(f.vectors[from as usize].to_le_bytes(), x, y),
+            Op::Lookup(x, y) => {
+                // Numbers from 16 on get their highest bit, which makes the instruction give 0.
+                let (table, at) = (self.float(x), self.float(y));
+                let more = self.pool(bytes(0x70));
+                let at = self.make(M::VPool(v::ADD_SAT_U8, more), RegClass::Float, &[at]);
+                self.make(M::V(v::PICK_BYTES), RegClass::Float, &[table, at])
+            }
+            Op::Fence => return self.push(M::Fence, &[]),
             Op::Fma { sub, a, b, c } => {
+                if self.ty(a) == i.ty.unwrap() {
+                    let r = self.fma([sub, false, i.ty == Some(Type::I64)], &i.op, [a, b, c]);
+                    self.vals[v.0 as usize] = r;
+                    return;
+                }
                 // Of several NaNs the processor takes the first in this form's order, which begins with the second operand.
                 let from = [b, a, c].map(|x| used(self.float(x)));
                 let d = self.fresh(RegClass::Float);
-                if self.ty(a) != i.ty.unwrap() {
-                    self.push(M::FmaSingle { sub }, &[made(d), from[0], from[1], from[2]]);
-                    self.vals[v.0 as usize] = d;
-                    return;
-                }
-                let ops = [Operand::reg_reuse_def(d, 1), from[0], from[1], from[2]];
-                self.push(M::Fma { sub, double: i.ty == Some(Type::I64) }, &ops);
+                self.push(M::FmaSingle { sub }, &[made(d), from[0], from[1], from[2]]);
                 d
             }
             Op::Bin(op, x, y) => self.bin(op, x, y),
@@ -1031,6 +1328,25 @@ impl Lower<'_> {
             Op::Cmp(op, x, y) => {
                 let (cond, regs) = self.compare(op, x, y);
                 self.make(M::Set(cond), RegClass::Int, &regs[..cond.regs()])
+            }
+            Op::Select(c, x, y) if self.selects_vectors(v, x, y) => {
+                let regs = [self.float(x), self.float(y)];
+                if let (Op::Cmp(op @ (Cmp::FEq | Cmp::FLt | Cmp::FLe | Cmp::FUn), a, b), true) =
+                    (f.inst(c).op, self.lazy(c))
+                    && i.ty == f.inst(a).ty
+                {
+                    let (a, b) = (self.float(a), self.float(b));
+                    let compare = M::VImm(v::compare_one(self.wide(x)), condition(op));
+                    let mask = self.make(compare, RegClass::Float, &[a, b]);
+                    self.make(M::VBlend, RegClass::Float, &[regs[1], regs[0], mask])
+                } else {
+                    let (cond, from) = self.cond(c);
+                    let d = self.fresh(RegClass::Float);
+                    let mut ops = vec![Operand::reg_reuse_def(d, 1), used(regs[0]), kept(regs[1])];
+                    ops.extend(from[..cond.regs()].iter().map(|&r| used(r)));
+                    self.push(M::SelectVector(cond), &ops);
+                    d
+                }
             }
             Op::Select(c, x, y) => {
                 let (x, y) = (self.int(x), self.int(y));
@@ -1160,7 +1476,15 @@ impl Lower<'_> {
     /// Whether a value that could be made in either kind of register is better off in a vector register.
     fn floats(&self, v: Value) -> bool {
         let u = self.uses[v.0 as usize];
-        u.float > u.int
+        self.ty(v) == Type::V128 || u.float > u.int
+    }
+
+    /// The same for one of two values.
+    fn selects_vectors(&self, v: Value, x: Value, y: Value) -> bool {
+        let here = |x: Value| self.vals[x.0 as usize].class() == RegClass::Float && self.constant(x).is_none();
+        let n = [x, y].into_iter().filter(|&x| here(x)).count();
+        let u = self.uses[v.0 as usize];
+        self.ty(v) == Type::V128 || n > 0 && u.float > u.int || n == 2 && u.float == u.int
     }
 
     /// Where an access goes. Adds the address to the operands unless it is constant.
@@ -1172,6 +1496,15 @@ impl Lower<'_> {
         cas: bool,
         ops: &mut Vec<Operand>,
     ) -> Target {
+        if let (Some((x, y, offset)), true) = (self.sum(acc, base, offset), self.folded(base)) {
+            ops.push(used(self.int(x)));
+            let index = y.map(|y| {
+                let (y, n) = self.shifted(y).filter(|_| self.folded(y)).unwrap_or((y, 0));
+                ops.push(used(self.int(y)));
+                n
+            });
+            return Target { acc, offset, known, fixed: None, cas, index };
+        }
         let to = self.to(acc, base, (offset, known), cas);
         if to.fixed.is_none() {
             let whole = self.s.guest.spaces[acc.space.0 as usize].margin;
@@ -1184,7 +1517,7 @@ impl Lower<'_> {
         let addr = self.constant(base).map(|x| x.wrapping_add(offset as u64));
         let align = if cas { acc.bytes } else { self.s.guest.spaces[acc.space.0 as usize].align(acc.bytes) };
         let fixed = addr.and_then(|x| fixed(self.s, acc.space, x, align));
-        Target { acc, offset, known, fixed, cas }
+        Target { acc, offset, known, fixed, cas, index: None }
     }
 
     /// The operands after the address and the value that an access needs.
@@ -1208,6 +1541,9 @@ impl Lower<'_> {
         });
         let stored = if let Some(x) = constant {
             Stored::Const(x)
+        } else if self.ty(value) == Type::V128 {
+            ops.push(used(self.float(value)));
+            Stored::Float
         } else {
             let vector = self.constant(value).is_none() && self.vals[value.0 as usize].class() == RegClass::Float;
             if vector && acc.bytes >= 4 && !shape.swap {
@@ -1239,6 +1575,11 @@ impl Lower<'_> {
                 let a = self.int(x);
                 match self.imm(y) {
                     Some(i) => self.make(M::AddImm(wide, i), RegClass::Int, &[a]),
+                    None if self.shifted(y).is_some() && self.folded(y) => {
+                        let (y, n) = self.shifted(y).unwrap();
+                        let b = self.int(y);
+                        self.make(M::AddShifted(wide, n), RegClass::Int, &[a, b])
+                    }
                     None => {
                         let b = self.int(y);
                         self.make(M::Add(wide), RegClass::Int, &[a, b])
@@ -1353,7 +1694,7 @@ impl Lower<'_> {
             Un::Clz => M::Clz(wide),
             Un::SExt8 => M::SExt { bytes: 1, wide },
             Un::SExt16 => M::SExt { bytes: 2, wide },
-            Un::FSqrt => M::FSqrt(wide),
+            Un::FSqrt => return self.arithmetic(M::FSqrt(wide, false), &[x]),
             Un::FNearest => M::FRound(0, wide),
             Un::FFloor => M::FRound(1, wide),
             Un::FCeil => M::FRound(2, wide),
@@ -1368,10 +1709,223 @@ impl Lower<'_> {
         }
     }
 
+    // Floating point and vectors.
+
+    /// An instruction whose result may be NaN. If the guest's rule needs care, it is corrected later, from the operands.
+    fn arithmetic(&mut self, m: M, from: &[Value]) -> VReg {
+        let use_ = if self.exact() { kept } else { used };
+        let from: Vec<Operand> = from.iter().map(|&x| use_(self.float(x))).collect();
+        let d = self.fresh(RegClass::Float);
+        self.push(m, &[&[made(d)][..], &from].concat());
+        d
+    }
+
+    fn fma(&mut self, [sub, packed, double]: [bool; 3], op: &Op, [a, b, c]: [Value; 3]) -> VReg {
+        let (neg, less) = (self.opposite(op, a), self.opposite(op, c));
+        let (neg, less) = (neg.filter(|_| self.folded(a)), less.filter(|_| self.folded(c)));
+        let m = M::Fma { sub: sub != less.is_some(), neg: neg.is_some(), less: less.is_some(), packed, double };
+        // Of several NaNs the processor takes the first in this form's order, which begins with the second operand.
+        let from = [b, neg.unwrap_or(a), less.unwrap_or(c)];
+        if self.exact() {
+            return self.arithmetic(m, &from);
+        }
+        let from = from.map(|x| used(self.float(x)));
+        let d = self.fresh(RegClass::Float);
+        self.push(m, &[Operand::reg_reuse_def(d, 1), from[0], from[1], from[2]]);
+        d
+    }
+
+    /// `x op y` on vectors. The second operand can come from the pool.
+    fn two(&mut self, op: V, x: Value, y: Value) -> VReg {
+        let a = self.float(x);
+        match self.vector(y).filter(|&y| y != 0 && y != u128::MAX) {
+            Some(y) => self.two_pool(op, a, y),
+            None => {
+                let b = self.float(y);
+                self.make(M::V(op), RegClass::Float, &[a, b])
+            }
+        }
+    }
+
+    fn two_pool(&mut self, op: V, a: VReg, y: u128) -> VReg {
+        let i = self.pool(y);
+        self.make(M::VPool(op, i), RegClass::Float, &[a])
+    }
+
+    /// A value on its way into a lane, at the lowest place of a vector register.
+    fn lane(&mut self, l: Lane, x: Value) -> VReg {
+        if l.bits() >= 32 {
+            return self.float(x);
+        }
+        let r = self.int(x);
+        self.make(M::ToVector(false), RegClass::Float, &[r])
+    }
+
+    fn bits(&mut self, op: Bin, x: Value, y: Value) -> VReg {
+        let (x, y) = if self.vector(x).is_some() { (y, x) } else { (x, y) };
+        let v = match op {
+            Bin::And => {
+                for (x, y) in [(x, y), (y, x)] {
+                    if let Some(not) = self.inverted(y).filter(|_| self.folded(y)) {
+                        return self.two(v::AND_NOT, not, x);
+                    }
+                }
+                v::AND
+            }
+            Bin::Or => v::OR,
+            _ => v::XOR,
+        };
+        self.two(v, x, y)
+    }
+
+    fn vbin(&mut self, op: VBin, l: Lane, x: Value, y: Value) -> VReg {
+        let (i, double) = (l as usize, l == Lane::L64);
+        let float = match op {
+            VBin::FAdd => Some(Fp::Add),
+            VBin::FSub => Some(Fp::Sub),
+            VBin::FMul => Some(Fp::Mul),
+            VBin::FDiv => Some(Fp::Div),
+            _ => None,
+        };
+        if let Some(op) = float {
+            return self.arithmetic(M::F(op, double, true), &[x, y]);
+        }
+        if let VBin::FEq | VBin::FLt | VBin::FLe | VBin::FUn = op {
+            let how = condition(match op {
+                VBin::FEq => Cmp::FEq,
+                VBin::FLt => Cmp::FLt,
+                VBin::FLe => Cmp::FLe,
+                _ => Cmp::FUn,
+            });
+            let (a, b) = (self.float(x), self.float(y));
+            return self.make(M::VImm(v::float(v::FCMP, double), how), RegClass::Float, &[a, b]);
+        }
+        let (op, swaps) = match op {
+            VBin::Add => (v::ADD[i], true),
+            VBin::Sub => (v::SUB[i], false),
+            VBin::Mul => (if l == Lane::L16 { v::MUL16 } else { v::MUL32 }, true),
+            VBin::MulLowS => (v::MUL_LOW_S, true),
+            VBin::MulLowU => (v::MUL_LOW_U, true),
+            VBin::MinS => (v::MIN_S[i], true),
+            VBin::MinU => (v::MIN_U[i], true),
+            VBin::MaxS => (v::MAX_S[i], true),
+            VBin::MaxU => (v::MAX_U[i], true),
+            VBin::Eq => (v::EQ[i], true),
+            VBin::GtS => (v::GT[i], false),
+            VBin::FMin => (v::float(v::FMIN, double), false),
+            _ => (v::float(v::FMAX, double), false),
+        };
+        let (x, y) = if swaps && self.vector(x).is_some() { (y, x) } else { (x, y) };
+        self.two(op, x, y)
+    }
+
+    fn vun(&mut self, op: VUn, l: Lane, x: Value) -> VReg {
+        let (i, double) = (l as usize, l == Lane::L64);
+        if op == VUn::FSqrt {
+            return self.arithmetic(M::FSqrt(double, true), &[x]);
+        }
+        let a = self.float(x);
+        let round = |mode: u8| M::V1Imm(v::ROUND[usize::from(double)], 8 | mode);
+        let m = match op {
+            VUn::Abs => M::V1(v::ABS[i]),
+            VUn::WidenS => M::V1(v::WIDEN_S[i]),
+            VUn::WidenU => M::V1(v::WIDEN_U[i]),
+            VUn::FNearest => round(0),
+            VUn::FFloor => round(1),
+            VUn::FCeil => round(2),
+            VUn::FTrunc => round(3),
+            VUn::SToF => M::V1(v::FROM_INT),
+            VUn::FToS => {
+                // The most negative number for everything that does not fit. If it was too large, all bits change once more.
+                let r = self.make(M::V1(v::TO_INT), RegClass::Float, &[a]);
+                let end = self.pool(lanes(l, 0x4f00_0000));
+                let end = self.make(M::VConst(end), RegClass::Float, &[]);
+                let large = self.make(M::VImm(v::float(v::FCMP, false), 0x1d), RegClass::Float, &[a, end]);
+                let r = self.make(M::V(v::XOR), RegClass::Float, &[r, large]);
+                let nan = M::VImm(v::float(v::FCMP, false), condition(Cmp::FUn));
+                let nan = self.make(nan, RegClass::Float, &[a, a]);
+                return self.make(M::V(v::AND_NOT), RegClass::Float, &[nan, r]);
+            }
+            VUn::FSqrt => unreachable!(),
+        };
+        self.make(m, RegClass::Float, &[a])
+    }
+
+    fn vshift(&mut self, op: VShift, l: Lane, x: Value, n: u8) -> VReg {
+        let a = self.float(x);
+        let signed = op == VShift::ShrS;
+        let shift = match op {
+            VShift::Shl => VShiftOp::Shl,
+            VShift::ShrS if matches!(l, Lane::L16 | Lane::L32) => VShiftOp::Sar,
+            _ => VShiftOp::Shr,
+        };
+        // There is no such shift for bytes, so it takes the wider one and what is left of each byte.
+        let mut r = self.make(M::VShift(shift, l.bits().max(16), n), RegClass::Float, &[a]);
+        if l == Lane::L8 {
+            let left = if op == VShift::Shl { 0xff << n } else { 0xff >> n };
+            r = self.two_pool(v::AND, r, bytes(left));
+        }
+        if signed && shift == VShiftOp::Shr {
+            // Where the sign is now. This copies it to all bits above.
+            let sign = lanes(l, 1 << (l.bits() - 1) >> n);
+            r = self.two_pool(v::XOR, r, sign);
+            r = self.two_pool(v::SUB[l as usize], r, sign);
+        }
+        r
+    }
+
+    fn shuffle(&mut self, from: [u8; 16], x: Value, y: Value) -> VReg {
+        let from = if x == y { from.map(|i| if i < 32 { i % 16 } else { i }) } else { from };
+        let (swap, how) = shuffle::plan(from);
+        let (x, y, from) = if swap { (y, x, from.map(|i| if i < 32 { i ^ 16 } else { i })) } else { (x, y, from) };
+        if how == How::Zero {
+            return self.make(M::FZero, RegClass::Float, &[]);
+        }
+        let a = self.float(x);
+        let part = |start: u8| u128::from_le_bytes(from.map(|i| if i & !15 == start { i % 16 } else { 128 }));
+        let m = match how {
+            How::Zero => unreachable!(),
+            How::Same => return a,
+            How::One(op) => M::V1(op),
+            How::OneImm(op, n) => M::V1Imm(op, n),
+            How::Move(op, n) => M::VShift(op, 128, n),
+            How::Low32 => M::VLow32,
+            How::Bytes => return self.two_pool(v::PICK_BYTES, a, part(0)),
+            How::Two(op) => {
+                let b = self.float(y);
+                return self.make(M::V(op), RegClass::Float, &[a, b]);
+            }
+            How::TwoImm(op, n) => {
+                let b = self.float(y);
+                return self.make(M::VImm(op, n), RegClass::Float, &[a, b]);
+            }
+            How::Back(op, n) => {
+                let b = self.float(y);
+                return self.make(M::VImm(op, n), RegClass::Float, &[b, a]);
+            }
+            How::Any => {
+                let b = self.float(y);
+                let a = self.two_pool(v::PICK_BYTES, a, part(0));
+                let b = self.two_pool(v::PICK_BYTES, b, part(16));
+                return self.make(M::V(v::OR), RegClass::Float, &[a, b]);
+            }
+        };
+        self.make(m, RegClass::Float, &[a])
+    }
+
     /// `Err` if the upper half of the result may not be zero.
     fn cast(&mut self, op: Cast, x: Value, to: Type) -> Result<VReg, VReg> {
         let (from, wide) = (self.ty(x), to == Type::I64);
         Ok(match op {
+            Cast::ZExt if to == Type::V128 => {
+                let (a, alone) = (self.float(x), self.alone(x));
+                match from {
+                    _ if alone => a,
+                    Type::I32 => self.make(M::VLow32, RegClass::Float, &[a]),
+                    _ => self.make(M::V1(v::LOW_HALF), RegClass::Float, &[a]),
+                }
+            }
+            Cast::Trunc if from == Type::V128 => return Err(self.float(x)),
             Cast::ZExt => self.whole(x),
             Cast::SExt if from == Type::I1 => {
                 let a = self.int(x);
@@ -1407,6 +1961,16 @@ impl Lower<'_> {
                 self.make(M::ToInt { wide, double: from == Type::I64 }, RegClass::Int, &[a])
             }
         })
+    }
+}
+
+/// The byte that chooses a floating-point comparison.
+fn condition(op: Cmp) -> u8 {
+    match op {
+        Cmp::FEq => 0,
+        Cmp::FLt => 0x11,
+        Cmp::FLe => 0x12,
+        _ => 3,
     }
 }
 

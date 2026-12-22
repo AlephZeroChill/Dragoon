@@ -81,6 +81,6 @@ pub fn guest(at: Offsets, ram: u64) -> Guest {
             dirty: Some(at.dirty),
             protect: Some(at.protect),
         }],
-        helpers: vec![],
+        ..Default::default()
     }
 }

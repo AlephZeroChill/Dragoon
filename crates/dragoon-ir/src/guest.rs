@@ -98,7 +98,7 @@ pub struct Space {
     /// Byte layout in host memory.
     pub storage: Storage,
     /// Whether fast accesses may start anywhere. Only for [`Storage::Bytes`]. One at the very end reaches up to 7 bytes
-    /// beyond plain memory, and one entry beyond the tables, so the emulator must have something there.
+    /// beyond plain memory, or 15 if it is a vector, and one entry beyond the tables, so the emulator must have something there.
     pub unaligned: bool,
     /// Whether an address may leave the window instead of going round to its other end, by up to [`MARGIN`] bytes. Either host
     /// memory has the same there as at the other end, or no guest does this. Only for an [`open`](Self::open) space with all
@@ -120,14 +120,22 @@ impl Space {
     pub fn piece(&self) -> Option<u64> {
         let last = self.addr.cut(!self.check_mask);
         let whole = last & (last.wrapping_add(1) | self.check_value | !self.offset_mask) == 0;
-        (whole && last <= u32::MAX.into() && last != self.addr.cut(u64::MAX)).then_some(last + 1)
+        (whole && last <= u32::MAX.into() && last != self.addr.cut(u64::MAX)).then(|| last + 1)
     }
 
-    /// Whether every address is plain memory, repeating every `offset_mask + 1` bytes, and accesses may start anywhere. No
-    /// address needs a check then, and an [`Op::Check`](crate::ir::Op::Check) can only be for the tables.
+    /// Whether every address is plain memory, repeating every `offset_mask + 1` bytes, and accesses may start anywhere. That
+    /// is up to 4 GiB, or all 64-bit addresses. No address needs a check then, and an [`Op::Check`](crate::ir::Op::Check) can
+    /// only be for the tables.
     pub fn open(&self) -> bool {
         let last = self.offset_mask;
-        self.unaligned && self.check_mask == 0 && last & last.wrapping_add(1) == 0 && last <= u32::MAX.into()
+        let size = last <= u32::MAX.into() || last == u64::MAX;
+        self.unaligned && self.check_mask == 0 && last & last.wrapping_add(1) == 0 && size
+    }
+
+    /// Whether the guest has the emulator's own addresses: the space is [`open`](Self::open) with all 64-bit ones. An address
+    /// needs no work at all then, and the emulator answers for those that are wrong.
+    pub fn flat(&self) -> bool {
+        self.open() && self.offset_mask == u64::MAX
     }
 
     /// Whether an access may have an address this far from one in the window, wherever that is.
@@ -171,6 +179,19 @@ pub struct Helper {
     pub writes: Vec<Reg>,
 }
 
+/// Which NaN floating-point arithmetic gives.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum NanRule {
+    /// The first operand that is NaN, made quiet, or else the negative default NaN. The factors of a multiply-add count
+    /// before the number that is added. The backend's processor does this by itself, so it costs nothing.
+    #[default]
+    First,
+    /// The first operand that is a signaling NaN, made quiet, or else the first that is a quiet one, or else the positive
+    /// default NaN. The number that is added counts before the factors of a multiply-add. But if it is a quiet NaN and the
+    /// factors are zero and infinity, the result is the default NaN.
+    Signaling,
+}
+
 /// A guest description. One is shared by every region of a guest.
 #[derive(Clone, Default, Debug)]
 pub struct Guest {
@@ -180,6 +201,8 @@ pub struct Guest {
     pub spaces: Vec<Space>,
     /// The helpers.
     pub helpers: Vec<Helper>,
+    /// Which NaN floating-point arithmetic gives.
+    pub nan: NanRule,
 }
 
 impl Guest {

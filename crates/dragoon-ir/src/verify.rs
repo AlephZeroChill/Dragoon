@@ -1,7 +1,7 @@
 //! The rules every region obeys (`docs/ir.md`, "Rules"). Run after building and after every pass.
 
 use crate::cfg::Cfg;
-use crate::guest::{Guest, Reg};
+use crate::guest::{Guest, Reg, Storage};
 use crate::ir::*;
 
 /// Checks `f`, returning the first broken rule.
@@ -20,6 +20,16 @@ struct Verifier<'a> {
     cfg: Cfg,
     /// Where each value is defined: block, and position in it (parameters are at 0).
     def: Vec<Option<(usize, usize)>>,
+}
+
+/// Whether it is neither a condition nor a vector.
+fn number(t: Type) -> bool {
+    matches!(t, Type::I32 | Type::I64)
+}
+
+/// Whether such lanes can be floating-point numbers.
+fn float(l: Lane) -> bool {
+    matches!(l, Lane::L32 | Lane::L64)
 }
 
 macro_rules! check {
@@ -55,7 +65,7 @@ impl<'a> Verifier<'a> {
         let (snap, map) = self.f.snap(s);
         for pc in [Some(snap.pc), snap.next].into_iter().flatten() {
             if let Pc::Value(v) = pc {
-                check!(self.usable(v, b, at)? != Type::I1, "s{}: pc is a condition", s.0);
+                check!(number(self.usable(v, b, at)?), "s{}: pc is no number", s.0);
             }
         }
         check!(map.is_sorted_by(|x, y| x.0 < y.0), "s{}: registers out of order", s.0);
@@ -105,26 +115,30 @@ impl<'a> Verifier<'a> {
         let want = match i.op {
             Op::Param => unreachable!("placement was checked"),
             Op::Const(x) => {
-                check!(i.ty.is_some_and(|t| t.cut(x) == x), "constant does not fit");
+                check!(i.ty.is_some_and(|t| t != Type::V128 && t.cut(x) == x), "constant does not fit");
                 i.ty
             }
             Op::Assumed(a) => {
                 let a = self.f.assumptions.get(a as usize).ok_or("no such assumption")?;
-                check!(i.ty.is_some_and(|t| t.cut(a.value) == a.value), "constant does not fit");
+                check!(i.ty.is_some_and(|t| t != Type::V128 && t.cut(a.value) == a.value), "constant does not fit");
                 i.ty
             }
             Op::Bin(op, x, y) => {
                 check!(ty(x)? == ty(y)?, "operand types differ");
-                check!(ty(x)? != Type::I1 || matches!(op, Bin::And | Bin::Or | Bin::Xor), "arithmetic on conditions");
+                let bits = matches!(op, Bin::And | Bin::Or | Bin::Xor);
+                check!(number(ty(x)?) || bits, "arithmetic on conditions or vectors");
                 Some(ty(x)?)
             }
             Op::Un(_, x) => {
-                check!(ty(x)? != Type::I1, "operand is a condition");
+                check!(number(ty(x)?), "operand is no number");
                 Some(ty(x)?)
             }
             Op::Cast(op, x) => {
                 let (from, to) = (ty(x)?.bits(), i.ty.map_or(0, Type::bits));
                 let ok = match op {
+                    Cast::ZExt if to == 128 => from == 32 || from == 64,
+                    Cast::Trunc if from == 128 => to == 32 || to == 64,
+                    _ if to.max(from) == 128 => false,
                     Cast::ZExt | Cast::SExt => to > from,
                     Cast::Trunc => to != 0 && to < from,
                     Cast::FToF => to != from && to > 1 && from > 1,
@@ -137,12 +151,69 @@ impl<'a> Verifier<'a> {
             }
             Op::Cmp(op, x, y) => {
                 check!(ty(x)? == ty(y)?, "operand types differ");
-                check!(ty(x)? != Type::I1 || matches!(op, Cmp::Eq | Cmp::Ne), "conditions have no order");
+                let equal = ty(x)? == Type::I1 && matches!(op, Cmp::Eq | Cmp::Ne);
+                check!(number(ty(x)?) || equal, "conditions and vectors have no order");
                 Some(Type::I1)
             }
             Op::Fma { a, b, c, .. } => {
-                check!(ty(a)? != Type::I1 && ty(a)? == ty(b)? && ty(a)? == ty(c)?, "operand types differ");
+                check!(number(ty(a)?) && ty(a)? == ty(b)? && ty(a)? == ty(c)?, "operand types differ");
                 if i.ty == Some(Type::I32) { i.ty } else { Some(ty(a)?) }
+            }
+            Op::VBin(op, l, x, y) => {
+                let ok = match op {
+                    VBin::Add | VBin::Sub | VBin::Eq | VBin::GtS => true,
+                    VBin::Mul => matches!(l, Lane::L16 | Lane::L32),
+                    VBin::MulLowS | VBin::MulLowU => l == Lane::L64,
+                    VBin::MinS | VBin::MinU | VBin::MaxS | VBin::MaxU => l != Lane::L64,
+                    _ => float(l),
+                };
+                check!(ok && ty(x)? == Type::V128 && ty(y)? == Type::V128, "bad vector operands");
+                Some(Type::V128)
+            }
+            Op::VUn(op, l, x) => {
+                let ok = match op {
+                    VUn::Abs | VUn::WidenS | VUn::WidenU => l != Lane::L64,
+                    VUn::SToF | VUn::FToS => l == Lane::L32,
+                    _ => float(l),
+                };
+                check!(ok && ty(x)? == Type::V128, "bad vector operand");
+                Some(Type::V128)
+            }
+            Op::VShift(_, l, x, n) => {
+                check!(ty(x)? == Type::V128 && u32::from(n) < l.bits(), "bad vector shift");
+                Some(Type::V128)
+            }
+            Op::VFma { lane, a, b, c, .. } => {
+                let vectors = [ty(a)?, ty(b)?, ty(c)?] == [Type::V128; 3];
+                check!(float(lane) && vectors, "bad vector operands");
+                Some(Type::V128)
+            }
+            Op::Vector(i) => {
+                check!((i as usize) < self.f.vectors.len(), "no such constant");
+                Some(Type::V128)
+            }
+            Op::Splat(l, x) => {
+                check!(ty(x)? == l.ty(), "a lane of another type");
+                Some(Type::V128)
+            }
+            Op::Extract(l, n, x) => {
+                check!(ty(x)? == Type::V128 && u32::from(n) < l.count(), "no such lane");
+                Some(l.ty())
+            }
+            Op::Insert(l, n, x, y) => {
+                check!(ty(x)? == Type::V128 && u32::from(n) < l.count(), "no such lane");
+                check!(ty(y)? == l.ty(), "a lane of another type");
+                Some(Type::V128)
+            }
+            Op::Shuffle(from, x, y) => {
+                let from = self.f.vectors.get(from as usize).ok_or("no such constant")?;
+                check!(from.to_le_bytes().into_iter().all(|i| i < 32 || i == 255), "no such byte");
+                check!(ty(x)? == Type::V128 && ty(y)? == Type::V128, "bad vector operands");
+                Some(Type::V128)
+            }
+            Op::Lookup(x, y) => {
+                check!(ty(x)? == Type::V128 && ty(y)? == Type::V128, "bad vector operands");
+                Some(Type::V128)
             }
             Op::Select(c, x, y) => {
                 check!(ty(c)? == Type::I1 && ty(x)? == ty(y)?, "bad select operands");
@@ -161,7 +232,7 @@ impl<'a> Verifier<'a> {
                 None
             }
             Op::Cas { acc, base, old, new, .. } => {
-                check!(ty(old)? == ty(new)? && !acc.signed, "bad exchange");
+                check!(ty(old)? == ty(new)? && !acc.signed && acc.bytes < 16, "bad exchange");
                 self.access(acc, ty(base)?, Some(ty(new)?), Known::Nothing)?;
                 Some(ty(new)?)
             }
@@ -175,7 +246,7 @@ impl<'a> Verifier<'a> {
                     _ => return Err(format!("{} cannot have this check", s.name)),
                 };
                 let n = i64::from(hi) - i64::from(lo);
-                check!((1..=size as i64).contains(&n) && matches!(align, 1 | 2 | 4 | 8), "bad range");
+                check!((1..=size as i64).contains(&n) && matches!(align, 1 | 2 | 4 | 8 | 16), "bad range");
                 let tables = s.protect.is_some() || s.dirty.is_some();
                 check!(ask != Ask::Tables || tables, "{} has no tables", s.name);
                 check!(!matches!(ask, Ask::Align | Ask::Near) || s.guarded, "{} is not guarded", s.name);
@@ -189,13 +260,13 @@ impl<'a> Verifier<'a> {
                 check!(self.f.snaps.get(exit.0 as usize).is_some_and(|s| s.cycles == 0), "cycles pending");
                 None
             }
-            Op::Tick(_) | Op::Sync { .. } => None,
+            Op::Tick(_) | Op::Sync { .. } | Op::Fence => None,
             Op::Call { helper, args, n, .. } | Op::Compute { helper, args, n } => {
                 let h = self.g.helpers.get(helper.0 as usize).ok_or("no such helper")?;
                 let args = self.f.args.get(args as usize..args as usize + n as usize).ok_or("bad arguments")?;
                 let types = args.iter().map(|&a| ty(a)).collect::<Result<Vec<_>, _>>()?;
                 check!(types == h.params, "wrong arguments for {}", h.name);
-                check!(!types.contains(&Type::I1) && h.ret != Some(Type::I1), "{} uses conditions", h.name);
+                check!(types.into_iter().chain(h.ret).all(number), "{} uses conditions or vectors", h.name);
                 let computes = !matches!(i.op, Op::Compute { .. }) || h.writes.is_empty() && h.ret.is_some();
                 check!(computes, "{} does more than compute", h.name);
                 h.ret
@@ -210,7 +281,12 @@ impl<'a> Verifier<'a> {
         check!(addr == s.addr, "wrong address type for {}", s.name);
         check!(!s.guarded || s.guardable(), "{} cannot be guarded", s.name);
         check!(known != Known::Marked || s.guarded, "{} is not guarded", s.name);
-        check!(matches!(acc.bytes, 1 | 2 | 4 | 8), "bad access size");
+        let tables = s.margin || s.dirty.is_some() || s.protect.is_some();
+        check!(!s.flat() || s.addr == Type::I64 && !tables, "{} cannot be flat", s.name);
+        check!(matches!(acc.bytes, 1 | 2 | 4 | 8 | 16), "bad access size");
+        let vector = acc.bytes == 16;
+        check!(vector == (value == Some(Type::V128)), "only vectors have 16 bytes, and always");
+        check!(!vector || !acc.big && !acc.signed && s.storage == Storage::Bytes, "bad vector access");
         check!(value.is_some_and(|t| t != Type::I1 && t.bits() >= u32::from(acc.bytes) * 8), "value too narrow");
         Ok(())
     }

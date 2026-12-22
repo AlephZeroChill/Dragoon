@@ -26,7 +26,7 @@ fn guest() -> Guest {
     let helper =
         |name: &str, writes| Helper { name: name.into(), params: vec![Type::I32], ret: Some(Type::I32), writes };
     let helpers = vec![helper("ask", vec![Reg(1)]), helper("half", vec![])];
-    Guest { regs: (0..8).map(reg).collect(), spaces: vec![ram], helpers }
+    Guest { regs: (0..8).map(reg).collect(), spaces: vec![ram], helpers, ..Default::default() }
 }
 
 /// `do { r4 += r5; r5 = r3[4]; r3 += 1 } while (r3 != r6)`, three instructions and a branch.
@@ -141,7 +141,7 @@ fn a_region_runs_from_the_entry_for_the_pc() {
     let f = two(&g);
     for (pc, r4, cycles) in [(0x8000_1000, 16, 2), (0x8000_1004, 11, 1)] {
         let regs = vec![0, 0, 0, 0, 10, 5, 0, 0];
-        let mut m = Machine { regs, pc, next: None, cycles: 0, deadline: 100, spaces: vec![] };
+        let mut m = Machine { regs, pc, next: None, cycles: 0, deadline: 100, ..Default::default() };
         assert_eq!(run(&g, &f, &mut m, &mut Nobody), Exit::Left(Leave::Jump));
         assert_eq!((m.pc, m.regs[4], m.cycles), (0x8000_1008, r4, cycles));
     }

@@ -8,8 +8,9 @@
 //! that never return made it mispredict two or three returns per exit, which cost more than everything else here.
 
 use crate::asm::*;
-use dragoon_ir::Type;
-use dragoon_ir::ir::{Access, Leave};
+use dragoon_ir::guest::NanRule;
+use dragoon_ir::ir::{Access, Lane, Leave, VBin, VUn};
+use dragoon_ir::{Type, sem};
 use dragoon_runtime::{Entry, Exit, Memory, NO_NEXT, Setup, Why};
 use std::mem::{MaybeUninit, offset_of};
 use std::sync::Arc;
@@ -100,12 +101,16 @@ pub(crate) struct Cold {
     pub resume: u32,
 }
 
+/// Added to a register's number in [`Tables::map`] if only its lower 32 or 64 bits are there.
+pub(crate) const EXTENDED: [u16; 2] = [1 << 14, 2 << 14];
+
 /// Everything a region's exits need.
 #[derive(Debug)]
 pub(crate) struct Tables {
     pub setup: Arc<Setup>,
     pub cold: Vec<Cold>,
-    /// Guest registers and where they are.
+    /// Guest registers and where they are. If only the lower part of a vector register is there, the rest of it is zero, and
+    /// [`EXTENDED`] says how much.
     pub map: Vec<(u16, Place)>,
     pub constants: Vec<u64>,
     /// Where the region starts.
@@ -131,8 +136,8 @@ impl Tables {
 #[repr(C)]
 struct Frame {
     int: [u64; 16],
-    float: [u64; 16],
-    /// Leaves the stack aligned.
+    float: [u128; 16],
+    /// Leaves the stack aligned. For [`correct`], this is where to go on.
     _pad: u64,
     /// Which exit it is. The exit has pushed this.
     exit: usize,
@@ -144,14 +149,25 @@ impl Frame {
     unsafe fn get(&self, t: &Tables, Place(p): Place) -> u64 {
         match p {
             0..16 => self.int[p as usize],
-            16..32 => self.float[p as usize - 16],
+            16..32 => self.float[p as usize - 16] as u64,
             Place::CONST.. => t.constants[(p & !Place::CONST) as usize],
             _ => unsafe { *(&raw const *self).add(1).cast::<u64>().add(p as usize - 32) },
         }
     }
 
+    /// The same for a vector.
+    unsafe fn get_wide(&self, t: &Tables, place: Place) -> u128 {
+        let Place(p) = place;
+        if let 16..32 = p {
+            return self.float[p as usize - 16];
+        }
+        // The upper half is in the next slot, or the next constant.
+        let [low, high] = [place, Place(p + 1)].map(|p| u128::from(unsafe { self.get(t, p) }));
+        high << 64 | low
+    }
+
     fn set(&mut self, Place(p): Place, x: u64) {
-        if p < 16 { self.int[p as usize] = x } else { self.float[p as usize - 16] = x }
+        if p < 16 { self.int[p as usize] = x } else { self.float[p as usize - 16] = x.into() }
     }
 }
 
@@ -166,9 +182,17 @@ unsafe extern "C" fn slow(frame: *mut Frame) -> usize {
     let get = |p| unsafe { f.get(t, p) };
 
     for &(r, p) in &t.map[c.map as usize..][..c.n as usize] {
-        let d = &guest.regs[r as usize];
+        let (d, part) = (&guest.regs[r as usize % EXTENDED[0] as usize], r / EXTENDED[0]);
         let (to, x) = (at(d.offset as i32), get(p));
         match d.ty {
+            Type::V128 => {
+                let x = match part {
+                    0 => unsafe { f.get_wide(t, p) },
+                    1 => (x as u32).into(),
+                    _ => x.into(),
+                };
+                unsafe { to.cast::<u128>().write_unaligned(x) };
+            }
             Type::I64 => unsafe { *to.cast() = x },
             Type::I32 => unsafe { *to.cast() = x as u32 },
             Type::I1 => unsafe { *to = x as u8 },
@@ -235,6 +259,89 @@ unsafe extern "C" fn slow(frame: *mut Frame) -> usize {
     }
 }
 
+/// An instruction whose result is NaN, but perhaps not the one that the guest's rule says.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Nan {
+    pub op: NanOp,
+    pub double: bool,
+    /// Whether it works on all lanes. Otherwise the others stay.
+    pub packed: bool,
+    pub to: u8,
+    pub from: [u8; 3],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum NanOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    /// Of the first operand.
+    Sqrt,
+    /// With the opposite of the first operand if `neg`, and of the third if `less`. The instruction makes up for the latter by
+    /// adding instead of subtracting, or the other way: `sub` is what it does.
+    Fma {
+        sub: bool,
+        neg: bool,
+        less: bool,
+    },
+}
+
+impl Nan {
+    /// As the one number that fits into an instruction. It is never negative.
+    pub fn code(self) -> i32 {
+        let op = match self.op {
+            NanOp::Add => 0,
+            NanOp::Sub => 1,
+            NanOp::Mul => 2,
+            NanOp::Div => 3,
+            NanOp::Sqrt => 4,
+            NanOp::Fma { sub, neg, less } => 8 | i32::from(sub) | i32::from(neg) << 1 | i32::from(less) << 2,
+        };
+        let regs = [self.to, self.from[0], self.from[1], self.from[2]].into_iter();
+        let regs = regs.fold(0, |x, r| x << 4 | i32::from(r));
+        regs << 6 | op << 2 | i32::from(self.double) << 1 | i32::from(self.packed)
+    }
+
+    fn new(code: i32) -> Self {
+        let reg = |i: u32| (code >> (6 + 4 * i) & 15) as u8;
+        let op = match code >> 2 & 15 {
+            0 => NanOp::Add,
+            1 => NanOp::Sub,
+            2 => NanOp::Mul,
+            3 => NanOp::Div,
+            4 => NanOp::Sqrt,
+            x => NanOp::Fma { sub: x & 1 != 0, neg: x & 2 != 0, less: x & 4 != 0 },
+        };
+        Self { op, double: code & 2 != 0, packed: code & 1 != 0, to: reg(3), from: [reg(2), reg(1), reg(0)] }
+    }
+
+    /// The correct result.
+    fn result(self, now: u128, [a, b, c]: [u128; 3]) -> u128 {
+        let (lane, rule) = (if self.double { Lane::L64 } else { Lane::L32 }, NanRule::Signaling);
+        let sign = 1u64 << (lane.bits() - 1);
+        let flip = |x, yes| if yes { sem::join(lane, sem::lanes(lane, x).map(|x| x ^ sign)) } else { x };
+        let all = match self.op {
+            NanOp::Add => sem::vbin(rule, VBin::FAdd, lane, a, b),
+            NanOp::Sub => sem::vbin(rule, VBin::FSub, lane, a, b),
+            NanOp::Mul => sem::vbin(rule, VBin::FMul, lane, a, b),
+            NanOp::Div => sem::vbin(rule, VBin::FDiv, lane, a, b),
+            NanOp::Sqrt => sem::vun(rule, VUn::FSqrt, lane, a),
+            NanOp::Fma { sub, neg, less } => sem::vfma(rule, lane, sub != less, flip(a, neg), b, flip(c, less)),
+        };
+        let one = u128::MAX >> (128 - lane.bits());
+        if self.packed { all } else { now & !one | all & one }
+    }
+}
+
+/// Does what the stub for NaN is for.
+unsafe extern "C" fn correct(frame: *mut Frame) {
+    let f = unsafe { &mut *frame };
+    let nan = Nan::new(f.exit as i32);
+    let to = nan.to as usize;
+    f.float[to] = nan.result(f.float[to], nan.from.map(|r| f.float[r as usize]));
+}
+
 /// Makes the jump whose distance is at `at` go to `to`. For [`Jump`](dragoon_runtime::Jump).
 ///
 /// Other threads run it meanwhile. They see the old or the new distance, but nothing in between, because all of it is in
@@ -258,6 +365,8 @@ pub(crate) struct Stubs {
     /// The first two numbers on the stack multiplied, plus the third, rounded once to single precision. Gives the result in
     /// [`TEMP`] and keeps all other registers but [`FTEMP`].
     pub fma: usize,
+    /// Corrects a result that is NaN. A [`Nan`] is on the stack, and gone afterwards. Keeps all other registers.
+    pub nan: usize,
 }
 
 /// The way in, and the stubs.
@@ -282,18 +391,18 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
     // The exit's number is already there.
     let frame = |offset: usize| Mem { base: RSP, index: None, disp: offset as i32 };
     let int = |r: u8| frame(offset_of!(Frame, int) + r as usize * 8);
-    let float = |r: u8| frame(offset_of!(Frame, float) + r as usize * 8);
+    let float = |r: u8| frame(offset_of!(Frame, float) + r as usize * 16);
     let size = offset_of!(Frame, exit) as i32;
     a.alu_imm(Alu::Sub, true, Rm::R(RSP), size);
     (0..16).filter(|&r| r != RSP).for_each(|r| a.store(8, int(r), r));
-    (0..FTEMP).for_each(|r| a.fstore(true, float(r), r));
+    (0..FTEMP).for_each(|r| a.v_store(float(r), r));
     a.mov(true, RDI, RSP);
     a.imm(RAX, slow as *const () as u64);
     a.call_rm(Rm::R(RAX));
     a.test(true, RAX, RAX);
     let leave = a.jcc(Cc::E);
     a.mov(true, TEMP, RAX);
-    (0..FTEMP).for_each(|r| a.fload(true, r, float(r)));
+    (0..FTEMP).for_each(|r| a.v_load(r, Rm::M(float(r))));
     (0..16).filter(|&r| r != RSP && r != TEMP).for_each(|r| a.load(true, r, int(r)));
     a.lea(true, RSP, frame(size as usize + 8));
     a.jmp_rm(Rm::R(TEMP));
@@ -350,7 +459,7 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
     a.alu_imm(Alu::Xor, false, Rm::R(RAX), 0x3f);
     a.store(4, stack(4), RAX);
     a.mxcsr(false, stack(4));
-    a.fma(false, true, FTEMP, 0, Rm::M(stack(48)));
+    a.fma([false; 3], true, FTEMP, 0, Rm::M(stack(48)));
     a.mxcsr(true, stack(4));
     a.mxcsr(false, stack(0));
     a.load(false, RAX, stack(4));
@@ -366,10 +475,26 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
     a.pop(RAX);
     a.ret();
 
+    a.code.resize(a.code.len().next_multiple_of(32), 0xcc);
+    let nan = a.here();
+    // What the instruction was is there already, and then where to go on.
+    a.alu_imm(Alu::Sub, true, Rm::R(RSP), size - 8);
+    let changed = [RAX, RCX, RDX, RSI, RDI, R8, R9, R10, TEMP];
+    changed.iter().for_each(|&r| a.store(8, int(r), r));
+    (0..16).for_each(|r| a.v_store(float(r), r));
+    a.mov(true, RDI, RSP);
+    a.imm(RAX, correct as *const () as u64);
+    a.call_rm(Rm::R(RAX));
+    (0..16).for_each(|r| a.v_load(r, Rm::M(float(r))));
+    changed.iter().for_each(|&r| a.load(true, r, int(r)));
+    a.alu_imm(Alu::Add, true, Rm::R(RSP), size - 8);
+    a.ret_pop();
+
     let at = memory.add(&a.code);
     // What the code above does with its arguments is what `Entry` says.
     let entry = unsafe {
         std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut u8, usize, *mut MaybeUninit<Exit>) -> usize>(at)
     };
-    (Entry(entry), Stubs { leave: at as usize + stub, cut: at as usize + cut, fma: at as usize + fma })
+    let [leave, cut, fma, nan] = [stub, cut, fma, nan].map(|x| at as usize + x);
+    (Entry(entry), Stubs { leave, cut, fma, nan })
 }

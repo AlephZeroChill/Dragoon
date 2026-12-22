@@ -13,6 +13,7 @@ mod asm;
 mod emit;
 mod exits;
 mod lower;
+mod shuffle;
 
 use dragoon_ir::guest::Space;
 use dragoon_ir::{Function, Type};
@@ -57,6 +58,8 @@ impl Compiler {
         assert!(guarded.all(|(i, s)| i == 0 && s.guardable()), "only the first memory space can be guarded, if it can");
         let set = |class, regs: &[u8]| regs.iter().fold(PRegSet::empty(), |s, &r| s.with(PReg::new(r.into(), class)));
         let none = PRegSet::empty();
+        // Nothing needs the address of the first memory space if the guest has the emulator's addresses.
+        let ram: &[u8] = if matches!(&setup.guest.spaces[..], [s] if s.flat()) { &[exits::RAM] } else { &[] };
         let env = MachineEnv {
             // The first ones make for shorter code.
             preferred_regs_by_class: [
@@ -65,7 +68,7 @@ impl Compiler {
                 none,
             ],
             non_preferred_regs_by_class: [
-                set(RegClass::Int, &[8, 9, 10, 12, 13, 14]),
+                set(RegClass::Int, &[&[8, 9, 10, 12, 13, 14], ram].concat()),
                 set(RegClass::Float, &[8, 9, 10, 11, 12, 13, 14]),
                 none,
             ],

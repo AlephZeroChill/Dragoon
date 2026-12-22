@@ -66,6 +66,19 @@ impl Text<'_> {
             Op::Fma { sub, a, b, c } => {
                 format!("{} v{}, v{}, v{}", if sub { "fms" } else { "fma" }, a.0, b.0, c.0)
             }
+            Op::VBin(o, l, a, b) => format!("{}.{} v{}, v{}", lower(o), l.bits(), a.0, b.0),
+            Op::VUn(o, l, a) => format!("{}.{} v{}", lower(o), l.bits(), a.0),
+            Op::VShift(o, l, a, n) => format!("{}.{} v{}, {n}", lower(o), l.bits(), a.0),
+            Op::VFma { lane, sub, a, b, c } => {
+                format!("{}.{} v{}, v{}, v{}", if sub { "fms" } else { "fma" }, lane.bits(), a.0, b.0, c.0)
+            }
+            Op::Vector(i) => format!("vector {:#x}", f.vectors[i as usize]),
+            Op::Splat(l, a) => format!("splat.{} v{}", l.bits(), a.0),
+            Op::Extract(l, i, a) => format!("extract.{} v{}[{i}]", l.bits(), a.0),
+            Op::Insert(l, i, a, b) => format!("insert.{} v{}[{i}], v{}", l.bits(), a.0, b.0),
+            Op::Shuffle(from, a, b) => format!("shuffle v{}, v{}, {:#x}", a.0, b.0, f.vectors[from as usize]),
+            Op::Lookup(a, b) => format!("lookup v{}, v{}", a.0, b.0),
+            Op::Fence => "fence".into(),
             Op::Select(c, a, b) => format!("select v{}, v{}, v{}", c.0, a.0, b.0),
             Op::Get(r) => format!("get {}", reg(r)),
             Op::Load { acc, base, offset, known, .. } => self.access("load", acc, base, offset) + self.known(known),

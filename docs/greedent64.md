@@ -10,18 +10,18 @@ everything the thread does, not only the guest's CPU.
 
 | | Own JIT | Dragoon |
 | --- | --- | --- |
-| **Smash Remix:** mean | 2.13 (2.09 to 2.20) | **0.98** (0.98 to 1.01) |
-| 99% of the frames are below | 10.8 | 3.0 |
-| Frames over 4 ms | 463 | 8 |
-| **Super Smash Bros.:** mean | 2.92 (2.90 to 2.93) | **1.69** (1.69 to 1.69) |
-| 99% of the frames are below | 11.7 | 4.1 |
-| Frames over 4 ms | 552 | 38 |
+| **Smash Remix:** mean | 1.92 (1.88 to 1.93) | **0.92** (0.90 to 0.93) |
+| 99% of the frames are below | 9.8 | 2.9 |
+| Frames over 4 ms | 365 | 6 |
+| **Super Smash Bros.:** mean | 2.68 (2.67 to 2.78) | **1.58** (1.58 to 1.61) |
+| 99% of the frames are below | 10.9 | 4.0 |
+| Frames over 4 ms | 485 | 27 |
 | **Smash Remix with rollback:** a repeated frame | 0.145 | 0.110 |
 
 Three runs each, taking turns, on a modern x86-64 CPU. Ranges are over the runs. For single frames, the median of
-the three counts.
+the three counts. The last row is from an earlier version.
 
-- **The worst frame is about the same with both,** 60 to 64 ms in Smash Remix. There Greedent64 compiles code for its RSP,
+- **The worst frame is about the same with both,** about 57 ms in Smash Remix. There Greedent64 compiles code for its RSP,
   which Dragoon does not touch.
 - **Compiling is limited to 1 ms per frame.** What does not fit is interpreted until the next frame. Without the limit one
   frame compiled for 18 ms.
@@ -36,7 +36,7 @@ rollback and netplay need. Three things check that:
 
 - **Lockstep** undoes every run of compiled code, memory included, runs it again one instruction at a time, and compares
   registers, memory, cycles and whether an event comes now. A mode for tests also leaves regions early and throws them
-  away at random. No difference in 1.9 billion instructions of the two games.
+  away at random. No difference in 2.9 billion instructions of the two games.
 - **Hashes of the whole state** every few frames, with different settings for when to compile. They must equal those of a
   run that compiles nothing. This also covers what lockstep cannot run twice, such as devices.
 - **ROMs that test hardware.** 97 of 98 small ones show the same picture with Greedent64's interpreter, its own JIT and

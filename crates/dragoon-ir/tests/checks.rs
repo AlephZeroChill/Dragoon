@@ -56,6 +56,7 @@ fn guest(guarded: bool) -> Guest {
         regs: (0..12).map(reg).collect(),
         spaces: vec![space(0, Type::I32), space(1, Type::I64), space(2, Type::I32)],
         helpers: vec![Helper { name: "h".into(), params: vec![], ret: None, writes: vec![Reg(1), Reg(4)] }],
+        ..Default::default()
     }
 }
 
@@ -309,6 +310,7 @@ fn machine(rng: &mut Rng) -> Machine {
             bytes: (0..SIZE[i] + spare * 8).map(|_| rng.below(256) as u8).collect(),
             dirty: vec![0; ((SIZE[i] >> dirty) + spare) as usize],
             protect: (0..(SIZE[i] >> protect) + spare).map(|_| rng.one_in(12).into()).collect(),
+            ..Default::default()
         };
         if i == OPEN {
             m.protect[15] = 1;
@@ -316,7 +318,7 @@ fn machine(rng: &mut Rng) -> Machine {
         m
     });
     let spaces = spaces.collect();
-    Machine { regs, pc: 0, next: None, cycles: 0, deadline: 1 << 40, spaces }
+    Machine { regs, pc: 0, next: None, cycles: 0, deadline: 1 << 40, spaces, ..Default::default() }
 }
 
 #[test]
