@@ -6,6 +6,7 @@ use dragoon_ir::ir::{Cmp, Leave, Type};
 use dragoon_ir::{Builder, Function, Guest, Shape};
 use dragoon_runtime::{Arena, Backend, Exit, Layout, Linker, Memory, Region};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 use std::fs::File;
@@ -130,6 +131,8 @@ pub(crate) struct Shared {
     linker: Linker,
     /// Regions that are out of use. Some thread may still be in them, so they stay until none is in any.
     old: Vec<Arc<Compiled>>,
+    /// Where the machine code of each region starts, how many bytes it has, and the region's first pc. Those out of use stay.
+    code: BTreeMap<usize, (usize, u64)>,
     /// Memory without room for more.
     full: Vec<Memory>,
     /// How often the context was wrong at an instruction.
@@ -145,14 +148,15 @@ impl Shared {
             pages: Map::default(),
             linker: Linker::default(),
             old: vec![],
+            code: BTreeMap::new(),
             full: vec![],
             changes: Map::default(),
         }
     }
 
     pub(crate) fn whose(&self, code: usize) -> Option<u64> {
-        let has = |c: &&Arc<Compiled>| (c.region.address..c.region.address + c.region.cost.bytes).contains(&code);
-        self.regions.values().chain(&self.old).find(has).map(|c| c.region.entries[0].0)
+        let (start, &(bytes, pc)) = self.code.range(..=code).next_back()?;
+        (code - start < bytes).then_some(pc)
     }
 
     /// The regions with code from `first` to `last`, both included.
@@ -354,6 +358,7 @@ impl Inner {
             return false;
         }
         let new = Arc::new(new);
+        shared.code.insert(new.region.address, (new.region.cost.bytes, new.region.entries[0].0));
         unsafe { shared.linker.add(&new.region) };
         for page in new.source.pages() {
             shared.pages.entry(page).or_default().push(new.clone());

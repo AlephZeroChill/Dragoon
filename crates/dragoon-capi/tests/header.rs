@@ -274,7 +274,14 @@ fn a_program_runs() {
         (s.pc, s.deadline) = (0x2_0000, 1000);
         assert_eq!(dragoon_run(e, p).kind, 2);
 
-        assert_eq!(dragoon_whose(e, *s.table.add(0x1000 / 4) as *const c_void), 0x1000);
+        // Each region's own code, also inside of it, but nothing around.
+        let all = regions(e);
+        assert!(all.len() > 1);
+        for &pc in &all {
+            let code = *s.table.add(pc as usize / 4) as *const c_void;
+            assert_eq!([0, 1].map(|n| dragoon_whose(e, code.byte_add(n))), [pc; 2]);
+        }
+        assert_eq!(dragoon_whose(e, std::ptr::null()), u64::MAX);
         assert_eq!(dragoon_whose(e, p.cast()), u64::MAX);
         assert_eq!(dragoon_check(e, 0x1000, 4), 0);
         put(0x1000, &[0x3860_0006]);

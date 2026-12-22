@@ -564,6 +564,8 @@ BUGS = [
     ("capi: Arm step kinds mixed up", "capi/arm64", "Step::System(number) => (1,", "Step::System(number) => (2,"),
     ("capi: Arm registers mixed up", "capi/arm64", "exclusive: r.exclusive,", "exclusive: r.value,"),
     ("x64: writing a condition loses the way to the next region", "x64/emit", "a.fload(false, FTEMP, slot(from));\n                    a.v_imm(v::EXTRACT[0], FTEMP, 0, Rm::M(to), 0);", "a.load(false, TEMP, slot(from));\n                    a.store(1, to, TEMP);"),
+    ("engine: code belongs to the region before it, among others", "engine/regions", "(code - start < bytes).then_some(pc)", "{ let _ = (start, bytes); Some(pc) }"),
+    ("engine: code belongs to the first region, among others", "engine/regions", "self.code.range(..=code).next_back()?", "self.code.range(..=code).next()?"),
     ("merged checks longer than memory", "ir/checks", "span.min(s.piece().unwrap() as i64)", "span"),
 ]
 
