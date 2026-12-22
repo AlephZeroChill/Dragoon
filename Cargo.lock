@@ -177,6 +177,7 @@ dependencies = [
 name = "dragoon-capi"
 version = "0.0.0"
 dependencies = [
+ "dragoon-arm64",
  "dragoon-engine",
  "dragoon-ir",
  "dragoon-ppc",

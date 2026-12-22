@@ -3,8 +3,10 @@
 // It takes raw pointers from C.
 #![allow(unsafe_code)]
 
+mod arm64;
 mod ppc;
 
+pub use arm64::*;
 use dragoon_engine::{Config, Decoder, Engine, Event, Fetch, Hook, Replacement};
 use dragoon_ir::Shape;
 use dragoon_runtime::{Direct, Exit, Handlers, Layout, Links, Loaded};
@@ -79,27 +81,33 @@ pub struct Stats {
     pub waiting: u64,
 }
 
-type Slow = (
-    unsafe extern "C" fn(*mut u8, *const Exit, u64) -> Loaded,
-    unsafe extern "C" fn(*mut u8, *const Exit, u64, u64) -> u64,
-);
+/// `dragoon_compute`.
+pub type Compute = unsafe extern "C" fn(*mut u8, *const Exit, u64, u64, u64, u64) -> u64;
 
-/// An engine for code with 32-bit addresses on this machine.
-fn x64(decoder: Box<dyn Decoder>, options: &Options, (load, store): Slow, helpers: Vec<Compute>) -> *mut Engine {
+unsafe extern "C" fn no_load(_: *mut u8, _: *const Exit, _: u64) -> Loaded {
+    unreachable!("every address is plain memory")
+}
+
+unsafe extern "C" fn no_store(_: *mut u8, _: *const Exit, _: u64, _: u64) -> u64 {
+    unreachable!("every address is plain memory")
+}
+
+/// An engine on this machine, for a guest whose addresses are all plain memory. Its code is in the 4 GiB from `start` on.
+fn x64(decoder: Box<dyn Decoder>, options: &Options, start: u64, helpers: Vec<Compute>) -> *mut Engine {
     let at = options.layout;
     let layout = Layout {
         cycles: at.cycles,
         deadline: at.deadline,
         pc: at.pc,
         next: at.next,
-        bases: vec![at.memory],
+        bases: decoder.guest().spaces.iter().filter(|s| !s.flat()).map(|_| at.memory).collect(),
         stop: Some(at.stop),
-        links: Some(Links::Direct(Direct { table: at.table, start: 0, count: 1 << 30, shift: 2 })),
+        links: Some(Links::Direct(Direct { table: at.table, start, count: 1 << 30, shift: 2 })),
         patch: true,
     };
     let config = Config {
         layout,
-        handlers: Handlers { load, store, helpers },
+        handlers: Handlers { load: no_load, store: no_store, helpers },
         fetch: (options.fetch, options.user),
         shape: Shape::BEST,
         polls: None,
@@ -180,9 +188,15 @@ pub extern "C" fn dragoon_check(engine: &Engine, start: u64, bytes: u64) -> u64 
 /// # Safety
 /// `pcs` must have `count` numbers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dragoon_precompile(engine: &Engine, pcs: *const u64, count: usize, context: &[u32; 8]) {
+pub unsafe extern "C" fn dragoon_precompile(
+    engine: &Engine,
+    pcs: *const u64,
+    count: usize,
+    context: Option<&[u32; 8]>,
+) {
     if count > 0 {
-        engine.precompile(unsafe { std::slice::from_raw_parts(pcs, count) }.iter().copied(), *context);
+        let pcs = unsafe { std::slice::from_raw_parts(pcs, count) };
+        engine.precompile(pcs.iter().copied(), context.copied().unwrap_or_default());
     }
 }
 

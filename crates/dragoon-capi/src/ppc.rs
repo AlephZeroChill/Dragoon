@@ -1,9 +1,8 @@
-use crate::{Options, x64};
+use crate::{Compute, Options, x64};
 use dragoon_engine::{Context, Decoder, Engine};
 use dragoon_ir::guest::{Space, Storage};
 use dragoon_ir::{Function, Guest, Shape, Type};
 use dragoon_ppc::Offsets;
-use dragoon_runtime::{Exit, Loaded};
 
 /// 32-bit PowerPC code with paired singles, for the engine.
 struct Decode {
@@ -61,17 +60,6 @@ pub struct Registers {
     pub reserved: u32,
 }
 
-/// `dragoon_compute`.
-pub type Compute = unsafe extern "C" fn(*mut u8, *const Exit, u64, u64, u64, u64) -> u64;
-
-unsafe extern "C" fn no_load(_: *mut u8, _: *const Exit, _: u64) -> Loaded {
-    unreachable!("every address is plain memory")
-}
-
-unsafe extern "C" fn no_store(_: *mut u8, _: *const Exit, _: u64, _: u64) -> u64 {
-    unreachable!("every address is plain memory")
-}
-
 /// An engine for PowerPC code.
 ///
 /// # Safety
@@ -86,7 +74,7 @@ pub unsafe extern "C" fn dragoon_ppc_new(
     let Registers { gpr, fpr, cr, lr, ctr, ca, gqr, reserve, reserved } = *r;
     let at = Offsets { gpr, fpr, cr, lr, ctr, ca, gqr, reserve, reserved };
     let decode = Decode { at, margin: options.margin };
-    x64(Box::new(decode), options, (no_load, no_store), estimates.to_vec())
+    x64(Box::new(decode), options, 0, estimates.to_vec())
 }
 
 /// A field of the condition register as four bits.

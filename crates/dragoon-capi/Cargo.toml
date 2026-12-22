@@ -11,6 +11,7 @@ publish.workspace = true
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+dragoon-arm64 = { path = "../dragoon-arm64" }
 dragoon-engine = { path = "../dragoon-engine" }
 dragoon-ir = { path = "../dragoon-ir" }
 dragoon-ppc = { path = "../dragoon-ppc" }

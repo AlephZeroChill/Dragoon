@@ -5,7 +5,7 @@
 mod machine;
 mod words;
 
-use dragoon_arm64::{HELPERS, INTERPRET, NOTHING, Step};
+use dragoon_arm64::{HELPERS, Host, INTERPRET, Memory, NOTHING, Step};
 use dragoon_ir::Shape;
 use dragoon_ir::hash::Map;
 use dragoon_ir::ir::{Leave, Term};
@@ -165,4 +165,59 @@ fn unknown_instructions() {
     }
     assert!(wrong.is_empty(), "not left to the emulator: {wrong:08x?}");
     assert!(known > 100_000 && unknown > 20_000, "{known} and {unknown}");
+}
+
+/// The interpreter in the process's own memory: accesses of all sizes anywhere, and several threads that count in the same
+/// place with exclusive pairs and single registers.
+#[test]
+fn memory_of_the_process() {
+    #[repr(align(64))]
+    struct Line {
+        bytes: [u8; 64],
+    }
+    let host = unsafe { Host::new() };
+    let mut line = Line { bytes: std::array::from_fn(|i| i as u8) };
+    let start = (&raw mut line.bytes) as u64;
+    for bytes in [1u32, 2, 4, 8, 16] {
+        for at in 0..32 {
+            let (value, old) =
+                (0x1122_3344_5566_7788_99aa_bbcc_ddee_ff01 >> (128 - bytes * 8), host.load(start + at, bytes));
+            let want = (0..bytes).fold(0, |x, i| x | u128::from(at as u8 + i as u8) << (i * 8));
+            assert_eq!(old, want);
+            host.store(start + at, bytes, value);
+            assert_eq!(host.load(start + at, bytes), value);
+            assert_eq!(
+                [at.wrapping_sub(1) & 63, at + u64::from(bytes)].map(|i| host.load(start + i, 1) as u64),
+                [at.wrapping_sub(1) & 63, at + u64::from(bytes)]
+            );
+            host.store(start + at, bytes, old);
+        }
+    }
+
+    const EACH: u64 = 20_000;
+    for (load, store, sizes) in
+        [(0xc87f_8803u32, 0xc825_8803u32, 2), (0xc85f_fc03, 0xc805_fc03, 1), (0x885f_fc03, 0x8805_fc03, 1)]
+    {
+        // ldaxp x3,x2,[x0], stlxp w5,x3,x2,[x0], and the same for x3 or w3 alone.
+        host.store(start, 16, 0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut s = state(start);
+                    for _ in 0..EACH {
+                        s.x[5] = 1;
+                        while s.x[5] != 0 {
+                            assert_eq!(s.step(&host, load), Step::Done);
+                            // Both halves always change together.
+                            assert_eq!(s.x[2], if sizes == 2 { s.x[3] * 3 } else { start });
+                            (s.x[3], s.x[2]) = (s.x[3] + 1, if sizes == 2 { s.x[2] + 3 } else { start });
+                            assert_eq!(s.step(&host, store), Step::Done);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(host.load(start, 8) as u64, 4 * EACH);
+        assert_eq!(host.load(start + 8, 8) as u64, if sizes == 2 { 12 * EACH } else { 0 });
+    }
 }

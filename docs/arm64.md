@@ -28,7 +28,7 @@ written by hand may not. `exact` turns this off, and then the flags are right wh
 ## What is left to the emulator
 
 Everything that the decoder does not know ends the region, and the emulator runs that one instruction, for example with
-`dragoon_arm64::step`:
+`dragoon_arm64::step`, or `dragoon_arm64_interpret` from C:
 
 - System calls, breakpoints, instructions for the caches, and the clock.
 - Moves of the flags from and to a register, and exclusive pairs.
@@ -48,13 +48,17 @@ exclusive store succeeds if memory still has the value that the load found, even
 - **Random programs** run in the evaluator, compiled and in the interpreter: 20,000 in every test run, and 12 million
   once. They call, return, loop, jump to computed addresses, and are stopped at any point.
 - **Numbers from elsewhere** for what the decoder and the interpreter share: checksums, half precision and estimates.
-- **33 deliberate bugs,** which the tests all find.
+- **Four threads that count in the same place** with exclusives of one register and of two.
+- **All 46 operations on two or three floating-point numbers,** in both precisions, with every pair of 26 unusual ones.
+- **39 deliberate bugs,** which the tests all find.
 
 What they found, besides plain mistakes:
 
 - **`ret x22` in a function that was compiled into its caller** went back to the caller. Only a return through `x30` does.
   Random programs did not find that until they jumped to addresses on purpose.
 - **A multiply-add with two NaN factors** gave the sign of the wrong one.
+- **An exclusive pair was loaded in two halves,** because the Rust compiler had split the load. Another thread's store came
+  in between.
 
 ## Limits
 

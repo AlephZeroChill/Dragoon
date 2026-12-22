@@ -17,6 +17,8 @@
 
 mod decode;
 mod float;
+#[cfg(target_arch = "x86_64")]
+mod host;
 mod interpreter;
 mod lift;
 mod simd;
@@ -25,6 +27,8 @@ mod vector;
 use dragoon_ir::Guest;
 use dragoon_ir::guest::*;
 use dragoon_ir::ir::Type;
+#[cfg(target_arch = "x86_64")]
+pub use host::Host;
 pub use interpreter::{Memory, Registers, Step, step};
 pub use lift::lift;
 

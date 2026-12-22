@@ -554,6 +554,12 @@ BUGS = [
     ("arm64: estimate one step off", "arm64/float", "let a = scaled * 2 + 1;", "let a = scaled * 2 + 3;"),
     ("arm64: half precision rounds down", "arm64/float", "power - last, ROUND[0])", "power - last, ROUND[3])"),
     ("arm64: unknown instruction taken for another", "arm64/decode", "if shift > 4 || w.bits(22, 2) != 0 {", "if shift > 4 {"),
+    ("arm64: pairs are not atomic", "arm64/host", "return unsafe { exchange(addr as *mut u128, old, new) };", "let was = self.load(addr, 16); if was == old { self.store(addr, 16, new) }; return was;"),
+    ("arm64: a pair is loaded in two halves", "arm64/host", "let x: __m128i;", "return u128::from(self.load(addr, 8) as u64) | self.load(addr + 8, 8) << 64;\n            #[allow(unreachable_code)]\n            let x: __m128i;"),
+    ("arm64: misaligned memory", "arm64/host", "copy_to_nonoverlapping(x.as_mut_ptr(), bytes as usize)", "copy_to_nonoverlapping(x.as_mut_ptr(), 8)"),
+    ("capi: Arm code from another address on", "capi/arm64", "options, code, helpers", "options, code + 4, helpers"),
+    ("capi: Arm step kinds mixed up", "capi/arm64", "Step::System(number) => (1,", "Step::System(number) => (2,"),
+    ("capi: Arm registers mixed up", "capi/arm64", "exclusive: r.exclusive,", "exclusive: r.value,"),
     ("merged checks longer than memory", "ir/checks", "span.min(s.piece().unwrap() as i64)", "span"),
 ]
 

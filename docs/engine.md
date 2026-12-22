@@ -9,7 +9,7 @@ It is optional. Greedent64 has a loop of its own, which works with the parts bel
 | Crate | What it is for |
 | --- | --- |
 | `dragoon-engine` | The engine. It names no guest: a `Decoder` turns guest code into IR |
-| `dragoon-capi` | The same for C and C++, with the PowerPC decoder: [`dragoon.h`](../crates/dragoon-capi/include/dragoon.h) |
+| `dragoon-capi` | The same for C and C++, with the decoders for PowerPC and 64-bit Arm: [`dragoon.h`](../crates/dragoon-capi/include/dragoon.h) |
 
 ## Running
 

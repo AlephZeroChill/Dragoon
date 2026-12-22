@@ -23,7 +23,7 @@ typedef struct dragoon_layout {
     int32_t next;     /* uint64_t: DRAGOON_NO_NEXT */
     int32_t stop;     /* uint8_t: another thread may set it to 1 to make dragoon_run come back */
     int32_t table;    /* uint64_t*: dragoon_table */
-    int32_t memory;   /* uint8_t*: the host address of guest address 0 */
+    int32_t memory;   /* uint8_t*: the host address of guest address 0. Not for 64-bit Arm */
 } dragoon_layout;
 
 #define DRAGOON_NO_NEXT UINT64_MAX
@@ -38,7 +38,7 @@ typedef struct dragoon_options {
     uint64_t memory;
     /* How many threads dragoon_precompile has. */
     uint32_t threads;
-    /* True if an access near one end of the 4 GiB may reach up to 64 KiB beyond it, instead of going round to the other end.
+    /* Not for 64-bit Arm. True if an access near one end of the 4 GiB may reach up to 64 KiB beyond it, instead of going round to the other end.
      * Either the guest never does this, or host memory has the same there as at the other end. Makes the code smaller. */
     bool margin;
 } dragoon_options;
@@ -109,6 +109,51 @@ dragoon_engine *dragoon_ppc_new(const dragoon_options *options, const dragoon_pp
 uint32_t dragoon_ppc_field(uint64_t field);
 uint64_t dragoon_ppc_from_field(uint32_t bits);
 
+/* Where the state structure has the registers of a 64-bit Arm processor, as byte offsets. */
+typedef struct dragoon_arm64_registers {
+    uint32_t x;         /* uint64_t[31] */
+    uint32_t sp;        /* uint64_t */
+    uint32_t v;         /* uint64_t[32][2], the lower half first */
+    uint32_t flags;     /* uint8_t[4]: negative, zero, carry and overflow, each 0 or 1 */
+    uint32_t fpcr;      /* uint32_t */
+    uint32_t fpsr;      /* uint32_t */
+    uint32_t tpidr;     /* uint64_t: TPIDR_EL0 */
+    uint32_t tpidrro;   /* uint64_t: TPIDRRO_EL0 */
+    uint32_t exclusive; /* uint64_t: the address of the last exclusive load, or DRAGOON_ARM64_NOTHING */
+    uint32_t value;     /* uint64_t[2]: what was there */
+} dragoon_arm64_registers;
+
+#define DRAGOON_ARM64_NOTHING UINT64_MAX
+
+/* An engine for such a processor. Its addresses are those of this process, and nothing checks them. Code is only compiled in
+ * the 4 GiB from `code` on: dragoon_run comes back with DRAGOON_INTERPRET everywhere else. The host's floating-point unit must
+ * round to nearest whenever it is called. The flags are only right where code that Clang or GCC makes could look at them,
+ * so not at a function's start or after it has returned. */
+dragoon_engine *dragoon_arm64_new(const dragoon_options *options, const dragoon_arm64_registers *registers, uint64_t code);
+
+/* What dragoon_arm64_interpret has found. */
+typedef enum dragoon_arm64_kind {
+    DRAGOON_ARM64_DONE = 0,
+    /* `svc` with this number. The pc is behind it. */
+    DRAGOON_ARM64_SYSTEM = 1,
+    /* `brk` with this number. The pc is still there. */
+    DRAGOON_ARM64_BREAK = 2,
+    /* The instructions in this line of 64 bytes may be others now. The pc is behind the instruction that says so. */
+    DRAGOON_ARM64_CHANGED = 3,
+    /* Not done: it is not known, or it reads something that only the emulator has, such as the time. */
+    DRAGOON_ARM64_UNKNOWN = 4,
+} dragoon_arm64_kind;
+
+typedef struct dragoon_arm64_step {
+    uint32_t kind; /* dragoon_arm64_kind */
+    uint32_t number;
+    uint64_t line;
+} dragoon_arm64_step;
+
+/* Runs the instruction `word` at `*pc`, for DRAGOON_INTERPRET. */
+dragoon_arm64_step dragoon_arm64_interpret(const dragoon_arm64_registers *registers, void *state, uint64_t *pc,
+                                           uint32_t word);
+
 /* No thread may use the engine any more. */
 void dragoon_free(dragoon_engine *engine);
 
@@ -134,7 +179,7 @@ uint64_t dragoon_invalidate(const dragoon_engine *engine, uint64_t start, uint64
 uint64_t dragoon_check(const dragoon_engine *engine, uint64_t start, uint64_t bytes);
 
 /* Compiles regions at these pcs on other threads. `context` is what the guest will have in the registers that code is compiled
- * for: the 8 quantization registers. */
+ * for: the 8 quantization registers. NULL for 64-bit Arm. */
 void dragoon_precompile(const dragoon_engine *engine, const uint64_t *pcs, size_t count, const uint32_t context[8]);
 /* Waits until all of that is done. */
 void dragoon_wait(const dragoon_engine *engine);

@@ -31,6 +31,8 @@ fn the_header_matches() {
             regions instructions code tables wasted changed context flushes nanoseconds longest entered waiting
         }
         dragoon_ppc_registers = Registers { gpr fpr cr lr ctr ca gqr reserve reserved }
+        dragoon_arm64_registers = Arm64Registers { x sp v flags fpcr fpsr tpidr tpidrro exclusive value }
+        dragoon_arm64_step = Arm64Step { kind number line }
     };
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
     let (source, program) = (dir.join("layout.c"), dir.join("layout"));
@@ -50,7 +52,7 @@ fn the_header_matches() {
 #[test]
 fn nothing_is_missing() {
     let header = include_str!("../include/dragoon.h");
-    let code = concat!(include_str!("../src/lib.rs"), include_str!("../src/ppc.rs"));
+    let code = concat!(include_str!("../src/lib.rs"), include_str!("../src/ppc.rs"), include_str!("../src/arm64.rs"));
     let mut functions = 0;
     for name in header.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '(')) {
         let Some((name, _)) = name.split_once('(').filter(|n| n.0.starts_with("dragoon_")) else { continue };
@@ -242,7 +244,7 @@ fn a_program_runs() {
         s.table = dragoon_table(e);
         dragoon_hook_call(e, 0x3000, double, 77 as *mut c_void);
         dragoon_hook_stop(e, 0x4000, 9);
-        dragoon_precompile(e, [0x1000].as_ptr(), 1, &[0; 8]);
+        dragoon_precompile(e, [0x1000].as_ptr(), 1, Some(&[0; 8]));
         dragoon_wait(e);
         assert_eq!(dragoon_run(e, p), Happened { kind: 3, reason: 9 });
         assert_eq!((s.pc, s.gpr[3], s.cycles), (0x4000, 10, 3));
@@ -316,4 +318,167 @@ fn computed_jumps_find_their_region() {
     (s.pc, s.cycles) = (0x4000, 0);
     assert_eq!((unsafe { dragoon_run(made, state) }.kind, s.pc), (2, 0x4006));
     unsafe { dragoon_free(made) };
+}
+
+/// What an emulator of a 64-bit Arm processor has.
+#[repr(C)]
+struct Arm {
+    x: [u64; 31],
+    sp: u64,
+    v: [[u64; 2]; 32],
+    flags: [u8; 4],
+    fpcr: u32,
+    fpsr: u32,
+    tpidr: u64,
+    tpidrro: u64,
+    exclusive: u64,
+    value: [u64; 2],
+    cycles: u64,
+    deadline: u64,
+    pc: u64,
+    next: u64,
+    table: *mut u64,
+    stop: u8,
+}
+
+const ARM_LAYOUT: Offsets = Offsets {
+    cycles: offset_of!(Arm, cycles) as i32,
+    deadline: offset_of!(Arm, deadline) as i32,
+    pc: offset_of!(Arm, pc) as i32,
+    next: offset_of!(Arm, next) as i32,
+    stop: offset_of!(Arm, stop) as i32,
+    table: offset_of!(Arm, table) as i32,
+    memory: i32::MIN,
+};
+
+const ARM_REGISTERS: Arm64Registers = Arm64Registers {
+    x: offset_of!(Arm, x) as u32,
+    sp: offset_of!(Arm, sp) as u32,
+    v: offset_of!(Arm, v) as u32,
+    flags: offset_of!(Arm, flags) as u32,
+    fpcr: offset_of!(Arm, fpcr) as u32,
+    fpsr: offset_of!(Arm, fpsr) as u32,
+    tpidr: offset_of!(Arm, tpidr) as u32,
+    tpidrro: offset_of!(Arm, tpidrro) as u32,
+    exclusive: offset_of!(Arm, exclusive) as u32,
+    value: offset_of!(Arm, value) as u32,
+};
+
+/// Where compiled code may be, and how much memory there is at both ends of that.
+const WINDOW: u64 = 0x31_0000_0000;
+const END: u64 = WINDOW + (4 << 30);
+const PART: u64 = 0x1_0000;
+
+unsafe extern "C" fn arm_fetch(_: *mut c_void, pc: u64, word: *mut u32) -> bool {
+    let there = (WINDOW..WINDOW + PART).contains(&pc) || (END - PART..END + PART).contains(&pc);
+    if there {
+        unsafe { *word = (pc as *const u32).read() };
+    }
+    there
+}
+
+unsafe extern "C" fn twice(user: *mut c_void, s: *mut u8, pc: u64) -> u64 {
+    let s = unsafe { &mut *s.cast::<Arm>() };
+    assert_eq!((user as usize, pc), (78, WINDOW + 0x3000));
+    s.x[0] *= 2;
+    s.x[30]
+}
+
+#[test]
+fn an_arm_program_runs() {
+    for (at, bytes) in [(WINDOW, PART), (END - PART, 2 * PART)] {
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        let kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE;
+        let there = unsafe { libc::mmap(at as *mut c_void, bytes as usize, access, kind, -1, 0) };
+        assert_eq!(there as u64, at);
+    }
+    let put = |at: u64, words: &[u32]| unsafe {
+        (at as *mut u32).copy_from_nonoverlapping(words.as_ptr(), words.len());
+    };
+    let options = Options {
+        layout: ARM_LAYOUT,
+        user: std::ptr::null_mut(),
+        fetch: arm_fetch,
+        memory: 32 << 20,
+        threads: 1,
+        margin: false,
+    };
+    let mut s = unsafe { std::mem::zeroed::<Arm>() };
+    (s.next, s.deadline, s.exclusive) = (u64::MAX, 1000, u64::MAX);
+    let data = [0x1111_2222u64, 0x3333].map(u64::to_le);
+    #[repr(align(16))]
+    struct Data([u64; 2]);
+    let mut memory = Data(data);
+    s.x[1] = (&raw mut memory) as u64;
+    s.v[1] = [2.5f64.to_bits(); 2];
+    let p = (&raw mut s).cast::<u8>();
+
+    // mov x0,#5; bl 3000; bl 4000; fcvtzs x3,d1; ldxp x3,x4,[x1]; stxp w5,x3,x4,[x1]; str x0,[x1]; svc #7; brk #9; ic ivau,x1;
+    // mrs x6,cntpct_el0
+    let code = [
+        0xd280_00a0,
+        0x9400_07ff,
+        0x9400_0bfe,
+        0x9e78_0023,
+        0xc87f_1023,
+        0xc825_1023,
+        0xf900_0020,
+        0xd400_00e1,
+        0xd420_0120,
+        0xd50b_7521,
+        0xd53b_e026,
+    ];
+    put(WINDOW + 0x1000, &code);
+    // add x0,x0,#1; ret
+    put(WINDOW + 0x4000, &[0x9100_0400, 0xd65f_03c0]);
+    // br x9 where compiled code may first be, and add x0,x0,#1; br x9 where it may be last.
+    put(WINDOW, &[0xd61f_0120]);
+    put(END - 8, &[0x9100_0400, 0xd61f_0120]);
+    s.pc = WINDOW + 0x1000;
+    unsafe {
+        let made = dragoon_arm64_new(&options, &ARM_REGISTERS, WINDOW);
+        let e = &*made;
+        s.table = dragoon_table(e);
+        let interpret = || {
+            assert_eq!(dragoon_run(e, p), Happened { kind: 2, reason: 0 });
+            // Only now, since the engine changes it too.
+            let s = &mut *p.cast::<Arm>();
+            let word = (s.pc as *const u32).read();
+            let step = dragoon_arm64_interpret(&ARM_REGISTERS, p, &mut s.pc, word);
+            (step.kind, step.number, step.line, s.pc - WINDOW)
+        };
+        dragoon_hook_call(e, WINDOW + 0x3000, twice, 78 as *mut c_void);
+        dragoon_hook_stop(e, WINDOW + 0x4000, 9);
+        dragoon_precompile(e, [WINDOW + 0x1000].as_ptr(), 1, None);
+        dragoon_wait(e);
+        assert_eq!(dragoon_get_stats(e).waiting, 0);
+        assert_eq!(dragoon_run(e, p), Happened { kind: 3, reason: 9 });
+        assert_eq!((s.pc, s.x[0], s.x[30]), (WINDOW + 0x4000, 10, WINDOW + 0x100c));
+        dragoon_unhook(e, WINDOW + 0x4000);
+
+        // Pairs are the interpreter's.
+        assert_eq!(interpret(), (0, 0, 0, 0x1014));
+        assert_eq!((s.x[3], s.x[4], s.exclusive), (data[0], data[1], s.x[1]));
+        (s.x[3], s.x[4]) = (7, 8);
+        assert_eq!(interpret(), (0, 0, 0, 0x1018));
+        assert_eq!((s.x[5], memory.0), (0, [7, 8]));
+        assert_eq!(interpret(), (1, 7, 0, 0x1020));
+        assert_eq!((s.x[0], memory.0), (11, [11, 8]));
+        assert_eq!(interpret(), (2, 9, 0, 0x1020));
+        s.pc += 4;
+        assert_eq!(interpret(), (3, 0, s.x[1] & !63, 0x1028));
+        assert_eq!(interpret(), (4, 0, 0, 0x1028));
+
+        // From one end to the other, until nothing is compiled any more: beyond the end, before the start, and at 0.
+        for to in [END, WINDOW - 4, 0, u64::MAX - 3, WINDOW + 2] {
+            (s.pc, s.x[0], s.x[9]) = (WINDOW, 1, END - 8);
+            dragoon_hook_stop(e, END - 8, 5);
+            assert_eq!(dragoon_run(e, p), Happened { kind: 3, reason: 5 });
+            dragoon_unhook(e, END - 8);
+            s.x[9] = to;
+            assert_eq!(dragoon_run(e, p), Happened { kind: 2, reason: 0 });
+            assert_eq!((s.pc, s.x[0]), (to, 2), "{to:x}");
+        }
+        dragoon_free(made);
+    }
 }
