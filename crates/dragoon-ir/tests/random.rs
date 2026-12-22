@@ -2,6 +2,7 @@
 
 mod toy;
 
+use dragoon_ir::eval::run;
 use std::collections::HashMap;
 use toy::*;
 
@@ -13,18 +14,18 @@ fn regions_match_the_interpreter() {
         let mut rng = Rng(seed);
         let code = program(&mut rng);
         let mut want = Emu::new(&code, &mut rng);
-        // Region size must not matter, down to one instruction per region.
-        let sizes = [1, 1 + rng.below(12) as usize, 64];
-        let mut got = sizes.map(|s| (s, want.clone(), HashMap::new()));
+        // Neither the size of regions, down to one instruction, nor where registers live may matter.
+        let shapes = [(1, false), (1 + rng.below(12) as usize, false), (64, false), (64, true)];
+        let mut got = shapes.map(|(size, sync)| (Shape { size, sync }, want.clone(), HashMap::new()));
         for stop in 0..12 {
             let deadline = want.m.cycles + rng.below(400);
             want.m.deadline = deadline;
             want.interpret();
-            for (size, emu, cache) in &mut got {
+            for (shape, emu, cache) in &mut got {
                 emu.m.deadline = deadline;
-                emu.regions(&g, *size, cache, &mut seen);
+                emu.regions(&g, *shape, cache, &mut |_, f, m, w| run(&g, f, m, w), &mut seen);
                 let same = emu.m == want.m && emu.world == want.world;
-                assert!(same, "seed {seed}, stop {stop}, region size {size}: {}", differences(emu, &want));
+                assert!(same, "seed {seed}, stop {stop}, {shape:?}: {}", differences(emu, &want));
             }
         }
     }

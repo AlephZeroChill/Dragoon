@@ -44,12 +44,13 @@ s2: pc=0x80001010, cycles+0, r3=v6, r4=v2, r5=v4, others=clean
 
 A region is a graph of blocks with one entry, in SSA form with block parameters. A value has type `i1`, `i32` or `i64`.
 Every operation has a defined result for every input: shifts take their amount modulo the width, and division by zero
-gives a fixed answer (`ir.rs`). A guest that needs something else tests for it first.
+gives a fixed answer (`ir.rs`). A guest that needs something else tests for it first. A condition (`i1`) can only be
+combined with `and`, `or` and `xor`, tested for equality, selected and converted. Helpers do not take or return any.
 
 The emulator describes its guest once, as plain data (`guest.rs`):
 
 - **Registers:** name, type and offset in the emulator's state structure. Anything the guest can observe and a region can
-  change is a register, including the pending branch of a delay slot.
+  change is a register, except the pc, the pending branch of a delay slot and the cycle counter.
 - **Memory spaces:** how to recognize plain memory, where it is, and its dirty and protection tables.
 - **Helpers:** functions compiled code may call, with the registers each may change.
 
@@ -61,15 +62,22 @@ current value, and **dirty** if it may not.
 - All registers are clean at the entry.
 - A decoder writes registers through the builder, which makes them dirty. Nothing is stored at that point.
 - `get` reads a register from the guest state. It must be clean.
-- A register stays dirty until a helper call or an exit brings the state up to date.
+- A register stays dirty until a helper call, a `sync` or an exit brings the state up to date.
 
 So a store to the guest state exists only where an exit needs it, and the backend chooses where to put it.
+
+A decoder can also choose to pass registers between blocks through the guest state. `sync` writes all dirty registers
+back, and the builder's `reload` makes a block read its registers with `get`. Every way into such a block must end in a
+`sync`. [registers.md](registers.md) compares the two.
 
 ## Exits
 
 Every operation that can leave the region names an entry in the exit table, a **snapshot**: the guest pc, the cycles that
 have run but are not in the counter, and the value of every register that may be dirty. It describes the state **before**
 the guest instruction, so the emulator can always run that instruction itself.
+
+In a delay slot the pc is not enough. The snapshot then also has `next`, where the guest goes after the instruction at
+the pc.
 
 | Operation | Leaves when |
 | --- | --- |
@@ -113,13 +121,14 @@ the guest in step:
 2. **Events happen at polls.** An interrupt or a transfer by a device waits for the next poll, whichever way the guest is
    running.
 
-Every loop must contain a poll. The verifier rejects a region without one.
+Every loop must contain a poll. The verifier rejects a region without one. Loops through several regions are up to the
+decoder: every guest loop must poll.
 
 ## Helpers
 
 `call` brings the guest state up to date from its snapshot, then calls. The helper may read every register, add cycles,
 move the deadline and change memory. It may change only the registers it declares, which are then read again with `get`.
-A helper cannot leave the region. If it may need to, it returns a condition and a `guard` follows.
+A helper cannot leave the region. If it may need to, it returns a number, which a `cmp` and a `guard` test.
 
 ## Assumptions
 
@@ -133,6 +142,7 @@ the region at any instruction that could change it.
 2. Discard a region when its guest code changes. A guest store that changes compiled code must **leave** from its slow
    path, never resume. The emulator then runs the store itself and continues in fresh code, exactly as an interpreter
    would. Protection entries send such stores to the slow path. Stores that only share a page with code may resume.
+   If regions jump to each other, a region must also be unlinked before it stops being valid.
 3. Keep the slow path and helper rules above.
 4. Interpret with the same results, cycle counts and polls.
 
@@ -140,7 +150,8 @@ the region at any instruction that could change it.
 
 - Every block is reachable, and nothing jumps to the entry block.
 - Every value is defined once, before its uses, with matching types.
-- Snapshots list registers in order. A register listed in one snapshot appears in every later one until a helper call.
+- Snapshots list registers in order. A register listed in one snapshot appears in every later one until a helper call or
+  a `sync`.
 - `get` never reads a register that may be dirty.
 - Every loop polls.
 
@@ -154,14 +165,15 @@ number of rounds. What is left over is correct, only slower.
 
 ## Not tested yet
 
-The toy guest in `tests/toy` covers everything above except changing code. The harness in step 3 adds that.
+Changing code. The harness in step 3 adds that. The toy guest in `tests/toy` covers everything else except delay slots,
+which the MIPS programs in `dragoon-mips` cover.
 
 ## Not in version 0
 
 - **Merged address checks** (step 4). The plan is Poyo's: one check covers a group of accesses, and has no exit of its
   own. If it fails, each access takes its normal path, so exits stay exact.
 - **Floating point, carry and overflow.** They need real guests to shape them.
-- **Entry and link convention.** See [decisions.md](decisions.md#one-entry-convention).
+- **Entry and link convention.** The prototype has one. See [decisions.md](decisions.md#one-entry-convention).
 - **Several guest cores.** See [memory-ordering.md](memory-ordering.md).
 - **Registers carried across links.** An optional experiment.
 - **The C API.** `guest.rs` and the tables hold only plain data, ready for it.

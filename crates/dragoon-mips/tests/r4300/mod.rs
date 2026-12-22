@@ -1,0 +1,496 @@
+//! A tiny emulator: an R4300 integer interpreter written from the manual without looking at the decoder, 8 MiB of RDRAM,
+//! and a way to run the same code through Dragoon.
+
+#![allow(dead_code)]
+
+use dragoon_cranelift::*;
+use dragoon_ir::guest::Guest;
+use dragoon_ir::ir::{Access, Leave};
+use dragoon_mips::{INTERPRET, RDRAM_SIZE, Shape, guest, lift};
+use std::collections::HashMap;
+use std::mem::offset_of;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+/// Returning here ends a run.
+pub const HALT: u64 = 0xffff_ffff_8000_0100;
+pub const KSEG0: u64 = 0xffff_ffff_8000_0000;
+pub const KSEG1: u64 = 0xffff_ffff_a000_0000;
+const HI: usize = 32;
+const LO: usize = 33;
+
+#[repr(C, align(64))]
+pub struct State {
+    pub regs: [u64; 34],
+    pub cycles: u64,
+    pub deadline: u64,
+    pub pc: u64,
+    pub next: u64,
+    ram: *mut u8,
+    links: *const Link,
+    /// Changes with every fault and every instruction the decoder does not know.
+    pub odd: u64,
+    pub dirty: [u8; 2048],
+    pub protect: [u8; 2048],
+}
+
+const LINKS: Links = Links { table: offset_of!(State, links) as i32, bits: 14, shift: 2 };
+const EMPTY: Link = Link { pc: 1, code: 0 };
+
+static LAYOUT: LazyLock<Layout> = LazyLock::new(|| Layout {
+    cycles: offset_of!(State, cycles) as i32,
+    deadline: offset_of!(State, deadline) as i32,
+    pc: offset_of!(State, pc) as i32,
+    next: offset_of!(State, next) as i32,
+    bases: vec![offset_of!(State, ram) as i32],
+    links: Some(LINKS),
+});
+
+impl State {
+    /// The offset in RDRAM, unless the access faults.
+    fn translate(addr: u64, bytes: u64) -> Option<u64> {
+        let at = addr.wrapping_sub(if addr >= KSEG1 { KSEG1 } else { KSEG0 });
+        (addr.is_multiple_of(bytes) && at < RDRAM_SIZE).then_some(at)
+    }
+
+    fn byte(&self, at: u64) -> *mut u8 {
+        assert!(at < RDRAM_SIZE);
+        unsafe { self.ram.add(at as usize ^ 3) }
+    }
+
+    pub fn load(&self, addr: u64, bytes: u64) -> Option<u64> {
+        let at = Self::translate(addr, bytes)?;
+        Some((at..at + bytes).fold(0, |x, i| x << 8 | u64::from(unsafe { *self.byte(i) })))
+    }
+
+    pub fn store(&mut self, addr: u64, bytes: u64, value: u64) -> Option<()> {
+        let at = Self::translate(addr, bytes)?;
+        for i in 0..bytes {
+            unsafe { *self.byte(at + i) = (value >> (8 * (bytes - 1 - i))) as u8 };
+        }
+        self.dirty[at as usize >> 12] = 1;
+        // Stands in for a device register: an event becomes due soon.
+        if addr >= KSEG1 && at & 0xf8 == 0xf8 {
+            self.deadline = self.deadline.min(self.cycles + 8);
+        }
+        Some(())
+    }
+
+    /// Runs one instruction. True if it was the end of a branch and the deadline has passed.
+    pub fn step(&mut self) -> bool {
+        let pc = self.pc;
+        let w = self.load(pc, 4).expect("fetch") as u32;
+        let slot = self.next != NO_NEXT;
+        let after = if slot { std::mem::replace(&mut self.next, NO_NEXT) } else { pc + 4 };
+        self.pc = after;
+
+        let field = |shift: u32, bits: u32| (w >> shift & ((1 << bits) - 1)) as usize;
+        let (op, rs, rt, rd, sa, funct) =
+            (field(26, 6), field(21, 5), field(16, 5), field(11, 5), field(6, 5), field(0, 6));
+        let imm = i64::from(w as i16);
+        let (s, t) = (self.regs[rs] as i64, self.regs[rt] as i64);
+        let ea = s.wrapping_add(imm) as u64;
+        let word = |x: i64| Some(i64::from(x as i32));
+
+        // Branches first. (taken, target, likely, register to link in)
+        let near = (pc as i64 + 4 + imm * 4) as u64;
+        let jump = (pc + 4) & !0xfff_ffff | (u64::from(w & 0x3ff_ffff) * 4);
+        let flow = match (op, rt, funct) {
+            (0, _, 0o10) => Some((true, s as u64, false, 0)),
+            (0, _, 0o11) => Some((true, s as u64, false, rd)),
+            (1, 0, _) => Some((s < 0, near, false, 0)),
+            (1, 1, _) => Some((s >= 0, near, false, 0)),
+            (1, 2, _) => Some((s < 0, near, true, 0)),
+            (1, 3, _) => Some((s >= 0, near, true, 0)),
+            (1, 16, _) => Some((s < 0, near, false, 31)),
+            (1, 17, _) => Some((s >= 0, near, false, 31)),
+            (1, 18, _) => Some((s < 0, near, true, 31)),
+            (1, 19, _) => Some((s >= 0, near, true, 31)),
+            (2, ..) => Some((true, jump, false, 0)),
+            (3, ..) => Some((true, jump, false, 31)),
+            (4, ..) => Some((s == t, near, false, 0)),
+            (5, ..) => Some((s != t, near, false, 0)),
+            (6, ..) => Some((s <= 0, near, false, 0)),
+            (7, ..) => Some((s > 0, near, false, 0)),
+            (0o24, ..) => Some((s == t, near, true, 0)),
+            (0o25, ..) => Some((s != t, near, true, 0)),
+            (0o26, ..) => Some((s <= 0, near, true, 0)),
+            (0o27, ..) => Some((s > 0, near, true, 0)),
+            _ => None,
+        };
+        if let Some((taken, target, likely, link)) = flow {
+            assert!(!slot, "a branch in a delay slot");
+            if link != 0 {
+                self.regs[link] = pc + 8;
+            }
+            self.cycles += 1;
+            if likely && !taken {
+                self.pc = pc + 8;
+                return self.cycles > self.deadline;
+            }
+            self.next = if taken { target } else { pc + 8 };
+            return false;
+        }
+
+        // Everything else writes at most one general-purpose register. `None` is a fault.
+        let mut to = if op == 0 { rd } else { rt };
+        let result = match op {
+            0 => match funct {
+                0o00 => word(t << sa),
+                0o02 => word(i64::from(t as u32 >> sa)),
+                0o03 => word(t >> sa),
+                0o04 => word(t << (s & 31)),
+                0o06 => word(i64::from(t as u32 >> (s & 31))),
+                0o07 => word(t >> (s & 31)),
+                0o17 => {
+                    to = 0;
+                    Some(0)
+                }
+                0o20 => Some(self.regs[HI] as i64),
+                0o22 => Some(self.regs[LO] as i64),
+                0o21 | 0o23 => {
+                    self.regs[if funct == 0o21 { HI } else { LO }] = s as u64;
+                    to = 0;
+                    Some(0)
+                }
+                0o24 => Some(t << (s & 63)),
+                0o26 => Some((t as u64 >> (s & 63)) as i64),
+                0o27 => Some(t >> (s & 63)),
+                0o30..=0o37 => {
+                    let (a, b) = (s as i32, t as i32);
+                    let narrow = |x: i32| x as i64 as u64;
+                    let (lo, hi) = match funct {
+                        0o30 => {
+                            let p = i64::from(a) * i64::from(b);
+                            (narrow(p as i32), narrow((p >> 32) as i32))
+                        }
+                        0o31 => {
+                            let p = u64::from(a as u32) * u64::from(b as u32);
+                            (narrow(p as i32), narrow((p >> 32) as i32))
+                        }
+                        0o32 if b == 0 => (if a < 0 { 1 } else { u64::MAX }, narrow(a)),
+                        0o32 => (narrow(a.wrapping_div(b)), narrow(a.wrapping_rem(b))),
+                        0o33 if b == 0 => (u64::MAX, narrow(a)),
+                        0o33 => (narrow((a as u32 / b as u32) as i32), narrow((a as u32 % b as u32) as i32)),
+                        0o34 => {
+                            let p = i128::from(s) * i128::from(t);
+                            (p as u64, (p >> 64) as u64)
+                        }
+                        0o35 => {
+                            let p = u128::from(s as u64) * u128::from(t as u64);
+                            (p as u64, (p >> 64) as u64)
+                        }
+                        0o36 if t == 0 => (if s < 0 { 1 } else { u64::MAX }, s as u64),
+                        0o36 => (s.wrapping_div(t) as u64, s.wrapping_rem(t) as u64),
+                        _ if t == 0 => (u64::MAX, s as u64),
+                        _ => (s as u64 / t as u64, s as u64 % t as u64),
+                    };
+                    (self.regs[LO], self.regs[HI]) = (lo, hi);
+                    to = 0;
+                    Some(0)
+                }
+                0o40 => (s as i32).checked_add(t as i32).map(i64::from),
+                0o41 => word(s.wrapping_add(t)),
+                0o42 => (s as i32).checked_sub(t as i32).map(i64::from),
+                0o43 => word(s.wrapping_sub(t)),
+                0o44 => Some(s & t),
+                0o45 => Some(s | t),
+                0o46 => Some(s ^ t),
+                0o47 => Some(!(s | t)),
+                0o52 => Some((s < t).into()),
+                0o53 => Some(((s as u64) < t as u64).into()),
+                0o54 => s.checked_add(t),
+                0o55 => Some(s.wrapping_add(t)),
+                0o56 => s.checked_sub(t),
+                0o57 => Some(s.wrapping_sub(t)),
+                0o70 => Some(t << sa),
+                0o72 => Some((t as u64 >> sa) as i64),
+                0o73 => Some(t >> sa),
+                0o74 => Some(t << (sa + 32)),
+                0o76 => Some((t as u64 >> (sa + 32)) as i64),
+                0o77 => Some(t >> (sa + 32)),
+                _ => self.unknown(w, &mut to),
+            },
+            0o10 => (s as i32).checked_add(imm as i32).map(i64::from),
+            0o11 => word(s.wrapping_add(imm)),
+            0o12 => Some((s < imm).into()),
+            0o13 => Some(((s as u64) < imm as u64).into()),
+            0o14 => Some(s & i64::from(w & 0xffff)),
+            0o15 => Some(s | i64::from(w & 0xffff)),
+            0o16 => Some(s ^ i64::from(w & 0xffff)),
+            0o17 => word(i64::from(w << 16)),
+            0o30 => s.checked_add(imm),
+            0o31 => Some(s.wrapping_add(imm)),
+            0o40 => self.load(ea, 1).map(|x| i64::from(x as i8)),
+            0o41 => self.load(ea, 2).map(|x| i64::from(x as i16)),
+            0o43 => self.load(ea, 4).map(|x| i64::from(x as i32)),
+            0o44 => self.load(ea, 1).map(|x| x as i64),
+            0o45 => self.load(ea, 2).map(|x| x as i64),
+            0o47 => self.load(ea, 4).map(|x| x as i64),
+            0o67 => self.load(ea, 8).map(|x| x as i64),
+            // The unaligned ones go byte by byte: from the address to the end of its word, or back to its start.
+            0o42 => (0..4 - ea % 4)
+                .try_fold(t, |r, i| {
+                    let shift = 24 - 8 * i;
+                    Some(r & !(0xff << shift) | (self.load(ea + i, 1)? as i64) << shift)
+                })
+                .and_then(word),
+            0o46 => (0..=ea % 4)
+                .try_fold(t, |r, i| {
+                    let shift = 8 * i;
+                    Some(r & !(0xff << shift) | (self.load(ea - i, 1)? as i64) << shift)
+                })
+                .and_then(word),
+            0o50 | 0o51 | 0o53 | 0o77 => {
+                to = 0;
+                let bytes = match op {
+                    0o50 => 1,
+                    0o51 => 2,
+                    0o53 => 4,
+                    _ => 8,
+                };
+                self.store(ea, bytes, t as u64).map(|()| 0)
+            }
+            0o52 | 0o56 => {
+                to = 0;
+                let left = op == 0o52;
+                let bytes = if left { 4 - ea % 4 } else { ea % 4 + 1 };
+                (0..bytes)
+                    .try_for_each(|i| {
+                        if left {
+                            self.store(ea + i, 1, t as u64 >> (24 - 8 * i))
+                        } else {
+                            self.store(ea - i, 1, t as u64 >> (8 * i))
+                        }
+                    })
+                    .map(|()| 0)
+            }
+            _ => self.unknown(w, &mut to),
+        };
+        match result {
+            Some(x) if to != 0 => self.regs[to] = x as u64,
+            Some(_) => {}
+            None => self.odd = self.odd.wrapping_mul(31).wrapping_add(pc),
+        }
+        self.cycles += 1;
+        slot && self.cycles > self.deadline
+    }
+
+    /// Stands in for everything the decoder leaves to the emulator.
+    fn unknown(&mut self, w: u32, to: &mut usize) -> Option<i64> {
+        self.odd =
+            self.odd.wrapping_mul(31).wrapping_add(self.regs.iter().fold(w.into(), |x, r| x.wrapping_mul(7) ^ r));
+        *to = 1;
+        Some(self.odd as i64)
+    }
+}
+
+unsafe extern "C" fn slow_load(state: *mut u8, exit: *const Exit, addr: u64) -> Loaded {
+    unsafe { (*exit).apply(state, &LAYOUT) };
+    match unsafe { (*state.cast::<State>()).load(addr, bytes(exit)) } {
+        Some(value) => {
+            unsafe { (*exit).resume(state, &LAYOUT) };
+            Loaded { value, leave: 0 }
+        }
+        None => Loaded { value: 0, leave: 1 },
+    }
+}
+
+unsafe extern "C" fn slow_store(state: *mut u8, exit: *const Exit, addr: u64, value: u64) -> u64 {
+    unsafe { (*exit).apply(state, &LAYOUT) };
+    if unsafe { (*state.cast::<State>()).store(addr, bytes(exit), value) }.is_none() {
+        return 1;
+    }
+    unsafe { (*exit).resume(state, &LAYOUT) };
+    0
+}
+
+fn bytes(exit: *const Exit) -> u64 {
+    match unsafe { (*exit).why } {
+        Why::Slow(Access { bytes, .. }) => bytes.into(),
+        _ => unreachable!(),
+    }
+}
+
+/// Totals over the regions compiled.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Totals {
+    pub regions: usize,
+    pub lift: Duration,
+    pub lower: Duration,
+    pub codegen: Duration,
+    pub ir: usize,
+    pub clif: usize,
+    pub bytes: usize,
+}
+
+impl Totals {
+    pub fn add(&mut self, o: &Self) {
+        self.regions += o.regions;
+        self.lift += o.lift;
+        self.lower += o.lower;
+        self.codegen += o.codegen;
+        self.ir += o.ir;
+        self.clif += o.clif;
+        self.bytes += o.bytes;
+    }
+}
+
+/// The compiled code of one emulator.
+pub struct Jit {
+    guest: Guest,
+    shape: Shape,
+    compiler: Compiler,
+    handlers: Handlers,
+    memory: Memory,
+    entry: Entry,
+    regions: HashMap<u64, Box<Region>>,
+    /// Recently used regions, and the same for compiled code, which only gets them if it may link.
+    recent: Vec<(u64, *const Region)>,
+    links: Vec<Link>,
+    linked: bool,
+    /// The code that may be compiled.
+    code: std::ops::Range<u64>,
+    pub totals: Totals,
+    /// Regions entered, and instructions left to the interpreter.
+    pub entered: u64,
+    pub stepped: u64,
+}
+
+impl Jit {
+    pub fn new(shape: Shape, tuning: Tuning, linked: bool, code: std::ops::Range<u64>) -> Self {
+        let (mut compiler, mut memory) = (Compiler::new(tuning), Memory::new(16 << 20));
+        Self {
+            guest: guest(
+                offset_of!(State, regs) as u32,
+                offset_of!(State, dirty) as u32,
+                offset_of!(State, protect) as u32,
+            ),
+            shape,
+            entry: compiler.entry(&mut memory),
+            compiler,
+            handlers: Handlers { load: slow_load, store: slow_store, helpers: vec![] },
+            memory,
+            regions: HashMap::new(),
+            recent: vec![(1, std::ptr::null()); 1 << LINKS.bits],
+            links: vec![EMPTY; 1 << LINKS.bits],
+            linked,
+            code,
+            totals: Totals::default(),
+            entered: 0,
+            stepped: 0,
+        }
+    }
+
+    /// Moves the code compiled from now on.
+    pub fn shift(&mut self, bytes: usize) {
+        self.memory.add(&vec![0xcc; bytes]);
+    }
+
+    #[cold]
+    fn compile(&mut self, s: &State, pc: u64) -> *const Region {
+        if !self.regions.contains_key(&pc) {
+            let start = std::time::Instant::now();
+            let code = self.code.clone();
+            let fetch = |pc| if code.contains(&pc) { s.load(pc, 4).map(|w| w as u32) } else { None };
+            let f = lift(&self.guest, &fetch, pc, self.shape);
+            self.totals.lift += start.elapsed();
+            let r = self.compiler.compile(&self.guest, &f, &LAYOUT, &self.handlers, &mut self.memory);
+            let t = &mut self.totals;
+            t.regions += 1;
+            t.lower += r.cost.lower;
+            t.codegen += r.cost.codegen;
+            t.ir += f.blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>();
+            t.clif += r.cost.clif;
+            t.bytes += r.cost.bytes;
+            self.regions.insert(pc, Box::new(r));
+        }
+        let r = &raw const *self.regions[&pc];
+        self.recent[LINKS.index(pc)] = (pc, r);
+        if self.linked {
+            self.links[LINKS.index(pc)] = Link { pc, code: self.regions[&pc].address() };
+        }
+        r
+    }
+
+    /// Runs until the deadline passes or the pc is [`HALT`].
+    pub fn run(&mut self, s: &mut State) {
+        s.links = self.links.as_ptr();
+        while s.pc != HALT {
+            if s.next == NO_NEXT && self.code.contains(&s.pc) {
+                let (pc, r) = self.recent[LINKS.index(s.pc)];
+                let r = if pc == s.pc { r } else { self.compile(s, s.pc) };
+                self.entered += 1;
+                match unsafe { self.entry.run(&*r, (&raw mut *s).cast(), &LAYOUT) }.why {
+                    Why::Deadline => return,
+                    Why::Left(Leave::Stop(INTERPRET)) | Why::Guard | Why::Slow(_) => {}
+                    Why::Left(_) => continue,
+                    Why::Call => unreachable!(),
+                }
+            }
+            self.stepped += 1;
+            if s.step() {
+                return;
+            }
+        }
+    }
+}
+
+/// An emulator: its state and its memory.
+pub struct Emu {
+    pub s: Box<State>,
+    ram: Vec<u64>,
+}
+
+impl Emu {
+    pub fn new() -> Self {
+        let mut ram = vec![0u64; RDRAM_SIZE as usize / 8];
+        let s = State {
+            regs: [0; 34],
+            cycles: 0,
+            deadline: u64::MAX,
+            pc: 0,
+            next: NO_NEXT,
+            ram: ram.as_mut_ptr().cast(),
+            links: std::ptr::null(),
+            odd: 0,
+            dirty: [0; 2048],
+            protect: [0; 2048],
+        };
+        Self { s: Box::new(s), ram }
+    }
+
+    /// Runs with the interpreter until the deadline passes or the pc is [`HALT`].
+    pub fn interpret(&mut self) {
+        while self.s.pc != HALT && !self.s.step() {}
+    }
+
+    /// Puts big-endian bytes in memory.
+    pub fn put(&mut self, at: u64, bytes: &[u8]) {
+        for (i, &b) in bytes.iter().enumerate() {
+            unsafe { *self.s.byte(at + i as u64) = b };
+        }
+    }
+
+    /// Panics if the two differ. Memory is compared in full.
+    pub fn compare(&self, other: &Self, what: &dyn std::fmt::Display) {
+        let (a, b) = (&*self.s, &*other.s);
+        for i in 0..34 {
+            assert!(a.regs[i] == b.regs[i], "{what}: register {i} is {:#x} and {:#x}", a.regs[i], b.regs[i]);
+        }
+        let rest = |s: &State| (s.pc, s.next, s.cycles, s.deadline, s.odd);
+        assert!(rest(a) == rest(b), "{what}: {:x?} and {:x?}", rest(a), rest(b));
+        assert!(a.dirty == b.dirty, "{what}: dirty pages differ");
+        assert!(self.ram == other.ram, "{what}: memory differs");
+    }
+
+    /// Copies the pages `other` wrote, and the state.
+    pub fn restore(&mut self, other: &Self, pages: std::ops::Range<usize>) {
+        let ram = self.s.ram;
+        let (dirty, was) = (self.s.dirty, other.s.dirty);
+        *self.s = State { ram, ..unsafe { std::ptr::read(&raw const *other.s) } };
+        for p in (0..2048).filter(|p| dirty[*p] != 0 || was[*p] != 0 || pages.contains(p)) {
+            self.ram[p * 512..][..512].copy_from_slice(&other.ram[p * 512..][..512]);
+        }
+    }
+}

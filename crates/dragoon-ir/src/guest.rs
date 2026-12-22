@@ -15,7 +15,7 @@ pub struct SpaceId(pub u8);
 pub struct HelperId(pub u16);
 
 /// One guest register. Anything the guest can observe and a region may change belongs here, not only the
-/// general-purpose registers: a pending branch in a delay slot is a register too.
+/// general-purpose registers. The pc and the pending branch of a delay slot are not among them: exits carry those.
 #[derive(Clone, Debug)]
 pub struct RegDesc {
     /// Display name, used only when printing.

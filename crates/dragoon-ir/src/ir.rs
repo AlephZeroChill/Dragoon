@@ -181,6 +181,11 @@ pub enum Op {
         /** State to leave with. */
         exit: Snap,
     },
+    /// Writes every register in `exit` to the guest state, so that all are clean. The pc and cycles do not matter.
+    Sync {
+        /// The registers.
+        exit: Snap,
+    },
     /// Brings the guest state up to date from `exit`, then calls a helper. Arguments are `Function::args[args..][..n]`.
     Call {
         /** The helper. */
@@ -219,6 +224,9 @@ pub enum Pc {
 pub struct Snapshot {
     /// The guest pc.
     pub pc: Pc,
+    /// Where the guest goes after the instruction at `pc`, if that is not simply the next one: in a delay slot, the
+    /// target of the branch before it.
+    pub next: Option<Pc>,
     /// Cycles run but not yet added to the counter.
     pub cycles: u32,
     /// Index in [`Function::maps`]. Neighboring exits usually share one.
@@ -319,6 +327,7 @@ impl Op {
             | Op::Store { exit, .. }
             | Op::Guard { exit, .. }
             | Op::Poll { exit }
+            | Op::Sync { exit }
             | Op::Call { exit, .. } => Some(exit),
             _ => None,
         }
@@ -333,6 +342,7 @@ impl Op {
             | Op::Get(_)
             | Op::Tick(_)
             | Op::Poll { .. }
+            | Op::Sync { .. }
             | Op::Call { .. } => {}
             Op::Un(_, a) | Op::Cast(_, a) | Op::Load { base: a, .. } | Op::Guard { cond: a, .. } => f(a),
             Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store { base: a, value: b, .. } => {

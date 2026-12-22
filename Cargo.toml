@@ -13,5 +13,12 @@ publish = false
 unsafe_code = "deny"
 missing_docs = "warn"
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.test]
 opt-level = 1
+
+# Machine code generation is most of what the tests do.
+[profile.test.package."*"]
+opt-level = 2

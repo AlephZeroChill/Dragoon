@@ -22,6 +22,10 @@ struct State {
     /// The exit map for the current registers, if made.
     map: Option<u32>,
     params: Vec<(Reg, Value)>,
+    /// Whether registers are read from the guest state at the start, instead of coming from the predecessors.
+    reload: bool,
+    /// Those reads.
+    gets: Vec<Value>,
     insts: Vec<Value>,
     term: Option<Term>,
 }
@@ -33,12 +37,11 @@ pub struct Builder<'g> {
     blocks: Vec<State>,
     /// For each exit map, its block and whether that block had synced by then.
     maps: Vec<(usize, bool)>,
-    /// Reads of the guest state at the region's entry.
-    gets: Vec<Value>,
     /// Parameters whose incoming values have not been looked up yet.
     open: Vec<(usize, Reg)>,
     cur: usize,
     pc: u64,
+    next: Option<Pc>,
     pending: u32,
 }
 
@@ -48,7 +51,7 @@ impl<'g> Builder<'g> {
     pub fn new(guest: &'g Guest, entry: u64) -> Self {
         let f = Function { entry, ..Default::default() };
         let mut b =
-            Self { guest, f, blocks: vec![], maps: vec![], gets: vec![], open: vec![], cur: 0, pc: entry, pending: 0 };
+            Self { guest, f, blocks: vec![], maps: vec![], open: vec![], cur: 0, pc: entry, next: None, pending: 0 };
         b.block();
         b
     }
@@ -63,6 +66,8 @@ impl<'g> Builder<'g> {
             synced: false,
             map: None,
             params: vec![],
+            reload: self.blocks.is_empty(),
+            gets: vec![],
             insts: vec![],
             term: None,
         });
@@ -78,7 +83,32 @@ impl<'g> Builder<'g> {
 
     /// Sets the guest pc that later exits report.
     pub fn at(&mut self, pc: u64) {
-        self.pc = pc;
+        (self.pc, self.next) = (pc, None);
+    }
+
+    /// As [`Self::at`], for an instruction after which the guest goes to `next`.
+    pub fn at_delayed(&mut self, pc: u64, next: Pc) {
+        (self.pc, self.next) = (pc, Some(next));
+    }
+
+    /// Makes `b` read registers from the guest state when it starts. Every predecessor must end with all of them clean,
+    /// for example after [`Self::sync`].
+    pub fn reload(&mut self, b: Block) {
+        self.blocks[b.0 as usize].reload = true;
+    }
+
+    /// Writes all dirty registers to the guest state.
+    pub fn sync(&mut self) {
+        let exit = self.exit();
+        self.push(Op::Sync { exit }, None);
+        self.clean();
+    }
+
+    fn clean(&mut self) {
+        let s = &mut self.blocks[self.cur];
+        s.synced = true;
+        s.dirty.fill(false);
+        s.map = None;
     }
 
     /// Charges cycles for guest instructions that have run.
@@ -147,6 +177,11 @@ impl<'g> Builder<'g> {
         self.push(Op::Un(op, a), Some(ty))
     }
 
+    /// All bits of `a` inverted.
+    pub fn not(&mut self, a: Value) -> Value {
+        self.bin_imm(Bin::Xor, a, u64::MAX)
+    }
+
     /// `a` converted to `ty`.
     pub fn cast(&mut self, op: Cast, ty: Type, a: Value) -> Value {
         self.push(Op::Cast(op, a), Some(ty))
@@ -190,7 +225,7 @@ impl<'g> Builder<'g> {
     /// As [`Self::poll`], at a computed pc.
     pub fn poll_at(&mut self, pc: Value) {
         let exit = self.exit();
-        self.f.snaps[exit.0 as usize].pc = Pc::Value(pc);
+        self.go_to(exit, pc);
         self.push(Op::Poll { exit }, None);
     }
 
@@ -202,10 +237,7 @@ impl<'g> Builder<'g> {
         let guest = self.guest;
         let h = &guest.helpers[helper.0 as usize];
         let v = self.push(Op::Call { helper, args: first, n: args.len() as u8, exit }, h.ret);
-        let s = &mut self.blocks[self.cur];
-        s.synced = true;
-        s.dirty.fill(false);
-        s.map = None;
+        self.clean();
         for &r in &h.writes {
             let g = self.push(Op::Get(r), Some(guest.reg_type(r)));
             self.blocks[self.cur].now[r.0 as usize] = Some(g);
@@ -235,9 +267,14 @@ impl<'g> Builder<'g> {
     /// Ends the block by leaving the region at a computed pc.
     pub fn leave_to(&mut self, how: Leave, pc: Value) {
         let exit = self.exit();
-        self.f.snaps[exit.0 as usize].pc = Pc::Value(pc);
+        self.go_to(exit, pc);
         self.pending = 0;
         self.end(Term::Leave(how, exit));
+    }
+
+    fn go_to(&mut self, exit: Snap, pc: Value) {
+        let s = &mut self.f.snaps[exit.0 as usize];
+        (s.pc, s.next) = (Pc::Value(pc), None);
     }
 
     fn push(&mut self, op: Op, ty: Option<Type>) -> Value {
@@ -273,7 +310,7 @@ impl<'g> Builder<'g> {
             self.maps.push((self.cur, s.synced));
             self.maps.len() as u32 - 1
         });
-        self.f.snaps.push(Snapshot { pc: Pc::Const(self.pc), cycles: self.pending, map });
+        self.f.snaps.push(Snapshot { pc: Pc::Const(self.pc), next: self.next, cycles: self.pending, map });
         Snap(self.f.snaps.len() as u32 - 1)
     }
 
@@ -283,9 +320,9 @@ impl<'g> Builder<'g> {
             return v;
         }
         let ty = Some(self.guest.reg_type(r));
-        let v = if b == 0 {
+        let v = if self.blocks[b].reload {
             let v = self.make(Op::Get(r), ty);
-            self.gets.push(v);
+            self.blocks[b].gets.push(v);
             v
         } else {
             let v = self.make(Op::Param, ty);
@@ -365,16 +402,13 @@ impl<'g> Builder<'g> {
             self.blocks[b].term = Some(term);
         }
 
-        let mut first = std::mem::take(&mut self.gets);
-        first.append(&mut self.blocks[0].insts);
-        self.blocks[0].insts = first;
         self.f.blocks = self
             .blocks
             .into_iter()
-            .map(|b| BlockData {
-                params: b.params.iter().map(|p| p.1).collect(),
-                insts: b.insts,
-                term: b.term.unwrap(),
+            .map(|b| {
+                let mut insts = b.gets;
+                insts.extend(b.insts);
+                BlockData { params: b.params.iter().map(|p| p.1).collect(), insts, term: b.term.unwrap() }
             })
             .collect();
         remove_redundant_params(&mut self.f);
@@ -428,8 +462,10 @@ fn remove_redundant_params(f: &mut Function) {
     f.args.iter_mut().for_each(fix);
     f.maps.iter_mut().flatten().for_each(|(_, v)| fix(v));
     for s in &mut f.snaps {
-        if let Pc::Value(v) = &mut s.pc {
-            fix(v);
+        for pc in [Some(&mut s.pc), s.next.as_mut()].into_iter().flatten() {
+            if let Pc::Value(v) = pc {
+                fix(v);
+            }
         }
     }
     for (b, keep) in f.blocks.iter_mut().zip(&keep) {

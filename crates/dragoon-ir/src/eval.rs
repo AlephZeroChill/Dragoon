@@ -23,6 +23,8 @@ pub struct Machine {
     pub regs: Vec<u64>,
     /// The pc.
     pub pc: u64,
+    /// Where the guest goes after the instruction at `pc`, if that is not simply the next one.
+    pub next: Option<u64>,
     /// The cycle counter.
     pub cycles: u64,
     /// A poll leaves the region once the counter is past this.
@@ -70,7 +72,7 @@ pub enum Exit {
 
 /// Runs `f` from its entry. The guest state is exact when it returns.
 pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Exit {
-    assert_eq!(m.pc, f.entry, "entered at the wrong pc");
+    assert_eq!((m.pc, m.next), (f.entry, None), "entered at the wrong pc");
     for a in &f.assumptions {
         assert_eq!(host.assumed(a.key), a.value, "ran a region whose assumption {:#x} no longer holds", a.key);
     }
@@ -137,14 +139,20 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                     }
                     0
                 }
+                Op::Sync { exit } => {
+                    for &(r, x) in f.snap(exit).1 {
+                        m.regs[r.0 as usize] = v[x.0 as usize];
+                    }
+                    0
+                }
                 Op::Call { helper, args, n, exit } => {
                     let args: Vec<u64> = f.args[args as usize..][..n as usize].iter().map(|&a| x(a)).collect();
-                    let pc = m.pc;
+                    let pc = (m.pc, m.next);
                     sync(f, &v, m, exit);
                     let synced = m.regs.clone();
                     let r = host.call(m, helper, &args);
                     m.cycles -= u64::from(f.snap(exit).0.cycles);
-                    m.pc = pc;
+                    (m.pc, m.next) = pc;
                     for (i, (new, old)) in m.regs.iter().zip(&synced).enumerate() {
                         let may = g.helpers[helper.0 as usize].writes.iter().any(|w| w.0 as usize == i);
                         assert!(may || new == old, "helper changed register {i}, which it does not declare");
@@ -184,23 +192,24 @@ fn sync(f: &Function, v: &[u64], m: &mut Machine, exit: Snap) {
         m.regs[r.0 as usize] = v[x.0 as usize];
     }
     m.cycles += u64::from(s.cycles);
-    m.pc = match s.pc {
+    let pc = |pc| match pc {
         Pc::Const(pc) => pc,
         Pc::Value(x) => v[x.0 as usize],
     };
+    (m.pc, m.next) = (pc(s.pc), s.next.map(pc));
 }
 
 /// Runs a slow path with the exact state. If it resumes, dirty registers go back to being stale in the state, so that
 /// an exit that forgets one is caught.
 fn slow<T>(f: &Function, v: &[u64], m: &mut Machine, exit: Snap, h: impl FnOnce(&mut Machine) -> Slow<T>) -> Option<T> {
-    let (regs, pc) = (m.regs.clone(), m.pc);
+    let (regs, pc) = (m.regs.clone(), (m.pc, m.next));
     sync(f, v, m, exit);
-    let (exact, at) = (m.regs.clone(), m.pc);
+    let (exact, at) = (m.regs.clone(), (m.pc, m.next));
     match h(m) {
         Slow::Leave => None,
         Slow::Resume(x) => {
-            assert!(m.regs == exact && m.pc == at, "a slow path changed registers and resumed");
-            (m.regs, m.pc) = (regs, pc);
+            assert!(m.regs == exact && (m.pc, m.next) == at, "a slow path changed registers and resumed");
+            (m.regs, (m.pc, m.next)) = (regs, pc);
             m.cycles -= u64::from(f.snap(exit).0.cycles);
             Some(x)
         }

@@ -1,0 +1,17 @@
+[package]
+name = "dragoon-mips"
+description = "Decodes R4300 (MIPS III) integer code to Dragoon IR"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dragoon-ir = { path = "../dragoon-ir" }
+
+[dev-dependencies]
+dragoon-cranelift = { path = "../dragoon-cranelift" }
+libc = "0.2"
+
+[lints]
+workspace = true

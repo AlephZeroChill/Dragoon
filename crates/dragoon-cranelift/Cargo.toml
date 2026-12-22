@@ -1,0 +1,17 @@
+[package]
+name = "dragoon-cranelift"
+description = "Compiles Dragoon IR to machine code with Cranelift"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cranelift-codegen = "=0.138.2"
+cranelift-frontend = "=0.138.2"
+cranelift-native = "=0.138.2"
+dragoon-ir = { path = "../dragoon-ir" }
+libc = "0.2"
+
+[lints]
+workspace = true

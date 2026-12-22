@@ -63,6 +63,7 @@ impl Text<'_> {
             Op::Guard { cond, .. } => format!("guard v{}", cond.0),
             Op::Tick(n) => format!("tick {n}"),
             Op::Poll { .. } => "poll".into(),
+            Op::Sync { .. } => "sync".into(),
             Op::Call { helper, args, n, .. } => {
                 let args = &f.args[args as usize..][..n as usize];
                 format!("call {}({})", g.helpers[helper.0 as usize].name, list(args))
@@ -110,9 +111,13 @@ impl Display for Text<'_> {
         }
         for s in used {
             let (snap, map) = f.snap(s);
-            match snap.pc {
-                Pc::Const(pc) => write!(o, "s{}: pc={pc:#x}", s.0)?,
-                Pc::Value(v) => write!(o, "s{}: pc=v{}", s.0, v.0)?,
+            let pc = |pc| match pc {
+                Pc::Const(pc) => format!("{pc:#x}"),
+                Pc::Value(v) => format!("v{}", v.0),
+            };
+            write!(o, "s{}: pc={}", s.0, pc(snap.pc))?;
+            if let Some(next) = snap.next {
+                write!(o, ", next={}", pc(next))?;
             }
             write!(o, ", cycles+{}", snap.cycles)?;
             for (r, v) in map {

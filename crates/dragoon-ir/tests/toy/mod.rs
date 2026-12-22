@@ -4,7 +4,7 @@
 //! [`Emu::step`] is its interpreter and the source of truth. It must not use `dragoon_ir::sem`, or a mistake there would
 //! hide itself. [`lift`] is its decoder.
 
-use dragoon_ir::eval::{Exit, Host, Machine, Memory, Slow, run};
+use dragoon_ir::eval::{Exit, Host, Machine, Memory, Slow};
 use dragoon_ir::guest::*;
 use dragoon_ir::ir::*;
 use dragoon_ir::verify::verify;
@@ -46,7 +46,8 @@ pub enum Insn {
     Un(Un, u8, u8),
     Widen(u8, u8, bool),
     Narrow(u8, u8),
-    Set(Cmp, u8, u8, u8),
+    /// 1 if the comparison holds, or all ones for a mask.
+    Set(Cmp, bool, u8, u8, u8),
     Pick(u8, u8, u8, u8),
     /// Adds the mode.
     AddMode(u8, u8),
@@ -184,7 +185,7 @@ fn insn(rng: &mut Rng, len: u64) -> Insn {
         15 => Insn::Un(rng.pick(&[Un::Clz, Un::SExt8, Un::SExt16]), w(rng), w(rng)),
         16 => Insn::Widen(w(rng), n(rng), signed),
         17 => Insn::Narrow(nd(rng), w(rng)),
-        18 => Insn::Set(rng.pick(&CMPS), nd(rng), n(rng), n(rng)),
+        18 => Insn::Set(rng.pick(&CMPS), signed, nd(rng), n(rng), n(rng)),
         19 => Insn::Pick(nd(rng), n(rng), n(rng), n(rng)),
         20 => Insn::AddMode(nd(rng), n(rng)),
         21 if rng.below(3) == 0 => Insn::SetMode(rng.below(3) as u32),
@@ -372,6 +373,20 @@ pub struct Seen {
     pub params: usize,
 }
 
+/// How to cut a program into regions.
+#[derive(Clone, Copy, Debug)]
+pub struct Shape {
+    /// The most instructions in one.
+    pub size: usize,
+    /// Whether every block writes its registers back and the next one reads them again.
+    pub sync: bool,
+}
+
+/// Regions by pc and mode.
+pub type Cache = HashMap<(u64, u64), Function>;
+/// Runs a region. The key identifies it.
+pub type Engine<'a> = dyn FnMut((u64, u64), &Function, &mut Machine, &mut World) -> Exit + 'a;
+
 /// A toy machine and its program.
 #[derive(Clone)]
 pub struct Emu<'a> {
@@ -430,7 +445,10 @@ impl<'a> Emu<'a> {
             }
             Insn::Widen(d, a, s) => m.regs[d as usize] = extend(n(m, a).into(), 4, s),
             Insn::Narrow(d, a) => m.regs[d as usize] = n(m, a).into(),
-            Insn::Set(op, d, a, b) => m.regs[d as usize] = holds(op, n(m, a), n(m, b)).into(),
+            Insn::Set(op, mask, d, a, b) => {
+                let one = if mask { u64::from(u32::MAX) } else { 1 };
+                m.regs[d as usize] = if holds(op, n(m, a), n(m, b)) { one } else { 0 };
+            }
             Insn::Pick(d, c, a, b) => m.regs[d as usize] = n(m, if n(m, c) != 0 { a } else { b }).into(),
             Insn::AddMode(d, a) => m.regs[d as usize] = n(m, a).wrapping_add(m.regs[MODE] as u32).into(),
             Insn::SetMode(x) => {
@@ -522,21 +540,22 @@ impl<'a> Emu<'a> {
         while !self.step() {}
     }
 
-    /// The same through regions of up to `size` guest instructions, built on demand.
-    pub fn regions(&mut self, g: &Guest, size: usize, cache: &mut HashMap<(u64, u64), Function>, seen: &mut Seen) {
+    /// The same through regions, each built on demand and then run by `engine`.
+    pub fn regions(&mut self, g: &Guest, shape: Shape, cache: &mut Cache, engine: &mut Engine, seen: &mut Seen) {
         loop {
-            let f = cache.entry((self.m.pc, self.world.mode)).or_insert_with(|| {
-                let f = lift(g, self.code, self.m.pc, self.world.mode, size);
+            let key = (self.m.pc, self.world.mode);
+            let f = cache.entry(key).or_insert_with(|| {
+                let f = lift(g, self.code, self.m.pc, self.world.mode, shape);
                 if let Err(e) = verify(g, &f) {
                     panic!("{e}\n{}", f.display(g));
                 }
                 seen.regions += 1;
                 seen.params += f.blocks.iter().map(|b| b.params.len()).sum::<usize>();
-                seen.loops +=
-                    f.blocks.iter().enumerate().filter(|(i, b)| b.term.edges().any(|e| e.to.0 as usize <= *i)).count();
+                let back = |(i, b): &(usize, &BlockData)| b.term.edges().any(|e| e.to.0 as usize <= *i);
+                seen.loops += f.blocks.iter().enumerate().filter(back).count();
                 f
             });
-            match run(g, f, &mut self.m, &mut self.world) {
+            match engine(key, f, &mut self.m, &mut self.world) {
                 Exit::Deadline => {
                     seen.deadline += 1;
                     return;
@@ -572,13 +591,13 @@ fn pad(bytes: u8, signed: bool) -> Access {
     Access { space: PAD, bytes, big: false, signed }
 }
 
-/// Decodes up to `size` instructions reachable from `pc` into one region.
-pub fn lift(g: &Guest, code: &[Insn], pc: u64, mode: u64, size: usize) -> Function {
+/// Decodes the instructions reachable from `pc` into one region.
+pub fn lift(g: &Guest, code: &[Insn], pc: u64, mode: u64, shape: Shape) -> Function {
     // Find the instructions, and those that need a block of their own.
     let entry = pc as usize / 4;
     let (mut inside, mut heads, mut todo) = (BTreeSet::new(), BTreeSet::new(), vec![entry]);
     while let Some(at) = todo.pop() {
-        if inside.len() == size || !inside.insert(at) {
+        if inside.len() == shape.size || !inside.insert(at) {
             continue;
         }
         let (falls, to) = match code[at] {
@@ -611,7 +630,13 @@ pub fn lift(g: &Guest, code: &[Insn], pc: u64, mode: u64, size: usize) -> Functi
             b.poll();
         }
         match blocks.get(&to) {
-            Some(&t) => b.jump(t),
+            Some(&t) => {
+                if shape.sync {
+                    b.sync();
+                    b.reload(t);
+                }
+                b.jump(t)
+            }
             None => b.leave(how),
         }
     };
@@ -649,10 +674,10 @@ pub fn lift(g: &Guest, code: &[Insn], pc: u64, mode: u64, size: usize) -> Functi
                     let v = b.cast(Cast::Trunc, Type::I32, a);
                     b.write(r(d), v);
                 }
-                Insn::Set(op, d, x, y) => {
+                Insn::Set(op, mask, d, x, y) => {
                     let (x, y) = (b.read(r(x)), b.read(r(y)));
                     let c = b.cmp(op, x, y);
-                    let v = b.cast(Cast::ZExt, Type::I32, c);
+                    let v = b.cast(if mask { Cast::SExt } else { Cast::ZExt }, Type::I32, c);
                     b.write(r(d), v);
                 }
                 Insn::Pick(d, c, x, y) => {

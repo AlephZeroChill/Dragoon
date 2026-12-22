@@ -112,8 +112,10 @@ impl<'a> Verifier<'a> {
     fn exit(&self, s: Snap, b: usize, at: usize) -> Result<(), String> {
         check!((s.0 as usize) < self.f.snaps.len(), "s{} does not exist", s.0);
         let (snap, map) = self.f.snap(s);
-        if let Pc::Value(v) = snap.pc {
-            check!(self.usable(v, b, at)? != Type::I1, "s{}: pc is a condition", s.0);
+        for pc in [Some(snap.pc), snap.next].into_iter().flatten() {
+            if let Pc::Value(v) = pc {
+                check!(self.usable(v, b, at)? != Type::I1, "s{}: pc is a condition", s.0);
+            }
         }
         check!(map.is_sorted_by(|x, y| x.0 < y.0), "s{}: registers out of order", s.0);
         for &(r, v) in map {
@@ -161,8 +163,9 @@ impl<'a> Verifier<'a> {
                 check!(i.ty.is_some_and(|t| t.cut(a.value) == a.value), "constant does not fit");
                 i.ty
             }
-            Op::Bin(_, x, y) => {
+            Op::Bin(op, x, y) => {
                 check!(ty(x)? == ty(y)?, "operand types differ");
+                check!(ty(x)? != Type::I1 || matches!(op, Bin::And | Bin::Or | Bin::Xor), "arithmetic on conditions");
                 Some(ty(x)?)
             }
             Op::Un(_, x) => {
@@ -174,8 +177,9 @@ impl<'a> Verifier<'a> {
                 check!(if op == Cast::Trunc { to != 0 && to < from } else { to > from }, "bad conversion");
                 i.ty
             }
-            Op::Cmp(_, x, y) => {
+            Op::Cmp(op, x, y) => {
                 check!(ty(x)? == ty(y)?, "operand types differ");
+                check!(ty(x)? != Type::I1 || matches!(op, Cmp::Eq | Cmp::Ne), "conditions have no order");
                 Some(Type::I1)
             }
             Op::Select(c, x, y) => {
@@ -198,12 +202,13 @@ impl<'a> Verifier<'a> {
                 check!(ty(cond)? == Type::I1, "guard on a non-condition");
                 None
             }
-            Op::Tick(_) | Op::Poll { .. } => None,
+            Op::Tick(_) | Op::Poll { .. } | Op::Sync { .. } => None,
             Op::Call { helper, args, n, .. } => {
                 let h = self.g.helpers.get(helper.0 as usize).ok_or("no such helper")?;
                 let args = self.f.args.get(args as usize..args as usize + n as usize).ok_or("bad arguments")?;
                 let types = args.iter().map(|&a| ty(a)).collect::<Result<Vec<_>, _>>()?;
                 check!(types == h.params, "wrong arguments for {}", h.name);
+                check!(!types.contains(&Type::I1) && h.ret != Some(Type::I1), "{} uses conditions", h.name);
                 h.ret
             }
         };
@@ -245,7 +250,7 @@ impl<'a> Verifier<'a> {
                     exit(s, &mut now)?;
                 }
                 match op {
-                    Op::Call { .. } => now.clear(),
+                    Op::Call { .. } | Op::Sync { .. } => now.clear(),
                     Op::Get(r) => check!(!now.contains(&r), "b{b}: v{} reads a dirty register", v.0),
                     _ => {}
                 }

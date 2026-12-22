@@ -1,0 +1,573 @@
+//! Dragoon IR to Cranelift IR, one instruction at a time.
+
+use crate::{Exit, Handlers, Layout};
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{self as clif, AbiParam, InstBuilder, MemFlagsData, SigRef, types};
+use cranelift_codegen::isa::{CallConv, TargetIsa};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use dragoon_ir::Guest;
+use dragoon_ir::guest::{Reg, Space, Storage};
+use dragoon_ir::ir::{Access, Bin, Block, Cast, Cmp, Edge, Function, Leave, Op, Pc, Snap, Term, Type, Un, Value};
+
+struct Lower<'a, 'b> {
+    fb: FunctionBuilder<'b>,
+    g: &'a Guest,
+    f: &'a Function,
+    layout: &'a Layout,
+    handlers: &'a Handlers,
+    exits: &'a [Exit],
+    state: clif::Value,
+    /// Pointers to the memory spaces the region uses.
+    bases: Vec<Option<clif::Value>>,
+    values: Vec<Option<clif::Value>>,
+    blocks: Vec<clif::Block>,
+    sigs: [SigRef; 3],
+    region: SigRef,
+    /// The cycle counter. In memory it would cost 9 to 16% (`docs/registers.md`).
+    count: Variable,
+}
+
+const TRUSTED: MemFlagsData = MemFlagsData::trusted();
+
+fn signature(cc: CallConv, params: usize, returns: usize) -> clif::Signature {
+    let mut s = clif::Signature::new(cc);
+    s.params = vec![AbiParam::new(types::I64); params];
+    s.returns = vec![AbiParam::new(types::I64); returns];
+    s
+}
+
+/// What regions look like to each other. The convention saves no registers, so entering one costs nothing.
+fn region() -> clif::Signature {
+    signature(CallConv::Tail, 1, 1)
+}
+
+/// `fn(state, code)`: calls the region at `code`.
+pub(crate) fn entry(func: &mut clif::Function, ctx: &mut FunctionBuilderContext, isa: &dyn TargetIsa) {
+    func.signature = signature(isa.default_call_conv(), 2, 1);
+    let mut fb = FunctionBuilder::new(func, ctx);
+    let sig = fb.import_signature(region());
+    let b = fb.create_block();
+    fb.append_block_params_for_function_params(b);
+    fb.switch_to_block(b);
+    let (state, code) = (fb.block_params(b)[0], fb.block_params(b)[1]);
+    let call = fb.ins().call_indirect(sig, code, &[state]);
+    let exit = fb.inst_results(call)[0];
+    fb.ins().return_(&[exit]);
+    fb.seal_all_blocks();
+    fb.finalize(isa.frontend_config());
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower(
+    func: &mut clif::Function,
+    ctx: &mut FunctionBuilderContext,
+    isa: &dyn TargetIsa,
+    g: &Guest,
+    f: &Function,
+    layout: &Layout,
+    handlers: &Handlers,
+    exits: &[Exit],
+) {
+    let cc = isa.default_call_conv();
+    func.signature = region();
+    let mut fb = FunctionBuilder::new(func, ctx);
+    let sigs = [(3, 2), (4, 1), (6, 1)].map(|(p, r)| fb.import_signature(signature(cc, p, r)));
+    let region = fb.import_signature(region());
+    let blocks: Vec<_> = f.blocks.iter().map(|_| fb.create_block()).collect();
+    fb.append_block_params_for_function_params(blocks[0]);
+    fb.switch_to_block(blocks[0]);
+    let state = fb.block_params(blocks[0])[0];
+
+    let mut used = vec![false; g.spaces.len()];
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let Op::Load { acc, .. } | Op::Store { acc, .. } = f.inst(*i).op {
+            used[acc.space.0 as usize] = true;
+        }
+    }
+    let bases =
+        used.iter().zip(&layout.bases).map(|(&used, &at)| used.then(|| fb.ins().load(types::I64, TRUSTED, state, at)));
+    let bases = bases.collect();
+
+    let count = fb.declare_var(types::I64);
+    let c = fb.ins().load(types::I64, TRUSTED, state, layout.cycles);
+    fb.def_var(count, c);
+    let values = vec![None; f.insts.len()];
+    let mut l = Lower { fb, g, f, layout, handlers, exits, state, bases, values, blocks, sigs, region, count };
+    for (b, data) in f.blocks.iter().enumerate() {
+        for &p in &data.params {
+            let v = l.fb.append_block_param(l.blocks[b], ty(f.inst(p).ty.unwrap()));
+            l.values[p.0 as usize] = Some(v);
+        }
+    }
+    // Definitions must be lowered before their uses. The builder makes blocks in any order, so go by dominance.
+    for b in order(f) {
+        if b != 0 {
+            l.fb.switch_to_block(l.blocks[b]);
+        }
+        l.block(b);
+    }
+    l.fb.seal_all_blocks();
+    l.fb.finalize(isa.frontend_config());
+}
+
+/// Reverse postorder.
+fn order(f: &Function) -> Vec<usize> {
+    let (mut out, mut seen, mut stack) = (vec![], vec![false; f.blocks.len()], vec![(0, 0)]);
+    seen[0] = true;
+    while let Some((b, i)) = stack.pop() {
+        match f.blocks[b].term.edges().nth(i) {
+            Some(e) => {
+                stack.push((b, i + 1));
+                let to = e.to.0 as usize;
+                if !std::mem::replace(&mut seen[to], true) {
+                    stack.push((to, 0));
+                }
+            }
+            None => out.push(b),
+        }
+    }
+    out.reverse();
+    out
+}
+
+fn ty(t: Type) -> clif::Type {
+    match t {
+        Type::I1 => types::I8,
+        Type::I32 => types::I32,
+        Type::I64 => types::I64,
+    }
+}
+
+fn sized(bytes: u8) -> clif::Type {
+    clif::Type::int(u16::from(bytes) * 8).unwrap()
+}
+
+impl Lower<'_, '_> {
+    fn v(&self, v: Value) -> clif::Value {
+        self.values[v.0 as usize].expect("used before it is defined")
+    }
+
+    fn ty(&self, v: Value) -> Type {
+        self.f.inst(v).ty.unwrap()
+    }
+
+    fn iconst(&mut self, t: Type, x: u64) -> clif::Value {
+        self.fb.ins().iconst(ty(t), t.cut(x) as i64)
+    }
+
+    fn imm64(&mut self, x: u64) -> clif::Value {
+        self.fb.ins().iconst(types::I64, x as i64)
+    }
+
+    fn put(&mut self, v: clif::Value, at: i32) {
+        self.fb.ins().store(TRUSTED, v, self.state, at);
+    }
+
+    fn block(&mut self, b: usize) {
+        let f = self.f;
+        for &v in &f.blocks[b].insts {
+            self.values[v.0 as usize] = self.inst(f.inst(v).op, f.inst(v).ty);
+        }
+        match &f.blocks[b].term {
+            Term::Jump(e) => {
+                let (to, args) = self.edge(e);
+                self.fb.ins().jump(to, &args);
+            }
+            Term::Branch(c, t, e) => {
+                let c = self.v(*c);
+                let ((t, ta), (e, ea)) = (self.edge(t), self.edge(e));
+                self.fb.ins().brif(c, t, &ta, e, &ea);
+            }
+            Term::Leave(how, s) => {
+                if !matches!(how, Leave::Stop(_)) {
+                    self.link(*s);
+                }
+                self.leave(*s);
+            }
+        }
+    }
+
+    fn edge(&self, e: &Edge) -> (clif::Block, Vec<clif::BlockArg>) {
+        let Block(to) = e.to;
+        (self.blocks[to as usize], e.args.iter().map(|&a| self.v(a).into()).collect())
+    }
+
+    /// Writes the dirty registers back.
+    fn registers(&mut self, s: Snap) {
+        for &(Reg(r), v) in self.f.snap(s).1 {
+            let v = self.v(v);
+            self.put(v, self.g.regs[r as usize].offset as i32);
+        }
+    }
+
+    /// Writes what the exit table cannot know.
+    fn sync(&mut self, s: Snap) {
+        self.registers(s);
+        self.save_cycles();
+        let (snap, _) = self.f.snap(s);
+        for (pc, at) in [(Some(snap.pc), self.layout.pc), (snap.next, self.layout.next)] {
+            if let Some(Pc::Value(v)) = pc {
+                let wide = self.wide(v);
+                self.put(wide, at);
+            }
+        }
+    }
+
+    fn save_cycles(&mut self) {
+        let c = self.fb.use_var(self.count);
+        self.put(c, self.layout.cycles);
+    }
+
+    fn tick(&mut self, n: u32) {
+        if n != 0 {
+            let c = self.fb.use_var(self.count);
+            let c = self.fb.ins().iadd_imm_s(c, i64::from(n));
+            self.fb.def_var(self.count, c);
+        }
+    }
+
+    /// Jumps to the region for the exit's pc if there is one. The code after this is for when there is not.
+    fn link(&mut self, s: Snap) {
+        let (snap, _) = self.f.snap(s);
+        let (Some(links), None) = (self.layout.links, snap.next) else { return };
+        // Without a computed pc the place in the table is known now.
+        let (pc, at) = match snap.pc {
+            Pc::Const(pc) => (self.imm64(pc), Err(links.index(pc) as i32 * 16)),
+            Pc::Value(v) => {
+                let pc = self.wide(v);
+                let i = self.fb.ins().ushr_imm_u(pc, i64::from(links.shift));
+                let i = self.fb.ins().band_imm_u(i, (1 << links.bits) - 1);
+                (pc, Ok(self.fb.ins().ishl_imm_u(i, 4)))
+            }
+        };
+        let table = self.fb.ins().load(types::I64, TRUSTED, self.state, links.table);
+        let (entry, offset) = match at {
+            Ok(at) => (self.fb.ins().iadd(table, at), 0),
+            Err(offset) => (table, offset),
+        };
+        let found = self.fb.ins().load(types::I64, TRUSTED, entry, offset);
+        let hit = self.fb.ins().icmp(IntCC::Equal, found, pc);
+        let (go, cold) = self.unless(hit);
+        self.fb.switch_to_block(go);
+        self.registers(s);
+        self.tick(snap.cycles);
+        self.save_cycles();
+        let code = self.fb.ins().load(types::I64, TRUSTED, entry, offset + 8);
+        self.fb.ins().return_call_indirect(self.region, code, &[self.state]);
+        self.fb.switch_to_block(cold);
+    }
+
+    fn exit(&mut self, s: Snap) -> clif::Value {
+        self.imm64(&raw const self.exits[s.0 as usize] as u64)
+    }
+
+    fn leave(&mut self, s: Snap) {
+        self.sync(s);
+        let e = self.exit(s);
+        self.fb.ins().return_(&[e]);
+    }
+
+    /// Continues in a new block if `ok`. Gives the cold block for the other case, which is current afterwards.
+    fn unless(&mut self, ok: clif::Value) -> (clif::Block, clif::Block) {
+        let (go, cold) = (self.fb.create_block(), self.fb.create_block());
+        self.fb.set_cold_block(cold);
+        self.fb.ins().brif(ok, go, &[], cold, &[]);
+        self.fb.switch_to_block(cold);
+        (go, cold)
+    }
+
+    fn wide(&mut self, v: Value) -> clif::Value {
+        match self.ty(v) {
+            Type::I64 => self.v(v),
+            _ => {
+                let v = self.v(v);
+                self.fb.ins().uextend(types::I64, v)
+            }
+        }
+    }
+
+    fn call(&mut self, sig: usize, target: usize, args: &[clif::Value]) -> Vec<clif::Value> {
+        let target = self.imm64(target as u64);
+        let call = self.fb.ins().call_indirect(self.sigs[sig], target, args);
+        let r = self.fb.inst_results(call).to_vec();
+        // A handler may have moved the counter.
+        let c = self.fb.ins().load(types::I64, TRUSTED, self.state, self.layout.cycles);
+        self.fb.def_var(self.count, c);
+        r
+    }
+
+    /// Leaves if a slow path said so. It has applied the exit itself, which the low bit reports.
+    fn leave_if(&mut self, leave: clif::Value, s: Snap, go: clif::Block, args: &[clif::BlockArg]) {
+        let out = self.fb.create_block();
+        self.fb.set_cold_block(out);
+        self.fb.ins().brif(leave, out, &[], go, args);
+        self.fb.switch_to_block(out);
+        let e = self.imm64(&raw const self.exits[s.0 as usize] as u64 | 1);
+        self.fb.ins().return_(&[e]);
+        self.fb.switch_to_block(go);
+    }
+
+    /// The address, whether it is plain memory, and its offset in the space.
+    fn address(&mut self, acc: Access, base: Value, offset: i32) -> (clif::Value, Option<clif::Value>, clif::Value) {
+        let s: &Space = &self.g.spaces[acc.space.0 as usize];
+        let t = s.addr;
+        let base = self.v(base);
+        let addr = if offset == 0 { base } else { self.fb.ins().iadd_imm_s(base, i64::from(offset)) };
+        // The alignment and range checks are one comparison.
+        let low = u64::from(acc.bytes) - 1;
+        let (mask, value) = (t.cut(s.check_mask | low), s.check_value & !low);
+        let plain = (mask != 0).then(|| {
+            let mask = self.iconst(t, mask);
+            let value = self.iconst(t, value);
+            let bits = self.fb.ins().band(addr, mask);
+            self.fb.ins().icmp(IntCC::Equal, bits, value)
+        });
+        let mask = self.iconst(t, s.offset_mask);
+        let at = self.fb.ins().band(addr, mask);
+        let widen = |l: &mut Self, v| if t == Type::I64 { v } else { l.fb.ins().uextend(types::I64, v) };
+        let (addr, at) = (widen(self, addr), widen(self, at));
+        (addr, plain, at)
+    }
+
+    /// The host address of guest byte `at`, and whether host order differs from the access's.
+    fn host(&mut self, acc: Access, at: clif::Value) -> (clif::Value, bool) {
+        let space = acc.space.0 as usize;
+        let (at, swap) = match self.g.spaces[space].storage {
+            Storage::Bytes => (at, acc.big && acc.bytes > 1),
+            Storage::HostWords if acc.bytes < 4 => {
+                (self.fb.ins().bxor_imm_s(at, i64::from(4 - acc.bytes)), !acc.big && acc.bytes > 1)
+            }
+            Storage::HostWords => (at, !acc.big),
+        };
+        (self.fb.ins().iadd(self.bases[space].unwrap(), at), swap)
+    }
+
+    /// Words of a doubleword in [`Storage::HostWords`] are in guest order.
+    fn halves(&self, acc: Access) -> bool {
+        acc.bytes == 8 && self.g.spaces[acc.space.0 as usize].storage == Storage::HostWords
+    }
+
+    fn inst(&mut self, op: Op, result: Option<Type>) -> Option<clif::Value> {
+        Some(match op {
+            Op::Param => unreachable!(),
+            Op::Const(x) => self.iconst(result.unwrap(), x),
+            Op::Assumed(i) => self.iconst(result.unwrap(), self.f.assumptions[i as usize].value),
+            Op::Bin(op, a, b) => self.bin(op, self.ty(a), self.v(a), self.v(b)),
+            Op::Un(op, a) => {
+                let (t, a) = (ty(self.ty(a)), self.v(a));
+                let mut low = |t2| {
+                    let x = self.fb.ins().ireduce(t2, a);
+                    self.fb.ins().sextend(t, x)
+                };
+                match op {
+                    Un::Clz => self.fb.ins().clz(a),
+                    Un::SExt8 => low(types::I8),
+                    Un::SExt16 => low(types::I16),
+                }
+            }
+            Op::Cast(op, a) => {
+                let (from, to, a) = (self.ty(a), ty(result.unwrap()), self.v(a));
+                match op {
+                    Cast::ZExt => self.fb.ins().uextend(to, a),
+                    Cast::SExt if from == Type::I1 => {
+                        let x = self.fb.ins().uextend(to, a);
+                        self.fb.ins().ineg(x)
+                    }
+                    Cast::SExt => self.fb.ins().sextend(to, a),
+                    Cast::Trunc => {
+                        let x = self.fb.ins().ireduce(to, a);
+                        if to == types::I8 { self.fb.ins().band_imm_s(x, 1) } else { x }
+                    }
+                }
+            }
+            Op::Cmp(op, a, b) => {
+                let cc = match op {
+                    Cmp::Eq => IntCC::Equal,
+                    Cmp::Ne => IntCC::NotEqual,
+                    Cmp::SLt => IntCC::SignedLessThan,
+                    Cmp::SLe => IntCC::SignedLessThanOrEqual,
+                    Cmp::ULt => IntCC::UnsignedLessThan,
+                    Cmp::ULe => IntCC::UnsignedLessThanOrEqual,
+                };
+                let (a, b) = (self.v(a), self.v(b));
+                self.fb.ins().icmp(cc, a, b)
+            }
+            Op::Select(c, a, b) => {
+                let (c, a, b) = (self.v(c), self.v(a), self.v(b));
+                self.fb.ins().select(c, a, b)
+            }
+            Op::Get(r) => {
+                let d = &self.g.regs[r.0 as usize];
+                self.fb.ins().load(ty(d.ty), TRUSTED, self.state, d.offset as i32)
+            }
+            Op::Load { acc, base, offset, exit } => self.load(acc, base, offset, exit, result.unwrap()),
+            Op::Store { acc, base, offset, value, exit } => {
+                self.store(acc, base, offset, value, exit);
+                return None;
+            }
+            Op::Guard { cond, exit } => {
+                let c = self.v(cond);
+                let (go, _) = self.unless(c);
+                self.leave(exit);
+                self.fb.switch_to_block(go);
+                return None;
+            }
+            Op::Tick(n) => {
+                self.tick(n);
+                return None;
+            }
+            Op::Poll { exit } => {
+                let c = self.fb.use_var(self.count);
+                let c = match self.f.snap(exit).0.cycles {
+                    0 => c,
+                    n => self.fb.ins().iadd_imm_s(c, i64::from(n)),
+                };
+                let deadline = self.fb.ins().load(types::I64, TRUSTED, self.state, self.layout.deadline);
+                let ok = self.fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, c, deadline);
+                let (go, _) = self.unless(ok);
+                self.leave(exit);
+                self.fb.switch_to_block(go);
+                return None;
+            }
+            Op::Sync { exit } => {
+                self.registers(exit);
+                return None;
+            }
+            Op::Call { helper, args, n, exit } => {
+                self.sync(exit);
+                let mut list = vec![self.state, self.exit(exit)];
+                for &a in &self.f.args[args as usize..][..n as usize] {
+                    list.push(self.wide(a));
+                }
+                assert!(list.len() <= 6, "a helper takes at most four arguments");
+                while list.len() < 6 {
+                    list.push(self.imm64(0));
+                }
+                let r = self.call(2, self.handlers.helpers[helper.0 as usize] as usize, &list)[0];
+                match result? {
+                    Type::I64 => r,
+                    t => self.fb.ins().ireduce(ty(t), r),
+                }
+            }
+        })
+    }
+
+    fn load(&mut self, acc: Access, base: Value, offset: i32, exit: Snap, to: Type) -> clif::Value {
+        let (addr, plain, at) = self.address(acc, base, offset);
+        let done = self.fb.create_block();
+        let result = self.fb.append_block_param(done, ty(to));
+        if let Some(plain) = plain {
+            let (go, _) = self.unless(plain);
+            self.sync(exit);
+            let args = [self.state, self.exit(exit), addr];
+            let r = self.call(0, self.handlers.load as usize, &args);
+            let raw = if acc.bytes == 8 { r[0] } else { self.fb.ins().ireduce(sized(acc.bytes), r[0]) };
+            let v = self.extend(acc, raw, to);
+            self.leave_if(r[1], exit, done, &[v.into()]);
+            self.fb.switch_to_block(go);
+        }
+        let (host, swap) = self.host(acc, at);
+        let raw = self.fb.ins().load(sized(acc.bytes), TRUSTED, host, 0);
+        let raw = if self.halves(acc) { self.fb.ins().rotl_imm_u(raw, 32) } else { raw };
+        let raw = if swap { self.fb.ins().bswap(raw) } else { raw };
+        let v = self.extend(acc, raw, to);
+        self.fb.ins().jump(done, &[v.into()]);
+        self.fb.switch_to_block(done);
+        result
+    }
+
+    fn extend(&mut self, acc: Access, raw: clif::Value, to: Type) -> clif::Value {
+        match (u32::from(acc.bytes) * 8 == to.bits(), acc.signed) {
+            (true, _) => raw,
+            (_, true) => self.fb.ins().sextend(ty(to), raw),
+            (_, false) => self.fb.ins().uextend(ty(to), raw),
+        }
+    }
+
+    fn store(&mut self, acc: Access, base: Value, offset: i32, value: Value, exit: Snap) {
+        let (addr, plain, at) = self.address(acc, base, offset);
+        let space = &self.g.spaces[acc.space.0 as usize];
+        let entry = |l: &mut Self, shift: u8| {
+            let i = l.fb.ins().ushr_imm_u(at, i64::from(shift));
+            l.fb.ins().iadd(l.state, i)
+        };
+        let protect = space.protect.map(|p| {
+            let e = entry(self, p.shift);
+            let p = self.fb.ins().load(types::I8, TRUSTED, e, p.offset as i32);
+            self.fb.ins().icmp_imm_u(IntCC::Equal, p, 0)
+        });
+        let ok = match (plain, protect) {
+            (Some(a), Some(b)) => Some(self.fb.ins().band(a, b)),
+            (a, b) => a.or(b),
+        };
+        let raw = self.v(value);
+        let raw = if self.ty(value).bits() == u32::from(acc.bytes) * 8 {
+            raw
+        } else {
+            self.fb.ins().ireduce(sized(acc.bytes), raw)
+        };
+        let done = self.fb.create_block();
+        if let Some(ok) = ok {
+            let (go, _) = self.unless(ok);
+            self.sync(exit);
+            let wide = if acc.bytes == 8 { raw } else { self.fb.ins().uextend(types::I64, raw) };
+            let args = [self.state, self.exit(exit), addr, wide];
+            let leave = self.call(1, self.handlers.store as usize, &args)[0];
+            self.leave_if(leave, exit, done, &[]);
+            self.fb.switch_to_block(go);
+        }
+        let (host, swap) = self.host(acc, at);
+        let raw = if swap { self.fb.ins().bswap(raw) } else { raw };
+        let raw = if self.halves(acc) { self.fb.ins().rotl_imm_u(raw, 32) } else { raw };
+        self.fb.ins().store(TRUSTED, raw, host, 0);
+        if let Some(d) = space.dirty {
+            let e = entry(self, d.shift);
+            let one = self.fb.ins().iconst(types::I8, 1);
+            self.fb.ins().store(TRUSTED, one, e, d.offset as i32);
+        }
+        self.fb.ins().jump(done, &[]);
+        self.fb.switch_to_block(done);
+    }
+
+    fn bin(&mut self, op: Bin, t: Type, a: clif::Value, b: clif::Value) -> clif::Value {
+        // A divisor that cannot trap, and whether the real one was zero.
+        let divisor = |l: &mut Self, signed: bool| {
+            let zero = l.fb.ins().icmp_imm_u(IntCC::Equal, b, 0);
+            let mut bad = zero;
+            if signed {
+                let min = l.iconst(t, 1 << (t.bits() - 1));
+                let min = l.fb.ins().icmp(IntCC::Equal, a, min);
+                let minus = l.fb.ins().icmp_imm_s(IntCC::Equal, b, -1);
+                let over = l.fb.ins().band(min, minus);
+                bad = l.fb.ins().bor(zero, over);
+            }
+            let one = l.iconst(t, 1);
+            (l.fb.ins().select(bad, one, b), zero)
+        };
+        match op {
+            Bin::Add => self.fb.ins().iadd(a, b),
+            Bin::Sub => self.fb.ins().isub(a, b),
+            Bin::Mul => self.fb.ins().imul(a, b),
+            Bin::MulHiS => self.fb.ins().smulhi(a, b),
+            Bin::MulHiU => self.fb.ins().umulhi(a, b),
+            Bin::And => self.fb.ins().band(a, b),
+            Bin::Or => self.fb.ins().bor(a, b),
+            Bin::Xor => self.fb.ins().bxor(a, b),
+            Bin::Shl => self.fb.ins().ishl(a, b),
+            Bin::ShrS => self.fb.ins().sshr(a, b),
+            Bin::ShrU => self.fb.ins().ushr(a, b),
+            Bin::Rotr => self.fb.ins().rotr(a, b),
+            Bin::DivS | Bin::DivU | Bin::RemS | Bin::RemU => {
+                let (d, zero) = divisor(self, matches!(op, Bin::DivS | Bin::RemS));
+                let x = match op {
+                    Bin::DivS => self.fb.ins().sdiv(a, d),
+                    Bin::DivU => self.fb.ins().udiv(a, d),
+                    Bin::RemS => self.fb.ins().srem(a, d),
+                    _ => self.fb.ins().urem(a, d),
+                };
+                let otherwise = if matches!(op, Bin::DivS | Bin::DivU) { self.iconst(t, 0) } else { a };
+                self.fb.ins().select(zero, otherwise, x)
+            }
+        }
+    }
+}

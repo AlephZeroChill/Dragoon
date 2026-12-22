@@ -7,6 +7,8 @@
   [memory-ordering.md](memory-ordering.md#rounds-parallel-cores-with-rollback).
 - **How to keep guest memory order on AArch64** if cores run freely instead.
 - **Tail calls or host return prediction.** See [below](#one-entry-convention).
+- **Which registers stay live across blocks.** Little is gained on a modern x86-64 CPU. Game code and a second CPU decide. See
+  [registers.md](registers.md#what-follows).
 
 ## Made
 
@@ -45,17 +47,24 @@ Three choices in the [IR](ir.md) carry this:
 
 ### One entry convention
 
-*Planned, not built.* The interpreter, copy-and-patch pieces and compiled regions should jump to each other through one
+*Partly built.* The interpreter, copy-and-patch pieces and compiled regions should jump to each other through one
 calling convention per host, so that changing level costs one jump.
 
 - Clang's `musttail` with `preserve_none` compiles to a single jump on x86-64 Linux and Windows and on AArch64 Linux and
   macOS (Clang 23.1.6). Rust's own guaranteed tail calls are still unstable (1.100).
 - Clang says the ABI of `preserve_none` [may change](https://clang.llvm.org/docs/AttributeReference.html#preserve-none),
   so the build must test which registers it uses instead of assuming.
-- Cranelift 0.138.2 has no matching convention, so the step 4 prototype needs a small adapter at region edges.
+- Cranelift 0.138.2 has no matching convention. The prototype's regions use its own tail-call convention, which needs
+  frame pointers, and one compiled adapter to enter from Rust.
+- The next region is found in a table indexed by guest pc. One table entry is cleared to unlink a region, however many
+  others jump to it. This made the prototype's code [24% faster](registers.md).
 
 **Open question:** jumping everywhere gives up the host's return prediction, which Poyo gets from real calls and returns.
 `leave call` and `leave return` keep both choices open until it can be measured.
+
+### The cycle counter lives in a host register
+
+In memory it made code 9 to 16% slower. See [registers.md](registers.md#where-the-rest-of-the-cost-is).
 
 ### Beat the improved Greedent64
 
@@ -64,8 +73,8 @@ version. Otherwise part of the gain would be a configuration fix.
 
 ## Evidence for and against
 
-The main claim is that keeping guest registers live across a region makes code faster. The references disagree, so step 4
-has to test this first.
+The main claim is that keeping guest registers live across a region makes code faster. The references disagree. The
+prototype's first answer is **2 to 4%**, for a third more compile time ([registers.md](registers.md)).
 
 - **For: Poyo.** It optimizes whole regions in SSA form. Its author measured 0.710 times Dolphin's time over 30 CPU
   workloads, and 9.6% less time per update than static recompilation in Project+ (`DESIGN.md`).
