@@ -4,11 +4,12 @@
 #![allow(dead_code)]
 
 use dragoon_ir::guest::{Base, ByteMap, Guest};
-use dragoon_ir::ir::{Access, Leave, Op};
+use dragoon_ir::ir::{self, Access, Leave, Op, Pc};
 use dragoon_mips::{FLOATS, FPR, INTERPRET, Offsets, RDRAM_SIZE, floats, guest, lift};
+use dragoon_runtime::faults::{self, Guarded};
 use dragoon_runtime::*;
 use dragoon_testing::{Linking, Mode, Totals};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::offset_of;
 use std::sync::LazyLock;
 
@@ -32,18 +33,29 @@ pub struct State {
     pub next: u64,
     ram: *mut u8,
     links: *const Link,
+    /// The pcs of accesses with a check of their own, if the others may fault.
+    own: *const HashSet<u64>,
+    /// The pc of one that should have a check of its own, or 0.
+    missed: u64,
+    /// How often one was missing.
+    surprises: u64,
     /// Changes with every fault and every instruction the decoder does not know.
     pub odd: u64,
     /// Whether the regions that run now have merged polls.
     merged: bool,
     pub dirty: [u8; LINES],
+    _dirty: [u8; REST],
     pub protect: [u8; LINES],
+    _protect: [u8; REST],
 }
 
 /// Memory is marked as written and protected in lines of this size, as a power of two. The same size for both is best, as a
 /// store then looks only one place up.
 pub const LINE: u8 = 10;
 const LINES: usize = RDRAM_SIZE as usize >> LINE;
+/// Entries for the rest of 4 GiB and a few more. Compiled code may look at them before a wrong address faults, so they must
+/// be there. Nobody else does, and the operating system only takes memory for those that something was written to.
+const REST: usize = (1 << (32 - LINE)) - LINES + 64;
 const LINKS: Hashed = Hashed { table: offset_of!(State, links) as i32, bits: 16, shift: 2 };
 const OFFSETS: Offsets = Offsets {
     regs: offset_of!(State, regs) as u32,
@@ -70,6 +82,25 @@ impl State {
     fn translate(addr: u64, bytes: u64) -> Option<u64> {
         let at = addr.wrapping_sub(if addr >= KSEG1 { KSEG1 } else { KSEG0 });
         (addr.is_multiple_of(bytes) && at < RDRAM_SIZE).then_some(at)
+    }
+
+    /// Whether compiled code should not have needed help with an access.
+    fn easy(&self, addr: u64, bytes: u64, store: bool) -> bool {
+        let at = addr.wrapping_sub(KSEG0);
+        addr.is_multiple_of(bytes) && at < RDRAM_SIZE && !(store && self.protect[at as usize >> LINE] != 0)
+    }
+
+    /// Whether the region has to end because an access that has just faulted needs a check of its own. Only every second
+    /// time, so that some faults go on in the region.
+    fn learns(&mut self, addr: u64) -> bool {
+        let wrong = addr.wrapping_sub(KSEG0) >= RDRAM_SIZE;
+        if wrong && unsafe { self.own.as_ref() }.is_some_and(|own| !own.contains(&self.pc)) {
+            self.surprises += 1;
+            if self.surprises.is_multiple_of(2) {
+                self.missed = self.pc;
+            }
+        }
+        self.missed != 0
     }
 
     /// Whether a store there brings the deadline nearer.
@@ -478,6 +509,10 @@ impl State {
 
 unsafe extern "C" fn slow_load(state: *mut u8, exit: *const Exit, addr: u64) -> Loaded {
     unsafe { (*exit).apply(state, &LAYOUT) };
+    assert!(unsafe { !(*state.cast::<State>()).easy(addr, bytes(exit), false) }, "a slow load from {addr:x}");
+    if unsafe { (*state.cast::<State>()).learns(addr) } {
+        return Loaded { value: 0, leave: 1 };
+    }
     match unsafe { (*state.cast::<State>()).load(addr, bytes(exit)) } {
         Some(value) => {
             unsafe { (*exit).resume(state, &LAYOUT) };
@@ -489,6 +524,10 @@ unsafe extern "C" fn slow_load(state: *mut u8, exit: *const Exit, addr: u64) -> 
 
 unsafe extern "C" fn slow_store(state: *mut u8, exit: *const Exit, addr: u64, value: u64) -> u64 {
     unsafe { (*exit).apply(state, &LAYOUT) };
+    assert!(unsafe { !(*state.cast::<State>()).easy(addr, bytes(exit), true) }, "a slow store to {addr:x}");
+    if unsafe { (*state.cast::<State>()).learns(addr) } {
+        return 1;
+    }
     // A device that schedules an event must leave a region with merged polls.
     if unsafe { (*state.cast::<State>()).merged } && State::schedules(addr) {
         return 1;
@@ -514,8 +553,10 @@ pub struct Jit {
     compiler: Box<dyn Backend>,
     memory: Memory,
     entry: Entry,
-    /// By pc, whether they had to do without merged checks, and whether they may use the floating-point unit.
-    regions: HashMap<(u64, bool, bool), Box<Region>>,
+    regions: HashMap<Key, Box<Region>>,
+    /// The pcs of accesses with a check of their own, and for all others the regions that have them without one.
+    own: HashSet<u64>,
+    sites: HashMap<u64, Vec<Key>>,
     /// Regions only go to others for the same mode of the floating-point unit, so there is one of these for each.
     known: [Known; 2],
     /// The code that may be compiled.
@@ -526,6 +567,9 @@ pub struct Jit {
     near: bool,
     pub totals: Totals,
 }
+
+/// A region's pc, whether it had to do without merged checks, and whether it may use the floating-point unit.
+type Key = (u64, bool, bool);
 
 /// How to find regions.
 struct Known {
@@ -549,6 +593,11 @@ impl Jit {
         if near {
             guest.spaces[0].dirty = Some(ByteMap { base: Base::Memory, offset: RDRAM_SIZE as i32, shift: LINE });
         }
+        if mode.guard {
+            assert!(!near, "a table next to guarded memory");
+            guest.spaces[0].guarded = true;
+            faults::catch();
+        }
         let setup = Setup {
             guest: guest.clone(),
             layout: Layout { patch: mode.link == Linking::Patch, ..LAYOUT.clone() },
@@ -562,6 +611,8 @@ impl Jit {
             compiler,
             memory,
             regions: HashMap::new(),
+            own: HashSet::new(),
+            sites: HashMap::new(),
             known: [Known::new(), Known::new()],
             code,
             lines: vec![],
@@ -590,10 +641,21 @@ impl Jit {
                 }
                 Some(word)
             };
+            let entry = pc;
             let mut f = lift(&self.guest, &fetch, floats, pc, self.mode.shape);
             self.lines.iter().for_each(|&l| s.protect[l] = 1);
             if self.mode.merge && !careful {
-                dragoon_ir::checks::merge(&self.guest, &mut f);
+                let own = &self.own;
+                dragoon_ir::checks::merge(&self.guest, &mut f, &|pc| own.contains(&pc));
+                for i in &f.insts {
+                    if let Op::Load { known, exit, .. } | Op::Store { known, exit, .. } = i.op
+                        && let (ir::Known::Address | ir::Known::Marked, Pc::Const(pc)) = (known, f.snap(exit).0.pc)
+                        && self.mode.guard
+                    {
+                        assert!(!own.contains(&pc), "an access has no check, though it has faulted");
+                        self.sites.entry(pc).or_default().push((entry, careful, floats));
+                    }
+                }
                 if let Some(least) = self.mode.polls {
                     dragoon_ir::polls::merge(&mut f, least);
                 }
@@ -623,6 +685,33 @@ impl Jit {
         r
     }
 
+    /// Forgets all regions where the access at `pc` has no check of its own. The next ones will have it.
+    #[cold]
+    fn learn(&mut self, pc: u64) {
+        self.own.insert(pc);
+        self.totals.faulted += 1;
+        self.sites.remove(&pc).unwrap_or_default().into_iter().for_each(|key| self.discard(key));
+    }
+
+    /// Forgets what [`Self::learn`] did, and all regions.
+    pub fn unlearn(&mut self) {
+        self.own.clear();
+        self.sites.clear();
+        self.regions.keys().copied().collect::<Vec<_>>().into_iter().for_each(|key| self.discard(key));
+    }
+
+    fn discard(&mut self, key: Key) {
+        let Some(region) = self.regions.remove(&key) else { return };
+        let known = &mut self.known[usize::from(key.2)];
+        unsafe { known.linker.link(key.0, None) };
+        known.linker.forget(&region);
+        let i = LINKS.index(key.0);
+        if known.recent[i].0 == key.0 {
+            known.recent[i] = (1, std::ptr::null());
+            known.links[i] = EMPTY;
+        }
+    }
+
     /// Runs until the deadline passes or the pc is [`HALT`].
     pub fn run(&mut self, s: &mut State) {
         self.protect(s);
@@ -646,6 +735,7 @@ impl Jit {
     fn execute(&mut self, s: &mut State) {
         let mut careful = false;
         s.merged = self.mode.polls.is_some();
+        s.own = if self.mode.guard { &raw const self.own } else { std::ptr::null() };
         while s.pc != HALT {
             // Only the interpreter changes the mode.
             let floats = floats(s.cop0[STATUS] as u32);
@@ -670,6 +760,9 @@ impl Jit {
                     Why::Call => unreachable!(),
                 }
             }
+            if s.missed != 0 {
+                self.learn(std::mem::take(&mut s.missed));
+            }
             careful = false;
             self.totals.stepped += 1;
             if s.step() {
@@ -684,29 +777,37 @@ pub struct Emu {
     pub s: Box<State>,
     /// The code that may be compiled.
     pub code: std::ops::Range<u64>,
-    ram: Vec<u64>,
+    ram: Guarded,
 }
 
 impl Emu {
     pub fn new() -> Self {
-        let mut ram = vec![0u64; (RDRAM_SIZE as usize + LINES) / 8];
-        let s = State {
-            regs: [0; 34],
-            fpr: [0; 32],
-            fcr31: 0,
-            cop0: [0; 32],
-            cycles: 0,
-            deadline: i64::MAX as u64,
-            pc: 0,
-            next: NO_NEXT,
-            ram: ram.as_mut_ptr().cast(),
-            links: std::ptr::null(),
-            odd: 0,
-            merged: false,
-            dirty: [0; LINES],
-            protect: [0; LINES],
-        };
-        Self { s: Box::new(s), code: KSEG0..KSEG0 + RDRAM_SIZE, ram }
+        let ram = Guarded::new(RDRAM_SIZE as usize);
+        let layout = std::alloc::Layout::new::<State>();
+        // All of it may be zero. It is too large for the stack.
+        let mut s = unsafe { Box::from_raw(std::alloc::alloc_zeroed(layout).cast::<State>()) };
+        (s.deadline, s.next, s.ram) = (i64::MAX as u64, NO_NEXT, ram.start());
+        Self { s, code: KSEG0..KSEG0 + RDRAM_SIZE, ram }
+    }
+
+    /// Whether there is a table right behind RDRAM, which guarded memory cannot have.
+    pub fn table(&mut self, there: bool) {
+        let access = if there { libc::PROT_READ | libc::PROT_WRITE } else { libc::PROT_NONE };
+        let behind = unsafe { self.ram.start().add(RDRAM_SIZE as usize) };
+        assert_eq!(unsafe { libc::mprotect(behind.cast(), LINES.next_multiple_of(4096), access) }, 0);
+    }
+
+    /// The address where compiled code would find the memory of `other`, if it took any 64 bits for an address.
+    pub fn stray(&self, other: &Self) -> u64 {
+        KSEG0.wrapping_add((other.ram.start() as u64).wrapping_sub(self.ram.start() as u64))
+    }
+
+    fn words(&self) -> &[u64] {
+        unsafe { std::slice::from_raw_parts(self.ram.start().cast(), RDRAM_SIZE as usize / 8) }
+    }
+
+    fn words_mut(&mut self) -> &mut [u64] {
+        unsafe { std::slice::from_raw_parts_mut(self.ram.start().cast(), RDRAM_SIZE as usize / 8) }
     }
 
     /// Runs with the interpreter until the deadline passes or the pc is [`HALT`].
@@ -723,12 +824,12 @@ impl Emu {
 
     /// The bytes at a physical address.
     pub fn bytes(&self, at: std::ops::Range<u64>) -> Vec<u8> {
-        at.map(|a| (self.ram[a as usize / 8] >> ((a ^ 3) % 8 * 8)) as u8).collect()
+        at.map(|a| (self.words()[a as usize / 8] >> ((a ^ 3) % 8 * 8)) as u8).collect()
     }
 
     /// Fills RDRAM from its start, as host words.
     pub fn fill(&mut self, ram: &[u64]) {
-        self.ram[..ram.len()].copy_from_slice(ram);
+        self.words_mut()[..ram.len()].copy_from_slice(ram);
     }
 
     /// Panics if the two differ. Memory is compared in full.
@@ -745,7 +846,7 @@ impl Emu {
         assert!(rest(a) == rest(b), "{what}: {:x?} and {:x?}", rest(a), rest(b));
         // Merged checks may mark a little more.
         assert!(a.dirty.iter().zip(&b.dirty).all(|(a, b)| a >= b), "{what}: a store did not mark its line");
-        assert!(self.ram == other.ram, "{what}: memory differs");
+        assert!(self.words() == other.words(), "{what}: memory differs");
     }
 
     /// Becomes the same as `other`.
@@ -757,10 +858,13 @@ impl Emu {
     pub fn restore(&mut self, other: &Self, lines: std::ops::Range<usize>) {
         let ram = self.s.ram;
         let (dirty, was) = (self.s.dirty, other.s.dirty);
-        *self.s = State { ram, ..unsafe { std::ptr::read(&raw const *other.s) } };
+        // Everything but the rest of the tables, which is large and means nothing.
+        let (from, to) = ((&raw const *other.s).cast::<u8>(), (&raw mut *self.s).cast::<u8>());
+        unsafe { to.copy_from_nonoverlapping(from, offset_of!(State, dirty)) };
+        (self.s.ram, self.s.dirty, self.s.protect) = (ram, other.s.dirty, other.s.protect);
         for p in (0..LINES).filter(|p| dirty[*p] != 0 || was[*p] != 0 || lines.contains(p)) {
             let words = p << (LINE - 3)..(p + 1) << (LINE - 3);
-            self.ram[words.clone()].copy_from_slice(&other.ram[words]);
+            self.words_mut()[words.clone()].copy_from_slice(&other.words()[words]);
         }
     }
 }

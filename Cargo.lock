@@ -185,6 +185,7 @@ dependencies = [
  "dragoon-runtime",
  "dragoon-testing",
  "dragoon-x64",
+ "libc",
 ]
 
 [[package]]

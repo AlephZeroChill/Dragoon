@@ -150,7 +150,7 @@ if the emulator asks for it:
 - **`check.tables`** says that such a range is unprotected, and marks it dirty.
 
 An access that a check covers is *known*. It has no check of its own, and no exit either once both are established. The
-accesses themselves stay where they are.
+accesses themselves stay where they are. Offsets of 1 GiB and more never share a check.
 
 A check goes before the first access of its group and covers those it dominates. **If it fails, nothing has happened
 yet,** and the region leaves with an exact state. The emulator then goes on at the same pc in a region that has not been
@@ -169,6 +169,42 @@ finding changed code, which both only need every written page to be marked.
 Only a space whose plain memory is one piece without mirrors, of a power-of-two size up to 4 GiB, can have checks. An open
 space needs only `check.tables`. **The last protection entry of an open space must never be 0,** because that is what stops
 a range from going past the window's end.
+
+### Guarded spaces
+
+Even a merged check costs time, and it almost always says yes. The emulator can let the processor find the wrong
+addresses instead, by setting `guarded`. **It is off by default, and it changes only the speed, never a result.**
+
+The emulator promises that **touching anything near plain memory faults**, from 6 GiB (`REACH`) before its start to 6 GiB
+after it, except plain memory itself. It sends such a fault to the access's exit, and from there everything is as if a
+check had failed: the slow path receives the exact state, and resumes or leaves.
+
+`checks.rs` then asks less:
+
+| What it knows about the base register | What it asks |
+| --- | --- |
+| Nothing | `check.near`: is it a sign-extended 32-bit number, and is the range aligned? |
+| It is such a number, as after any 32-bit MIPS instruction (`signed.rs`) | `check.align`: is the range aligned? |
+| The same, and all accesses are bytes | Nothing |
+
+- **Why this is enough:** two sign-extended 32-bit numbers are less than 4 GiB apart. With small offsets, the address is
+  either in plain memory or in the guarded part around it.
+- **Known accesses keep their exits,** because they may fault: loads and stores as `known address`, or stores whose
+  tables are done as `known marked`. Constant addresses are decided when compiling, so they never fault.
+- **An access with a check of its own** never faults. It works as in any other space.
+
+This takes more from the emulator:
+
+- **A space that fits:** 64-bit addresses, plain memory in one piece that starts at a sign-extended 32-bit number, and
+  tables in the state structure, so not shared by several cores.
+- **Tables for all 4 GiB of addresses,** plus one more entry. A check of the tables may look at and mark the entries of
+  wrong addresses before the access faults. What those say does not matter. With lines of 1 KiB that is 4 MiB per table,
+  of which only the touched pages take memory.
+- **A handler for faults.** `dragoon_runtime::faults::catch` installs one on x86-64 Linux, and `Guarded` reserves the
+  memory. An emulator with a handler of its own asks `faults::recover` where to go on.
+- **Learning from faults.** A fault takes about 50 times as long as an ordinary slow path. So once an access has faulted,
+  the emulator should compile its region again and tell `merge` that this pc needs a check of its own. After that the
+  access is about as fast as in any other space.
 
 ## Cycles and polls
 
@@ -248,6 +284,7 @@ The R4300 decoder uses one for the floating-point unit's mode, which most games 
 - `get` never reads a register that may be dirty.
 - `poll` and `check.cycles` have no pending cycles.
 - Every loop polls.
+- Only a space that fits is guarded, and only there are `check.align`, `check.near` and `known marked`.
 
 The verifier cannot tell that a snapshot forgot a register that no earlier one listed. The random tests catch that.
 

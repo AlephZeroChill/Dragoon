@@ -90,6 +90,7 @@ fn modes() -> Vec<(String, Mode)> {
     let mode = |name: &str| {
         let (mut cranelift, mut optimize, mut thorough_registers) = (false, false, true);
         let (mut shape, mut link, mut merge, mut polls) = (Shape::BEST, Linking::Patch, true, Some(LEAST));
+        let mut guard = false;
         let number = |n: &str| n.parse::<f64>().unwrap_or_else(|_| panic!("unknown mode {name}"));
         for word in name.split('/') {
             match word {
@@ -104,6 +105,8 @@ fn modes() -> Vec<(String, Mode)> {
                 // From how many on polls are merged.
                 "allpolls" => polls = None,
                 n if n.starts_with("polls") => polls = Some(number(&n[5..])),
+                // Leaves wrong addresses to faults.
+                "guard" => guard = true,
                 "table" => link = Linking::Table,
                 "unlinked" => link = Linking::Never,
                 "cl" => cranelift = true,
@@ -118,7 +121,7 @@ fn modes() -> Vec<(String, Mode)> {
             assert!(!optimize, "only Cranelift has an optimizer");
             How::X64(dragoon_x64::Tuning { thorough_registers })
         };
-        (name.to_owned(), Mode { shape, merge, polls, link, how })
+        (name.to_owned(), Mode { shape, merge, guard, polls, link, how })
     };
     text.split(',').map(mode).collect()
 }

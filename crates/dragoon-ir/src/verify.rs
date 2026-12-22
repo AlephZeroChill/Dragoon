@@ -141,26 +141,28 @@ impl<'a> Verifier<'a> {
                 check!((r.0 as usize) < self.g.regs.len(), "no register {}", r.0);
                 Some(self.g.reg_type(r))
             }
-            Op::Load { acc, base, .. } => {
-                self.access(acc, ty(base)?, i.ty)?;
+            Op::Load { acc, base, known, .. } => {
+                self.access(acc, ty(base)?, i.ty, known)?;
                 i.ty
             }
-            Op::Store { acc, base, value, .. } => {
-                self.access(acc, ty(base)?, Some(ty(value)?))?;
+            Op::Store { acc, base, value, known, .. } => {
+                self.access(acc, ty(base)?, Some(ty(value)?), known)?;
                 None
             }
-            Op::Check { space, base, lo, hi, align, tables, .. } => {
+            Op::Check { space, base, lo, hi, align, ask, .. } => {
                 let s = self.g.spaces.get(space.0 as usize).ok_or("no such memory space")?;
                 check!(ty(base)? == s.addr, "wrong address type for {}", s.name);
                 let size = match (s.piece(), s.protect) {
                     (Some(size), _) => size,
                     // The emulator only promises that its last entry is protected.
-                    (None, Some(t)) if s.open() && tables => 1 << t.shift,
+                    (None, Some(t)) if s.open() && ask == Ask::Tables => 1 << t.shift,
                     _ => return Err(format!("{} cannot have this check", s.name)),
                 };
                 let n = i64::from(hi) - i64::from(lo);
                 check!((1..=size as i64).contains(&n) && matches!(align, 1 | 2 | 4 | 8), "bad range");
-                check!(!tables || s.protect.is_some() || s.dirty.is_some(), "{} has no tables", s.name);
+                let tables = s.protect.is_some() || s.dirty.is_some();
+                check!(ask != Ask::Tables || tables, "{} has no tables", s.name);
+                check!(!matches!(ask, Ask::Align | Ask::Near) || s.guarded, "{} is not guarded", s.name);
                 None
             }
             Op::Guard { cond, .. } => {
@@ -185,9 +187,11 @@ impl<'a> Verifier<'a> {
         Ok(())
     }
 
-    fn access(&self, acc: Access, addr: Type, value: Option<Type>) -> Result<(), String> {
+    fn access(&self, acc: Access, addr: Type, value: Option<Type>, known: Known) -> Result<(), String> {
         let s = self.g.spaces.get(acc.space.0 as usize).ok_or("no such memory space")?;
         check!(addr == s.addr, "wrong address type for {}", s.name);
+        check!(!s.guarded || s.guardable(), "{} cannot be guarded", s.name);
+        check!(known != Known::Marked || s.guarded, "{} is not guarded", s.name);
         check!(matches!(acc.bytes, 1 | 2 | 4 | 8), "bad access size");
         check!(value.is_some_and(|t| t != Type::I1 && t.bits() >= u32::from(acc.bytes) * 8), "value too narrow");
         Ok(())

@@ -1,3 +1,5 @@
+use crate::faults::{self, Sites};
+
 /// Executable memory. Code is only ever added; dropping this frees all of it.
 ///
 /// It is writable and executable at once, which is fine for a prototype but not for macOS or a careful emulator.
@@ -8,6 +10,8 @@ pub struct Memory {
     used: usize,
     /// What the operating system gave, from which `start` is the first huge page.
     given: *mut libc::c_void,
+    /// Where the code may fault.
+    sites: Sites,
 }
 
 /// Bytes in a huge page. Game code is spread over several megabytes, more than the processor knows small pages for.
@@ -26,7 +30,15 @@ impl Memory {
         unsafe {
             libc::madvise(start, size, libc::MADV_HUGEPAGE)
         };
-        Self { start: start.cast(), size, used: 0, given }
+        let sites = Sites::default();
+        faults::add(start as usize, &sites);
+        Self { start: start.cast(), size, used: 0, given, sites }
+    }
+
+    /// Notes where the code just added may fault, and where it goes on then: pairs of addresses in that code, in order.
+    pub fn faults(&mut self, pairs: impl Iterator<Item = (usize, usize)>) {
+        let from_start = |at: usize| u32::try_from(at - self.start as usize).expect("too much code");
+        self.sites.write().unwrap().extend(pairs.map(|(at, to)| (from_start(at), from_start(to))));
     }
 
     /// Where the next [`Self::add`] will put its code.
@@ -51,6 +63,7 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        faults::remove(self.start as usize);
         unsafe { libc::munmap(self.given, self.size + HUGE) };
     }
 }

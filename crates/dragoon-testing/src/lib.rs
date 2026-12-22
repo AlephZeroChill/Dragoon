@@ -72,6 +72,8 @@ pub struct Mode {
     pub shape: Shape,
     /// Whether to merge checks.
     pub merge: bool,
+    /// Whether merged checks may leave wrong addresses to faults, if the guest's memory is guarded.
+    pub guard: bool,
     /// Whether to merge polls as well, and from how many on.
     pub polls: Option<f64>,
     /// How regions may jump to each other.
@@ -97,6 +99,8 @@ pub struct Totals {
     pub stepped: u64,
     /// Merged checks that failed.
     pub failed: u64,
+    /// Accesses that faulted, and have a check of their own since.
+    pub faulted: u64,
 }
 
 /// Writes a region's IR and machine code to the directory that the environment variable `DUMP` names, if there is one.
@@ -131,6 +135,7 @@ impl Totals {
         self.entered += o.entered;
         self.stepped += o.stepped;
         self.failed += o.failed;
+        self.faulted += o.faulted;
     }
 
     /// All time spent compiling.

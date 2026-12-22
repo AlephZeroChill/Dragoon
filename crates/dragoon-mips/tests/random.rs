@@ -223,7 +223,7 @@ fn program(rng: &mut Rng) -> Vec<u32> {
 
 fn programs(how: How, seeds: std::ops::Range<u64>) {
     let (mut start, mut want, mut got) = (Emu::new(), Emu::new(), Emu::new());
-    let (mut entered, mut stepped, mut failed, mut changed) = (0, 0, 0, 0);
+    let (mut entered, mut stepped, mut failed, mut faulted, mut changed) = (0, 0, 0, 0, 0);
     for seed in seeds {
         let mut rng = Rng(seed);
         let code = program(&mut rng);
@@ -240,8 +240,9 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
         start.s.regs[11] = KSEG0 + 0x6000 + rng.below(8);
         if rng.below(3) == 0 {
             // Around both ends of RDRAM, or where only the upper half is wrong.
-            let edges = [KSEG0, KSEG0 + RDRAM_SIZE, (KSEG0 + 0x4800) & 0xffff_ffff, (KSEG0 + 0x4800) ^ 1 << 40];
-            let edge = edges[rng.below(4) as usize].wrapping_sub(128);
+            let low = (KSEG0 + 0x4800) & 0xffff_ffff;
+            let edges = [KSEG0, KSEG0 + RDRAM_SIZE, low, KSEG0 & 0xffff_ffff, (KSEG0 + 0x4800) ^ 1 << 40];
+            let edge = edges[rng.below(5) as usize].wrapping_sub(128);
             start.s.regs[8 + rng.below(4) as usize] = edge + rng.below(64) * 4;
         }
         // Status with the floating-point unit on, in the usual mode and the other.
@@ -272,8 +273,12 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
             got.restore(&start, 0..0x8000 >> LINE);
             let code = KSEG0 + all.start..KSEG0 + all.end;
             let polls = merge.then_some(1.0);
-            let mode = Mode { shape, merge, polls, link, how };
-            let mut jit = Jit::new(mode, code, seed % 2 == 1);
+            // Either a table right behind memory, or nothing there at all.
+            let near = seed % 2 == 1;
+            let guard = merge && !near && matches!(how, How::X64(_));
+            got.table(near);
+            let mode = Mode { shape, merge, guard, polls, link, how };
+            let mut jit = Jit::new(mode, code, near);
             let mut rng = Rng(seed ^ 77);
             for stop in 0..10 {
                 let deadline = want.s.cycles + rng.below(200);
@@ -294,13 +299,15 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
                 got.compare(&want, &format_args!("seed {seed}, stop {stop}, {shape:?}, merge {merge}, link {link:?}"));
             }
             let t = &jit.totals;
-            (entered, stepped, failed) = (entered + t.entered, stepped + t.stepped, failed + t.failed);
+            (entered, stepped) = (entered + t.entered, stepped + t.stepped);
+            (failed, faulted) = (failed + t.failed, faulted + t.faulted);
         }
     }
     println!(
-        "{entered} regions entered, {stepped} instructions interpreted, {failed} merged checks failed, {changed} times changed code"
+        "{entered} regions entered, {stepped} instructions interpreted, {failed} merged checks failed, {faulted} accesses \
+         faulted, {changed} times changed code"
     );
-    assert!(failed > 100);
+    assert!(failed > 100 && (faulted > 100 || matches!(how, How::Cranelift(_))));
 }
 
 /// Accesses at and around both ends of RDRAM, one by one and in groups that share a check.
@@ -309,22 +316,33 @@ fn edges(how: How) {
     // lb, lh, lw, ld, sb, sh, sw, sd
     for (i, op) in [32, 33, 35, 55, 40, 41, 43, 63].into_iter().enumerate() {
         let bytes = 1 << (i % 4);
-        for (merge, first) in [(false, 0), (true, 0), (true, 8), (true, -24_i16 as u16 as u32)] {
+        let modes = [(false, 0), (true, 0), (true, 8), (true, -24_i16 as u16 as u32)];
+        let modes = [false, true].into_iter().flat_map(|guard| modes.map(|(merge, first)| (guard, merge, first)));
+        for (guard, merge, first) in modes.filter(|m| !m.0 || matches!(how, How::X64(_))) {
             let at = |k: u32| op << 26 | 8 << 21 | (2 + k) << 16 | (first + 2 * k * bytes) & 0xffff;
             let code = [at(0), at(1), 2 << 26 | (CODE / 4) as u32, 0];
             let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_be_bytes()).collect();
             want.put(CODE, &bytes);
             got.put(CODE, &bytes);
-            let mode = Mode { shape: Shape::BEST, merge, polls: None, link: Linking::Never, how };
+            let mode = Mode { shape: Shape::BEST, merge, guard, polls: None, link: Linking::Never, how };
             let mut jit = Jit::new(mode, KSEG0 + CODE..KSEG0 + CODE + 16, false);
-            for end in [KSEG0, KSEG0 + RDRAM_SIZE] {
+            // The last three are not even addresses. Two have the right lower halves, and one leads to memory of our own.
+            let stray = got.stray(&want) + 0x4000;
+            for end in [KSEG0, KSEG0 + RDRAM_SIZE, KSEG0 & 0xffff_ffff, KSEG0 ^ 1 << 40, stray] {
                 for base in end - 48..end + 48 {
+                    if guard {
+                        // So that every address faults.
+                        jit.unlearn();
+                    }
                     for s in [&mut want.s, &mut got.s] {
                         (s.regs[8], s.pc, s.deadline) = (base, KSEG0 + CODE, s.cycles);
                     }
                     want.interpret();
                     jit.run(&mut got.s);
-                    got.compare(&want, &format_args!("op {op}, base {base:x}, offset {first:x}, merge {merge}"));
+                    got.compare(
+                        &want,
+                        &format_args!("op {op}, base {base:x}, offset {first:x}, merge {merge}, guard {guard}"),
+                    );
                 }
             }
         }

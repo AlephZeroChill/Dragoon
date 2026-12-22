@@ -6,6 +6,7 @@
 // Generated code is called through raw pointers.
 #![allow(unsafe_code)]
 
+pub mod faults;
 mod linker;
 mod memory;
 

@@ -1,7 +1,7 @@
 //! The reference evaluator: the meaning of a region, written to be read rather than to be fast. Compiled code, the C
 //! interpreter and every pass are tested against it.
 
-use crate::guest::{ByteMap, Guest, HelperId, SpaceId};
+use crate::guest::{ByteMap, Guest, HelperId, SpaceId, near};
 use crate::ir::*;
 use crate::sem;
 
@@ -98,7 +98,11 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                 Op::Get(r) => m.regs[r.0 as usize],
                 Op::Load { acc, base, offset, known, exit } => {
                     let addr = of(base).cut(x(base).wrapping_add(offset as u64));
-                    assert!(known == Known::Nothing || plain(g, acc, addr).is_some(), "v{} is not plain memory", id.0);
+                    assert!(
+                        known == Known::Nothing || fair(g, acc, (x(base), offset), known),
+                        "v{} may be anywhere",
+                        id.0
+                    );
                     let raw = match fast(g, m, acc, addr, false) {
                         Some(at) => read(&m.spaces[acc.space.0 as usize].bytes, acc, at),
                         None => match slow(f, &v, m, exit, |m| host.load(m, acc, addr)) {
@@ -113,9 +117,13 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                 Op::Store { acc, base, offset, value, known, exit } => {
                     let addr = of(base).cut(x(base).wrapping_add(offset as u64));
                     let value = x(value) & (u64::MAX >> (64 - u32::from(acc.bytes) * 8));
-                    assert!(known == Known::Nothing || plain(g, acc, addr).is_some(), "v{} is not plain memory", id.0);
+                    assert!(
+                        known == Known::Nothing || fair(g, acc, (x(base), offset), known),
+                        "v{} may be anywhere",
+                        id.0
+                    );
                     let at = fast(g, m, acc, addr, true);
-                    if known == Known::Fast {
+                    if known == Known::Fast || known == Known::Marked && plain(g, acc, addr).is_some() {
                         let marks = g.spaces[acc.space.0 as usize].dirty;
                         let at = at.unwrap_or_else(|| panic!("v{} stores to protected memory", id.0));
                         let dirty = &m.spaces[acc.space.0 as usize].dirty;
@@ -134,8 +142,8 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                     }
                     0
                 }
-                Op::Check { space, base, lo, hi, align, tables, exit } => {
-                    if !check(g, m, space, x(base), (lo, hi), align, tables) {
+                Op::Check { space, base, lo, hi, align, ask, exit } => {
+                    if !check(g, m, space, x(base), (lo, hi), align, ask) {
                         sync(f, &v, m, exit);
                         return Exit::Check;
                     }
@@ -250,6 +258,17 @@ fn plain(g: &Guest, acc: Access, addr: u64) -> Option<usize> {
     ok.then_some((addr & s.offset_mask) as usize)
 }
 
+/// Whether an access is as good as `known` says: aligned and in plain memory. In a guarded space it may also be near that,
+/// unless it has no exit.
+fn fair(g: &Guest, acc: Access, (base, offset): (u64, i32), known: Known) -> bool {
+    let s = &g.spaces[acc.space.0 as usize];
+    let addr = s.addr.cut(base.wrapping_add(offset as u64));
+    if s.guarded && known != Known::Fast {
+        return addr.is_multiple_of(s.align(acc.bytes).into()) && near(base, offset);
+    }
+    plain(g, acc, addr).is_some()
+}
+
 /// The entries of a table for the bytes of an access. An aligned one has a single entry.
 fn entries(t: ByteMap, at: usize, acc: Access) -> std::ops::RangeInclusive<usize> {
     at >> t.shift..=(at + acc.bytes as usize - 1) >> t.shift
@@ -265,18 +284,37 @@ fn fast(g: &Guest, m: &Machine, acc: Access, addr: u64, store: bool) -> Option<u
 }
 
 /// Does what [`Op::Check`] says. False if something is wrong.
-fn check(g: &Guest, m: &mut Machine, id: SpaceId, base: u64, (lo, hi): (i32, i32), align: u8, tables: bool) -> bool {
+fn check(g: &Guest, m: &mut Machine, id: SpaceId, base: u64, (lo, hi): (i32, i32), align: u8, ask: Ask) -> bool {
     let (s, memory) = (&g.spaces[id.0 as usize], &mut m.spaces[id.0 as usize]);
     let at = |o: i32| s.addr.cut(base.wrapping_add(o as u64));
-    let plain = at(lo).is_multiple_of(align.into()) && (lo..hi).all(|o| at(o) & s.check_mask == s.check_value);
-    if !tables {
-        return plain;
+    let aligned = at(lo).is_multiple_of(align.into());
+    let plain = || (lo..hi).all(|o| at(o) & s.check_mask == s.check_value);
+    match ask {
+        Ask::Address => return aligned && plain(),
+        Ask::Align => return aligned,
+        Ask::Near => return aligned && i32::try_from(base as i64).is_ok(),
+        Ask::Tables => {
+            assert!(aligned && (s.guarded || plain()), "a check takes addresses for plain memory that are not")
+        }
     }
-    assert!(plain, "a check takes addresses for plain memory that are not");
-    let entry = |t: ByteMap, o| (at(o) & s.offset_mask) as usize >> t.shift;
-    let ok = s.protect.is_none_or(|t| (lo..hi).all(|o| memory.protect[entry(t, o)] == 0));
+    // In a guarded space, the table goes on for 4 GiB. Here it ends with plain memory, and all other entries stay zero.
+    let entry = |t: ByteMap, o| {
+        let at = if s.guarded {
+            at(o).wrapping_sub(s.check_value) as u32 as usize
+        } else {
+            (at(o) & s.offset_mask) as usize
+        };
+        at >> t.shift
+    };
+    let zero = |x: Option<&u8>| if s.guarded { x.is_none_or(|&x| x == 0) } else { *x.unwrap() == 0 };
+    let ok = s.protect.is_none_or(|t| (lo..hi).all(|o| zero(memory.protect.get(entry(t, o)))));
     if let (true, Some(t)) = (ok, s.dirty) {
-        (lo..hi).for_each(|o| memory.dirty[entry(t, o)] = 1);
+        for o in lo..hi {
+            match memory.dirty.get_mut(entry(t, o)) {
+                Some(x) => *x = 1,
+                None => assert!(s.guarded, "a check marks memory that is not there"),
+            }
+        }
     }
     ok
 }

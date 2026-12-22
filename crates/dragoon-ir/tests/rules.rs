@@ -17,6 +17,7 @@ fn guest() -> Guest {
         offset_mask: 0x7f_ffff,
         storage: Storage::Bytes,
         unaligned: false,
+        guarded: false,
         dirty: None,
         protect: None,
     };

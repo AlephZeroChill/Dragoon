@@ -9,7 +9,7 @@
 
 use crate::asm::{Alu, Cc, Fp, RAX, RCX, RDX, Shift};
 use dragoon_ir::guest::{Base, ByteMap, Reg, SpaceId, Storage};
-use dragoon_ir::ir::{Access, Bin, Cast, Cmp, Edge, Function, Known, Leave, Op, Pc, Snap, Term, Type, Un, Value};
+use dragoon_ir::ir::{Access, Ask, Bin, Cast, Cmp, Edge, Function, Known, Leave, Op, Pc, Snap, Term, Type, Un, Value};
 use dragoon_runtime::Setup;
 use regalloc2::{
     Block, Inst, InstRange, Operand, OperandConstraint, OperandKind, OperandPos, PReg, PRegSet, RegClass, VReg,
@@ -135,7 +135,7 @@ pub(crate) struct Range {
     pub hi: i32,
     pub align: u8,
     /// Whether to check the tables, and not the address.
-    pub tables: bool,
+    pub ask: Ask,
     /// Where `lo` is in the space, if the address is constant.
     pub at: Option<i32>,
 }
@@ -189,6 +189,8 @@ pub(crate) struct Plan {
     pub halves: bool,
     /// The access can use the guest address itself: the space's pointer makes up for `value`.
     pub direct: bool,
+    /// The address may be wrong, but touching it faults then. All 64 bits of it matter.
+    pub faults: bool,
     /// Temporaries a store or a load needs.
     pub temps: usize,
     /// The tables a store has to look at: the one for protection, and the one for dirty marks.
@@ -250,10 +252,11 @@ pub(crate) fn plan(s: &Setup, to: &Target, store: Option<bool>, float: bool) -> 
     };
     let halves = acc.bytes == 8 && space.storage == Storage::HostWords;
     let direct = index == 0 && bias(s).is_some() && flip == 0;
+    let faults = space.guarded && matches!(to.known, Known::Address | Known::Marked) && to.fixed.is_none();
     // The first one holds large constants and table indexes, the second one a value on its way to memory.
     let fits = |x: u64| !wide || simm(x).is_some();
     let mut temps = usize::from(!fits(mask) || !fits(value) || cut.is_some_and(|c| c >> 32 != 0));
-    let looks = store.is_some() && to.known != Known::Fast;
+    let looks = store.is_some() && !matches!(to.known, Known::Marked | Known::Fast);
     let tables = [space.protect, space.dirty].map(|t| t.filter(|_| looks));
     let shifts = tables.map(|t| t.map(|t| t.shift));
     let same = shifts[0].is_none() || shifts[1].is_none() || shifts[0] == shifts[1];
@@ -265,15 +268,18 @@ pub(crate) fn plan(s: &Setup, to: &Target, store: Option<bool>, float: bool) -> 
         temps = if shifts == [None, None] { temps + 1 } else { 2 };
     }
     let plus = (value & space.offset_mask) as i32;
-    let exit = mask != 0 || to.fixed.is_some_and(|f| f.at.is_none()) || tables[0].is_some();
-    Plan { wide, mask, value, cut, plus, flip, swap, halves, direct, temps, tables, last, exit }
+    let exit = mask != 0 || faults || to.fixed.is_some_and(|f| f.at.is_none()) || tables[0].is_some();
+    Plan { wide, mask, value, cut, plus, flip, swap, halves, direct, faults, temps, tables, last, exit }
 }
 
 /// Whether a check needs the space's pointer in a register, and a temporary: for a large constant, or if its ends have
 /// different places in a table.
 pub(crate) fn needs(s: &Setup, r: &Range) -> [bool; 2] {
     let space = &s.guest.spaces[r.space as usize];
-    if r.tables {
+    if r.ask != Ask::Address && r.ask != Ask::Tables {
+        return [false; 2];
+    }
+    if r.ask == Ask::Tables {
         let tables = || [space.protect, space.dirty].into_iter().flatten();
         let two = |t: ByteMap| t.points(r.lo, r.hi, r.align).nth(1).is_some();
         return [r.space != 0 && tables().any(|t| t.base == Base::Memory), r.at.is_none() && tables().any(two)];
@@ -919,10 +925,10 @@ impl Lower<'_> {
                 self.store(to, value, exit, ops);
                 return;
             }
-            Op::Check { space, base, lo, hi, align, tables, exit } => {
+            Op::Check { space, base, lo, hi, align, ask, exit } => {
                 let start = self.constant(base).map(|x| x.wrapping_add(lo as u64));
-                let at = start.filter(|_| tables).and_then(|x| fixed(self.s, space, x, 1)?.at);
-                let range = Range { space: space.0, lo, hi, align, tables, at };
+                let at = start.filter(|_| ask == Ask::Tables).and_then(|x| fixed(self.s, space, x, 1)?.at);
+                let range = Range { space: space.0, lo, hi, align, ask, at };
                 let mut ops = vec![];
                 if at.is_none() {
                     ops.push(used(self.int(base)));

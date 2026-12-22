@@ -43,6 +43,7 @@ impl Text<'_> {
         match known {
             Known::Nothing => "",
             Known::Address => "  known address",
+            Known::Marked => "  known marked",
             Known::Fast => "  known fast",
         }
     }
@@ -71,9 +72,8 @@ impl Text<'_> {
             Op::Store { acc, base, offset, value, known, .. } => {
                 format!("{}, v{}{}", self.access("store", acc, base, offset), value.0, self.known(known))
             }
-            Op::Check { base, lo, hi, align, tables, .. } => {
-                let what = if tables { "tables" } else { "address" };
-                format!("check.{what} [v{} + {lo}..{hi}] align {align}", base.0)
+            Op::Check { base, lo, hi, align, ask, .. } => {
+                format!("check.{} [v{} + {lo}..{hi}] align {align}", lower(ask), base.0)
             }
             Op::CheckCycles { cycles, .. } => format!("check.cycles {cycles}"),
             Op::Guard { cond, .. } => format!("guard v{}", cond.0),

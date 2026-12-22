@@ -24,6 +24,7 @@ pub mod polls;
 mod print;
 pub mod sem;
 pub mod shape;
+mod signed;
 pub mod verify;
 
 pub use builder::Builder;

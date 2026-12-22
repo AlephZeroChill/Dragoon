@@ -9,6 +9,10 @@
 //! emulator (`docs/ir.md`, "Memory"): plain memory stays plain, and no handler that resumes protects memory or takes back
 //! a dirty mark.
 //!
+//! In a guarded space (`Space::guarded`), most of an address needs no check, because a wrong one faults. What remains is
+//! whether it is aligned and near enough to plain memory, which is certain for the results of 32-bit instructions. The
+//! accesses keep their exits.
+//!
 //! A check that fails leaves the region with nothing done. The emulator must then go on with a region that has not been
 //! through this pass, which has the ordinary slow paths.
 
@@ -16,21 +20,26 @@ use crate::cfg::Cfg;
 use crate::guest::{ByteMap, Guest, SpaceId};
 use crate::ir::*;
 use crate::sem;
+use crate::signed::signed;
 
 /// The most bytes one check covers. Larger ones fail more often near the ends of memory.
 const SPAN: i64 = 1 << 14;
 /// How far a value may be from the one it is computed from and still count as the same base.
 const MOVED: i64 = 1 << 24;
+/// Accesses with a larger offset than this keep their own checks. Sums with others could not be told from small ones.
+const FAR: i64 = 1 << 30;
 /// How many groups with the same base to look at for one access, so that compile time stays in step with code size.
 const TRIES: usize = 8;
 /// Stands for the address 0, the base of all constant addresses. Their offsets are from the start of plain memory.
 const FIXED: Value = Value(u32::MAX);
 
-/// Merges what can be merged. Gives false if that was nothing.
-pub fn merge(g: &Guest, f: &mut Function) -> bool {
+/// Merges what can be merged. Gives false if that was nothing. Accesses in a guarded space keep a check of their own if `own`
+/// says so for their pc. The emulator asks for that once one of them has faulted, because faults are slow.
+pub fn merge(g: &Guest, f: &mut Function, own: &dyn Fn(u64) -> bool) -> bool {
     let cfg = Cfg::new(f).expect("the region is broken");
     let same = same_values(g, f, &cfg);
-    let mut pass = Pass { g, cfg, origins: vec![], groups: vec![], last: vec![], accesses: vec![] };
+    let signed = if g.spaces.iter().any(|s| s.guarded) { signed(g, f, &cfg) } else { vec![] };
+    let mut pass = Pass { g, own, cfg, signed, origins: vec![], groups: vec![], last: vec![], accesses: vec![] };
     pass.group(f, &same);
     pass.place(f)
 }
@@ -121,7 +130,8 @@ struct Origin {
     root: Value,
     offset: i64,
     /// Whether the sum was cut to 32 bits and sign-extended again on the way, so that the root's upper half does not
-    /// matter. If so, the value is only certain if the root plus everything from `lo` to `hi` is plain memory.
+    /// matter. If so, the value is only certain if the root plus everything from `lo` to `hi` is plain memory. In a guarded
+    /// space, where only the lower half has to be certain, this says that the value is known to be sign-extended.
     cut: bool,
     lo: i64,
     hi: i64,
@@ -165,7 +175,10 @@ struct Group {
 
 struct Pass<'g> {
     g: &'g Guest,
+    own: &'g dyn Fn(u64) -> bool,
     cfg: Cfg,
+    /// Which values are sign-extended 32-bit numbers, if there is a guarded space.
+    signed: Vec<bool>,
     origins: Vec<Origin>,
     groups: Vec<Group>,
     /// The latest group of each root. The last entry is for [`FIXED`].
@@ -258,6 +271,10 @@ impl Pass<'_> {
         } else {
             None
         };
+        let faulted = matches!(f.snaps[exit.0 as usize].pc, Pc::Const(pc) if (self.own)(pc));
+        if offset.abs() >= FAR || s.guarded && fixed.is_none() && faulted {
+            return;
+        }
         let mut o = self.origins[base.0 as usize];
         let signed = |x: u64| i32::try_from(x as i64).is_ok();
         if let Some(start) = fixed {
@@ -265,6 +282,8 @@ impl Pass<'_> {
         } else if open {
             // The upper half does not matter anyway.
             o = Origin { offset: o.offset, ..Origin::new(o.root) };
+        } else if s.guarded {
+            o = Origin { offset: o.offset, cut: self.signed[base.0 as usize], ..Origin::new(o.root) };
         } else if o.cut && !(signed(s.check_value) && signed(s.check_value | (s.piece().unwrap() - 1))) {
             // Not every address here is a sign-extended 32-bit number.
             o = Origin::new(base);
@@ -289,7 +308,7 @@ impl Pass<'_> {
             before: None,
         };
         let address = (fixed.is_none() && !open).then(|| {
-            self.join(new, SPAN, |_, g| {
+            self.join(new, if s.guarded { i64::MAX } else { SPAN }, |_, g| {
                 // Whether the smaller alignment follows from the larger one. A stricter one may only be asked for if this
                 // access certainly runs as well. Otherwise it may be the very thing that a branch in between tests.
                 (start - g.phase) % new.align.min(g.align) == 0 && (new.align <= g.align || g.block == block)
@@ -357,31 +376,50 @@ impl Pass<'_> {
 
     /// Puts the checks in, and notes at each access what they establish.
     fn place(&self, f: &mut Function) -> bool {
-        let mut keep: Vec<bool> =
-            self.groups.iter().map(|g| if g.tables { self.pays(g) } else { g.near + g.far > 1 }).collect();
+        let mut keep: Vec<bool> = self
+            .groups
+            .iter()
+            .map(|g| if g.tables { self.pays(g) } else { self.guarded(g) || g.near + g.far > 1 })
+            .collect();
         for a in &self.accesses {
             if let (Some(t), Some(a)) = (a.tables, a.address) {
                 keep[a] |= keep[t];
             }
         }
+        let mut changed = false;
         for a in &self.accesses {
             let address = a.address.is_none_or(|g| keep[g]);
+            let faults = a.address.is_some_and(|g| self.guarded(&self.groups[g]));
             let tables = a.tables.is_none_or(|g| keep[g]);
-            if let Op::Load { known, .. } | Op::Store { known, .. } = &mut f.insts[a.inst.0 as usize].op {
+            let op = &mut f.insts[a.inst.0 as usize].op;
+            let load = matches!(op, Op::Load { .. });
+            if let Op::Load { known, .. } | Op::Store { known, .. } = op {
                 *known = match (address, tables) {
-                    (true, true) => Known::Fast,
-                    (true, false) => Known::Address,
+                    (true, true) if faults && !load => Known::Marked,
+                    (true, true) if !faults => Known::Fast,
+                    (true, _) => Known::Address,
                     _ => Known::Nothing,
                 };
+                changed |= *known != Known::Nothing;
             }
         }
         // From the last to the first, so that places stay valid. At the same place, addresses come before tables.
         let mut checks: Vec<&Group> = self.groups.iter().zip(&keep).filter(|x| *x.1).map(|x| x.0).collect();
         checks.sort_by_key(|g| std::cmp::Reverse((g.block, g.at, g.tables)));
         for g in &checks {
-            let align = if g.tables { g.known_align().into() } else { g.align };
-            // The start is rounded down to where the alignment applies.
-            let lo = if g.tables { g.lo } else { g.phase + (g.lo - g.phase).div_euclid(align) * align };
+            let ask = match (g.tables, self.guarded(g)) {
+                (true, _) => Ask::Tables,
+                (_, false) => Ask::Address,
+                (_, true) if !g.cut => Ask::Near,
+                (_, true) if g.align == 1 => continue,
+                _ => Ask::Align,
+            };
+            // The start is rounded down to where the alignment applies. Without a range, any such place will do.
+            let (align, lo, hi) = match ask {
+                Ask::Tables => (g.known_align().into(), g.lo, g.hi),
+                Ask::Address => (g.align, g.phase + (g.lo - g.phase).div_euclid(g.align) * g.align, g.hi),
+                Ask::Align | Ask::Near => (g.align, g.phase, g.phase + g.align),
+            };
             let (base, at) = g.base;
             // An exit of its own, because the access may still take the other one.
             f.snaps.push(f.snaps[g.exit.0 as usize]);
@@ -391,16 +429,21 @@ impl Pass<'_> {
                     space: SpaceId(g.space as u8),
                     base,
                     lo: (lo - at) as i32,
-                    hi: (g.hi - at) as i32,
+                    hi: (hi - at) as i32,
                     align: align as u8,
-                    tables: g.tables,
+                    ask,
                     exit,
                 },
                 ty: None,
             });
             f.blocks[g.block].insts.insert(g.at, Value(f.insts.len() as u32 - 1));
         }
-        !checks.is_empty()
+        changed
+    }
+
+    /// Whether the check of the group's addresses can leave most of the work to faults.
+    fn guarded(&self, g: &Group) -> bool {
+        self.g.spaces[g.space].guarded
     }
 }
 

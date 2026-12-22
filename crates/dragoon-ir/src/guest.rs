@@ -65,6 +65,18 @@ impl ByteMap {
     }
 }
 
+/// How far host memory must be guarded on both sides of the start of plain memory. It is enough for everything that is
+/// [`near`].
+pub const REACH: u64 = 6 << 30;
+
+/// Whether an access that leaves a wrong address to a fault may have this base and offset. The base is a sign-extended
+/// 32-bit number, or at most 32 MiB away from one, and the offset is less than 1 GiB. Two such numbers are less than 4 GiB
+/// apart, so the address is always within [`REACH`].
+pub fn near(base: u64, offset: i32) -> bool {
+    let (most, slack) = (1 << 31, 32 << 20);
+    base.wrapping_add(most + slack) < 2 * (most + slack) && offset.unsigned_abs() < 1 << 30
+}
+
 /// A guest memory space and its fast path. An access takes the fast path when `address & check_mask == check_value` and
 /// it is naturally aligned, unless `unaligned` says that does not matter. It then touches host memory from
 /// `address & offset_mask` on. Every other access goes to the emulator's slow path.
@@ -85,6 +97,10 @@ pub struct Space {
     /// Whether fast accesses may start anywhere. Only for [`Storage::Bytes`]. One at the very end reaches up to 7 bytes
     /// beyond plain memory, and one entry beyond the tables, so the emulator must have something there.
     pub unaligned: bool,
+    /// Whether nothing but plain memory can be reached from an address near it: from [`REACH`] bytes before its start to as
+    /// many after it, touching anything else in host memory faults, and the emulator sends such faults to the slow path.
+    /// Merged checks then leave wrong addresses to the processor. Only for some spaces: see [`Self::guardable`].
+    pub guarded: bool,
     /// Entries set to 1 by every fast store.
     pub dirty: Option<ByteMap>,
     /// Entries that send a store to the slow path when nonzero.
@@ -105,6 +121,17 @@ impl Space {
     pub fn open(&self) -> bool {
         let last = self.offset_mask;
         self.unaligned && self.check_mask == 0 && last & last.wrapping_add(1) == 0 && last <= u32::MAX.into()
+    }
+
+    /// Whether the space can be [`guarded`](Self::guarded): it has 64-bit addresses, its plain memory is one piece that
+    /// starts at a sign-extended 32-bit number, and its tables are in the state. They have entries for 4 GiB then.
+    pub fn guardable(&self) -> bool {
+        let tables = [self.dirty, self.protect];
+        self.addr == Type::I64
+            && self.piece().is_some()
+            && i32::try_from(self.check_value as i64).is_ok()
+            && self.check_value & self.offset_mask == 0
+            && tables.iter().flatten().all(|t| t.base == Base::State)
     }
 
     /// What the address of an access of this many bytes must be a multiple of.

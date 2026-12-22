@@ -75,6 +75,7 @@ pub fn guest(at: Offsets) -> Guest {
             offset_mask: RDRAM_SIZE - 1,
             storage: Storage::HostWords,
             unaligned: false,
+            guarded: false,
             dirty: Some(at.dirty),
             protect: Some(at.protect),
         }],

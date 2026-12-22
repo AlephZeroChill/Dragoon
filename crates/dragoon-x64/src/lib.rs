@@ -51,6 +51,8 @@ impl Compiler {
             && is_x86_feature_detected!("movbe");
         assert!(new, "this processor is not x86-64-v3");
         assert!(setup.guest.spaces.len() <= 8, "too many memory spaces");
+        let mut guarded = setup.guest.spaces.iter().enumerate().filter(|(_, s)| s.guarded);
+        assert!(guarded.all(|(i, s)| i == 0 && s.guardable()), "only the first memory space can be guarded, if it can");
         let set = |class, regs: &[u8]| regs.iter().fold(PRegSet::empty(), |s, &r| s.with(PReg::new(r.into(), class)));
         let none = PRegSet::empty();
         let env = MachineEnv {
@@ -104,7 +106,7 @@ impl Backend for Compiler {
             Err(e) => panic!("{e}\n{}\n{:?}", f.display(&self.setup.guest), self.code),
         };
         let registers = lowered.elapsed();
-        let emit::Emitted { mut asm, cold, map, constants, pointer, stub, extra, jumps } =
+        let emit::Emitted { mut asm, cold, map, constants, pointer, stub, extra, faults, jumps } =
             emit::emit(&self.setup, f, &self.code, places);
 
         let code = memory.next();
@@ -112,6 +114,7 @@ impl Backend for Compiler {
         asm.patch(stub, self.stub.wrapping_sub(code));
         asm.code[pointer..pointer + 8].copy_from_slice(&(&raw const *tables as u64).to_le_bytes());
         memory.add(&asm.code);
+        memory.faults(faults.iter().map(|&(at, exit)| (code + at, code + exit)));
         let cost = Cost {
             lower: lowered - start,
             codegen: lowered.elapsed(),

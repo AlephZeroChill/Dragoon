@@ -153,10 +153,27 @@ pub enum Known {
     /// Nothing.
     #[default]
     Nothing,
-    /// The address is aligned and in plain memory. A store may still find its memory protected.
+    /// The address is aligned and in plain memory. A store may still find its memory protected. In a guarded space the
+    /// address may also be wrong, if touching it faults. It then takes the slow path.
     Address,
+    /// Only in a guarded space: if the address is right, it takes the fast path, and the dirty marks of a store are made.
+    Marked,
     /// It takes the fast path, so it has no exit. The dirty marks of a store are made.
     Fast,
+}
+
+/// What an [`Op::Check`] asks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ask {
+    /// Whether all of the range is plain memory, and its start a multiple of the alignment.
+    Address,
+    /// Whether the start is a multiple of the alignment. For a guarded space, if the base is known to be near.
+    Align,
+    /// The same, and whether the base is a sign-extended 32-bit number. For a guarded space.
+    Near,
+    /// Whether the range is unprotected. Also marks it dirty. The answers to the others are known by then, or always yes. In
+    /// a guarded space, wrong addresses have entries of their own, of which nothing depends on what they say.
+    Tables,
 }
 
 /// An instruction. At most one result, whose type is in [`Inst::ty`].
@@ -233,9 +250,8 @@ pub enum Op {
         hi: i32,
         /** 1, 2, 4 or 8. */
         align: u8,
-        /** If false, all of it must be plain memory, and `base + lo` a multiple of `align`. If true, both are already
-        known, or always so. It must then be unprotected, and is marked dirty. */
-        tables: bool,
+        /** The question. */
+        ask: Ask,
         /** State to leave with. */
         exit: Snap,
     },

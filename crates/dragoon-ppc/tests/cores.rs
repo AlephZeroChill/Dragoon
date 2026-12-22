@@ -192,6 +192,7 @@ fn cores(how: How) {
     let mode = Mode {
         shape: Shape { size: 99, follow: true, live: Live::Loops, inline: 20 },
         merge: true,
+        guard: false,
         polls: Some(1.0),
         link: Linking::Patch,
         how,

@@ -7,7 +7,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use dragoon_ir::Guest;
 use dragoon_ir::guest::{Base, ByteMap, Reg, Space, Storage};
 use dragoon_ir::ir::{
-    Access, Bin, Block, Cast, Cmp, Edge, Function, Known, Leave, Op, Pc, Snap, Term, Type, Un, Value,
+    Access, Ask, Bin, Block, Cast, Cmp, Edge, Function, Known, Leave, Op, Pc, Snap, Term, Type, Un, Value,
 };
 use dragoon_runtime::{Direct, Exit, Handlers, Hashed, Layout, Links, Setup};
 
@@ -678,7 +678,7 @@ impl Lower<'_, '_> {
 
     /// One check for several accesses.
     fn check(&mut self, op: Op) {
-        let Op::Check { space, base, lo, hi, align, tables, exit } = op else { unreachable!() };
+        let Op::Check { space, base, lo, hi, align, ask, exit } = op else { unreachable!() };
         let s = &self.g.spaces[space.0 as usize];
         let base = self.v(base);
         // How far something is into plain memory.
@@ -691,7 +691,7 @@ impl Lower<'_, '_> {
             l.leave(exit);
             l.fb.switch_to_block(go);
         };
-        if !tables {
+        if ask != Ask::Tables {
             let start = at(self, lo);
             let last = self.iconst(s.addr, s.piece().unwrap() - (i64::from(hi) - i64::from(lo)) as u64);
             let inside = self.fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, start, last);

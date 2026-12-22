@@ -4,7 +4,7 @@ use crate::asm::*;
 use crate::exits::{COUNT, Cold, FRAME, FTEMP, Kind, Place, RAM, STATE, STATE_BIAS, TEMP};
 use crate::lower::{Code, Cond, M, Plan, Range, Stored, Target, Test, bias, host_order, needs, plan, simm};
 use dragoon_ir::guest::{Base, ByteMap, Reg};
-use dragoon_ir::ir::{Access, Function, Leave, Op, Pc, Snap, Type, Value};
+use dragoon_ir::ir::{Access, Ask, Function, Leave, Op, Pc, Snap, Type, Value};
 use dragoon_runtime::{Direct, Hashed, Links, Setup};
 use regalloc2::{Allocation, AllocationKind, Block, Edit, Inst, InstOrEdit, Output, ProgPoint, RegClass};
 
@@ -20,6 +20,8 @@ pub(crate) struct Emitted {
     /// The jump to the stub.
     pub stub: usize,
     pub extra: i32,
+    /// Accesses that may fault: where they are, and their exits, which become the places where those begin.
+    pub faults: Vec<(usize, usize)>,
     /// Jumps to other regions: the pc, where the distance is, and where the exit is.
     pub jumps: Vec<(u64, usize, usize)>,
 }
@@ -504,6 +506,13 @@ impl Emit<'_> {
     /// Leaves the offset in the temporary if the access has to compute that, or if `keep` asks for it.
     fn locate(&mut self, to: &Target, p: &Plan, base: Option<u8>, temp: Option<u8>, keep: bool) -> bool {
         let Some(base) = base else { return to.fixed.unwrap().at.is_some() };
+        if p.faults {
+            // Nothing to check. The tables compute their index themselves.
+            if !p.direct {
+                self.asm().lea(true, TEMP, Mem { base, index: None, disp: to.offset });
+            }
+            return true;
+        }
         if p.mask != 0 && p.direct && p.wide && !keep {
             // The last address that is good. All others are a smaller multiple of the alignment before it. The bits that
             // must be zero are the same for these distances as for offsets.
@@ -555,9 +564,10 @@ impl Emit<'_> {
             return Mem { base: RAM, index: Some(base), disp: to.offset };
         }
         if p.flip != 0 {
-            self.asm().alu_imm(Alu::Xor, false, Rm::R(TEMP), p.flip.into());
+            self.asm().alu_imm(Alu::Xor, p.faults, Rm::R(TEMP), p.flip.into());
         }
-        Mem { base: pointer, index: Some(TEMP), disp: p.plus + unbias }
+        // The whole address goes with the pointer that makes up for its upper bits.
+        Mem { base: pointer, index: Some(TEMP), disp: if p.faults { 0 } else { p.plus + unbias } }
     }
 
     /// The address of an access as its exit needs it: what has the base, and what to add.
@@ -593,6 +603,7 @@ impl Emit<'_> {
         let temp = take(p.temps);
         if self.locate(&to, &p, base, temp, false) {
             let from = self.host(&to, &p, base, pointer);
+            self.may_fault(&p);
             self.read(acc, &p, ty, vector, d, from);
         } else {
             self.cold(None);
@@ -603,6 +614,14 @@ impl Emit<'_> {
         }
     }
 
+    /// Notes that the next machine instruction may fault. The exit made next is the one to take then.
+    fn may_fault(&mut self, p: &Plan) {
+        if p.faults {
+            self.out.faults.push((self.out.asm.here(), self.out.cold.len()));
+        }
+    }
+
+    /// The first instruction is the one that touches memory.
     fn read(&mut self, acc: Access, p: &Plan, ty: Type, vector: bool, d: Allocation, from: Mem) {
         let a = &mut self.out.asm;
         let wide = ty == Type::I64;
@@ -686,12 +705,16 @@ impl Emit<'_> {
         let mut shifted = None;
         // The entry for one of the access's bytes.
         let mut entry = |e: &mut Self, t: ByteMap, byte: i32| {
-            let Mem { base, disp, .. } = e.table(t, space, pointer);
+            let Mem { base: table, disp, .. } = e.table(t, space, pointer);
             if let Some(f) = to.fixed {
-                return Mem { base, index: None, disp: disp + ((f.at.unwrap() + byte) >> t.shift) };
+                return Mem { base: table, index: None, disp: disp + ((f.at.unwrap() + byte) >> t.shift) };
             }
             if shifted != Some((t.shift, byte)) {
                 match byte {
+                    _ if p.faults => {
+                        let value = e.s.guest.spaces[space as usize].check_value;
+                        e.subtract_low(keep, base.unwrap(), to.offset + byte, value);
+                    }
                     0 if keep == TEMP => {}
                     0 => e.asm().mov(true, keep, TEMP),
                     _ => e.asm().lea(true, keep, Mem { base: TEMP, index: None, disp: byte }),
@@ -699,7 +722,7 @@ impl Emit<'_> {
                 e.asm().shift_imm(Shift::Shr, true, keep, t.shift);
                 shifted = Some((t.shift, byte));
             }
-            Mem { base, index: Some(keep), disp: disp + (p.plus as u32 >> t.shift) as i32 }
+            Mem { base: table, index: Some(keep), disp: disp + (p.plus as u32 >> t.shift) as i32 }
         };
         // Both ends of an access that may be misaligned, unless they are known to share an entry.
         let ends = |t: ByteMap| {
@@ -715,21 +738,19 @@ impl Emit<'_> {
         }
         let bytes = to.acc.bytes;
         let to = self.host(to, p, base, pointer);
+        // The two words of a doubleword change places first.
+        match (value, from) {
+            (Stored::Int, Some(r)) if p.halves => self.asm().rorx(true, int(*temps.last().unwrap()), Rm::R(int(r)), 32),
+            (Stored::Float, Some(r)) if p.halves => self.asm().fswap(FTEMP, Rm::R(float(r))),
+            _ => {}
+        }
+        self.may_fault(p);
         let a = &mut self.out.asm;
         match (value, from) {
             (Stored::Const(x), _) => a.store_imm(bytes, to, x),
-            (Stored::Float, Some(r)) if p.halves => {
-                a.fswap(FTEMP, Rm::R(float(r)));
-                a.fstore(true, to, FTEMP);
-            }
-            (Stored::Float, Some(r)) => a.fstore(bytes == 8, to, float(r)),
+            (Stored::Float, Some(r)) => a.fstore(bytes == 8, to, if p.halves { FTEMP } else { float(r) }),
             (_, r) => {
-                let mut r = int(r.unwrap());
-                if p.halves {
-                    let t = int(*temps.last().unwrap());
-                    a.rorx(true, t, Rm::R(r), 32);
-                    r = t;
-                }
+                let r = if p.halves { int(*temps.last().unwrap()) } else { int(r.unwrap()) };
                 if p.swap { a.movbe(bytes, true, r, to) } else { a.store(bytes, to, r) }
             }
         }
@@ -747,8 +768,23 @@ impl Emit<'_> {
         let (pointer, regs) = regs.split_at(pointer);
         let (temp, regs) = regs.split_at(temp);
         let [base, pointer, temp] = [base, pointer, temp].map(|r| r.first().map(|&r| int(r)));
-        if r.tables {
+        if r.ask == Ask::Tables {
             self.check_tables(r, base, pointer.unwrap_or(RAM), temp.unwrap_or(TEMP));
+        } else if matches!(r.ask, Ask::Align | Ask::Near) {
+            let (base, low) = (base.unwrap(), i32::from(r.align) - 1);
+            let a = self.asm();
+            if r.lo & low != 0 {
+                a.lea(false, TEMP, Mem { base, index: None, disp: r.lo });
+            }
+            if low != 0 {
+                a.test_imm(false, if r.lo & low != 0 { TEMP } else { base }, low);
+                self.cold(Some(Cc::NE));
+            }
+            if r.ask == Ask::Near {
+                self.asm().load_extend(4, true, true, TEMP, Rm::R(base));
+                self.asm().alu(Alu::Cmp, true, TEMP, base);
+                self.cold(Some(Cc::NE));
+            }
         } else {
             let wide = space.addr == Type::I64;
             // Where the range may start at most.
@@ -999,9 +1035,9 @@ impl Emit<'_> {
         for (at, exit) in self.exits {
             a.patch(at, starts[exit as usize]);
         }
-        for (_, _, exit) in &mut self.out.jumps {
-            *exit = starts[*exit];
-        }
+        let (jumps, faults) =
+            (self.out.jumps.iter_mut().map(|j| &mut j.2), self.out.faults.iter_mut().map(|f| &mut f.1));
+        jumps.chain(faults).for_each(|exit| *exit = starts[*exit]);
         for (at, block) in self.jumps {
             a.patch(at, self.blocks[block]);
         }

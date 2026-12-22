@@ -158,9 +158,9 @@ BUGS = [
     ("checks: groups of another space", "ir/checks", "(g.space, g.tables) == (new.space, new.tables)", "g.tables == new.tables"),
     ("checks: table check covers less than its stores", "ir/checks", "(g.lo, g.hi) = (lo, hi);", "(g.lo, g.hi) = (lo, g.hi);"),
     ("checks: address check dropped under a table check", "ir/checks", "keep[a] |= keep[t];", "let _ = (a, t);"),
-    ("checks: stores need no tables", "ir/checks", "(true, false) => Known::Address,", "(true, false) => Known::Fast,"),
-    ("checks: start not rounded down", "ir/checks", "g.phase + (g.lo - g.phase).div_euclid(align) * align", "g.lo"),
-    ("checks: end moved with the base", "ir/checks", "hi: (g.hi - at) as i32", "hi: g.hi as i32"),
+    ("checks: stores need no tables", "ir/checks", "(true, _) => Known::Address,", "(true, _) => if faults { Known::Address } else { Known::Fast },"),
+    ("checks: start not rounded down", "ir/checks", "g.phase + (g.lo - g.phase).div_euclid(g.align) * g.align", "g.lo"),
+    ("checks: end moved with the base", "ir/checks", "hi: (hi - at) as i32", "hi: hi as i32"),
     ("checks: alignment of a table check too strict", "ir/checks", "1 << off.trailing_zeros().min(self.align.trailing_zeros())", "self.align as u8"),
     ("checks: constant addresses not checked", "ir/checks", "s.plain(start).filter(|_| ", "Some(start & s.offset_mask).filter(|_| "),
     ("checks: constant addresses may be misaligned", "ir/checks", ".filter(|_| start.is_multiple_of(align.into()))", ""),
@@ -181,7 +181,7 @@ BUGS = [
     ("x64: constant address of a device taken as memory", "x64/lower", "None => Some(Fixed { addr, at: None }),", "None => Some(Fixed { addr, at: Some(0) }),"),
     ("x64: constant address may be misaligned", "x64/lower", ".filter(|_| addr.is_multiple_of(align.into()))", ""),
     ("x64: slow path gets the wrong constant address", "x64/emit", "(self.fixed(to.fixed.unwrap().addr), 0)", "(self.fixed(to.fixed.unwrap().addr), to.offset)"),
-    ("x64: checked store ignores protection", "x64/lower", "let looks = store.is_some() && to.known != Known::Fast;", "let looks = store.is_some() && to.known == Known::Nothing;"),
+    ("x64: checked store ignores protection", "x64/lower", "let looks = store.is_some() && !matches!(to.known, Known::Marked | Known::Fast);", "let looks = store.is_some() && to.known == Known::Nothing;"),
     ("x64: failed check looks like a guard", "x64/exits", "Kind::Check => Why::Check", "Kind::Check => Why::Guard"),
     ("compiled check ignores alignment", "cranelift/lower", "let ok = self.fb.ins().band(inside, aligned);", "let ok = { let _ = aligned; inside };"),
     ("compiled check ends too late", "cranelift/lower", "s.piece().unwrap() - (i64::from(hi)", "s.piece().unwrap() + 8 - (i64::from(hi)"),
@@ -299,6 +299,44 @@ BUGS = [
     ("links: only earlier jumps go to a region", "runtime/linker", "if let Some(to) = place.region {", "if let Some(to) = place.region.filter(|_| false) {"),
     ("links: jumps to a region that is gone", "runtime/linker", "unsafe { (jump.set)(jump.at, place.region.unwrap_or(jump.exit)) };", "if let Some(to) = place.region {\n                unsafe { (jump.set)(jump.at, to) };\n            }"),
     ("links: a forgotten region's jumps still change", "runtime/linker", "place.jumps.retain(|j| j.at != jump.at);", ""),
+    ("offsets of any size share a check", "ir/checks", "offset.abs() >= FAR || ", ""),
+    ("guarded: base of unknown size not checked", "ir/checks", "(_, true) if !g.cut => Ask::Near", "(_, true) if !g.cut && g.align == 9 => Ask::Near"),
+    ("guarded: known base vouches for an unknown one", "ir/checks", "&& (new.cut || !g.cut)", "&& (new.cut || !g.cut || self.g.spaces[g.space].guarded)"),
+    ("guarded: alignment not checked", "ir/checks", "(_, true) if g.align == 1 => continue", "(_, true) => continue"),
+    ("guarded: alignment checked elsewhere", "ir/checks", "Ask::Align | Ask::Near => (g.align, g.phase, g.phase + g.align)", "Ask::Align | Ask::Near => (g.align, g.lo, g.lo + g.align)"),
+    ("guarded: a store with known tables has no exit", "ir/checks", "(true, true) if faults && !load => Known::Marked", "(true, true) if faults && !load => Known::Fast"),
+    ("guarded: a load has no exit", "ir/checks", "(true, true) if !faults => Known::Fast", "(true, true) => Known::Fast"),
+    ("guarded: accesses that faulted get no check", "ir/checks", "if (self.own)(pc))", "if (self.own)(pc) && false)"),
+    ("signed: every constant", "ir/signed", "Op::Const(x) => i32::try_from(x as i64).is_ok()", "Op::Const(_) => true"),
+    ("signed: registers nobody knows", "ir/signed", "let entry = if b == 0 || last { 0 }", "let entry = if last { 0 }"),
+    ("signed: registers a helper changed", "ir/signed", "writes.iter().for_each(|&r| put(&mut state, r, false))", "writes.iter().for_each(|_| ())"),
+    ("signed: words without a sign", "ir/signed", "acc.bytes == 4 && acc.signed", "acc.bytes == 4"),
+    ("signed: doublewords", "ir/signed", "acc.bytes < 4 || acc.bytes == 4 && acc.signed", "acc.bytes != 4 || acc.signed"),
+    ("signed: zero extension", "ir/signed", "f.inst(x).ty == Some(Type::I1)", "f.inst(x).ty != Some(Type::I64)"),
+    ("signed: and with any constant", "ir/signed", "if x < 1 << 31)", "if x < 1 << 32)"),
+    ("signed: and of one", "ir/signed", "small(x) || small(y) || of(x) && of(y)", "small(x) || small(y) || of(x) || of(y)"),
+    ("signed: or of one", "ir/signed", "Op::Bin(Bin::Or | Bin::Xor, x, y) => of(x) && of(y)", "Op::Bin(Bin::Or | Bin::Xor, x, y) => of(x) || of(y)"),
+    ("signed: sums", "ir/signed", "Op::Bin(Bin::Or | Bin::Xor, x, y)", "Op::Bin(Bin::Or | Bin::Xor | Bin::Add | Bin::Sub, x, y)"),
+    ("signed: shift without sign", "ir/signed", "Op::Bin(Bin::ShrS, x, _)", "Op::Bin(Bin::ShrS | Bin::ShrU, x, _)"),
+    ("signed: shift to the left", "ir/signed", "Op::Bin(Bin::ShrS, x, _)", "Op::Bin(Bin::ShrS | Bin::Shl, x, _)"),
+    ("signed: either of two", "ir/signed", "Op::Select(_, x, y) => of(x) && of(y)", "Op::Select(_, x, y) => of(x) || of(y)"),
+    ("signed: registers forgotten too late", "ir/signed", "put(&mut state, r, all[x.0 as usize])", "put(&mut state, r, true)"),
+    ("signed: one round for loops", "ir/signed", "if !changed || last {", "if round == 0 || !changed || last {"),
+    ("signed: only one way in", "ir/signed", "let both = all[p.0 as usize] && all[a.0 as usize];", "let both = all[a.0 as usize];"),
+    ("near ignores the upper half", "ir/eval", "Ask::Near => return aligned && i32::try_from(base as i64).is_ok()", "Ask::Near => return aligned"),
+    ("near ignores alignment", "ir/eval", "Ask::Near => return aligned && ", "Ask::Near => return "),
+    ("x64: guarded: base of unknown size", "x64/emit", "self.asm().alu(Alu::Cmp, true, TEMP, base);", "self.asm().alu(Alu::Cmp, false, TEMP, base);"),
+    ("x64: guarded: alignment ignored", "x64/emit", "{ TEMP } else { base }, low);\n                self.cold(Some(Cc::NE));", "{ TEMP } else { base }, low);"),
+    ("x64: guarded: alignment of the base alone", "x64/emit", "if r.lo & low != 0 { TEMP } else { base }", "base"),
+    ("x64: guarded: fault not known", "x64/emit", "self.out.faults.push((self.out.asm.here(), self.out.cold.len()));", ""),
+    ("x64: guarded: fault takes another exit", "x64/emit", "self.out.faults.push((self.out.asm.here(), self.out.cold.len()));", "self.out.faults.push((self.out.asm.here(), self.out.cold.len().saturating_sub(1)));"),
+    ("x64: guarded: only the lower half of a byte's address", "x64/emit", "self.asm().lea(true, TEMP, Mem { base, index: None, disp: to.offset });", "self.asm().lea(false, TEMP, Mem { base, index: None, disp: to.offset });"),
+    ("x64: guarded: a byte's address without its offset", "x64/emit", "self.asm().lea(true, TEMP, Mem { base, index: None, disp: to.offset });", "self.asm().mov(true, TEMP, base);"),
+    ("x64: guarded: tables at another entry", "x64/emit", "e.subtract_low(keep, base.unwrap(), to.offset + byte, value);", "e.subtract_low(keep, base.unwrap(), byte, value);"),
+    ("x64: guarded: a store with known tables looks again", "x64/lower", "matches!(to.known, Known::Address | Known::Marked) && to.fixed", "matches!(to.known, Known::Marked) && to.fixed"),
+    ("x64: guarded: stores that may fault have no exit", "x64/lower", "let exit = mask != 0 || faults || ", "let exit = mask != 0 || "),
+    ("faults go on at the next access's slow path", "runtime/faults", "Some(start + sites[i].1 as usize)", "Some(start + sites[(i + 1) % sites.len()].1 as usize)"),
+    ("faults of a memory that is gone", "runtime/faults", "retain(|m| m.0 != start)", "retain(|_| true)"),
 ]
 
 
@@ -311,7 +349,7 @@ def attempt(copy, bug):
         return "OUT OF DATE: text to replace not found"
     # The MIPS programs test the backends too: the toy guest has no delay slots.
     crates = {"cranelift": [crate, "mips", "ppc"], "x64": [crate, "mips", "ppc"], "runtime": ["cranelift", "x64", "mips", "ppc"], "ir": ["ir", "x64"]}.get(crate, [crate])
-    if file in ("builder", "checks", "polls", "shape"):
+    if file in ("builder", "checks", "polls", "shape", "signed"):
         crates += ["mips", "ppc"]
     cargo = ["cargo", "test", "-q", "-j2", "--offline", *(f"-pdragoon-{c}" for c in crates), "--test", "random"]
     if "ir" in crates:

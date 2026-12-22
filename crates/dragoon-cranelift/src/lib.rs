@@ -38,6 +38,7 @@ pub struct Compiler {
 impl Compiler {
     /// A compiler for this machine.
     pub fn new(setup: Setup, tuning: Tuning) -> Self {
+        assert!(setup.guest.spaces.iter().all(|s| !s.guarded), "this backend does not support guarded memory");
         let mut flags = settings::builder();
         let mut set = |k, v| flags.set(k, v).unwrap();
         set("opt_level", if tuning.optimize { "speed" } else { "none" });

@@ -92,6 +92,7 @@ impl Plan {
             offset_mask: (1 << self.bits) - 1,
             storage: Storage::Bytes,
             unaligned: true,
+            guarded: false,
             dirty: Some(self.dirty()),
             protect: Some(self.protect()),
         };
@@ -229,6 +230,7 @@ pub enum Next {
 
 impl Jit {
     pub fn new(mode: Mode, plan: Plan, code: std::ops::Range<u32>) -> Self {
+        assert!(!mode.guard, "every address is plain memory here");
         let (guest, mut memory) = (plan.guest(), Memory::new(64 << 20));
         let handlers = Handlers { load: slow_load, store: slow_store, helpers: vec![] };
         let layout = Layout { patch: mode.link == Linking::Patch, ..plan.layout() };
@@ -285,7 +287,7 @@ impl Jit {
             return Err(NotYet);
         }
         if self.mode.merge && !careful {
-            dragoon_ir::checks::merge(&self.guest, &mut f);
+            dragoon_ir::checks::merge(&self.guest, &mut f, &|_| false);
             if let Some(least) = self.mode.polls {
                 dragoon_ir::polls::merge(&mut f, least);
             }

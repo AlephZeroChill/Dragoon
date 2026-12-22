@@ -301,7 +301,7 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
             want.copy(&start);
             got.copy(&start);
             let polls = merge.then_some(1.0);
-            let mut jit = Jit::new(Mode { shape, merge, polls, link, how }, PLAN, START..end);
+            let mut jit = Jit::new(Mode { shape, merge, guard: false, polls, link, how }, PLAN, START..end);
             let mut rng = Rng(seed ^ 77);
             for stop in 0..10 {
                 let deadline = want.cycles + u64::from(rng.below32(200));

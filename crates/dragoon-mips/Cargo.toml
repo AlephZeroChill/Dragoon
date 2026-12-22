@@ -14,6 +14,7 @@ dragoon-cranelift = { path = "../dragoon-cranelift" }
 dragoon-runtime = { path = "../dragoon-runtime" }
 dragoon-testing = { path = "../dragoon-testing" }
 dragoon-x64 = { path = "../dragoon-x64" }
+libc = "0.2"
 
 [lints]
 workspace = true

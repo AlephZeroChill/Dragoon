@@ -568,8 +568,8 @@ pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
         let mut f = b.finish();
         let Term::Leave(_, exit) = f.blocks[0].term else { unreachable!() };
         f.snaps.push(f.snaps[exit.0 as usize]);
-        let Op::Check { space, base, lo, hi, align, tables, .. } = op else { unreachable!() };
-        let op = Op::Check { space, base, lo, hi, align, tables, exit: Snap(f.snaps.len() as u32 - 1) };
+        let Op::Check { space, base, lo, hi, align, ask, .. } = op else { unreachable!() };
+        let op = Op::Check { space, base, lo, hi, align, ask, exit: Snap(f.snaps.len() as u32 - 1) };
         f.insts.push(Inst { op, ty: None });
         f.blocks[0].insts.push(Value(f.insts.len() as u32 - 1));
         dragoon_ir::verify::verify(&g, &f).unwrap_or_else(|e| panic!("{e}\n{}", f.display(&g)));
@@ -587,23 +587,23 @@ pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
             };
             b.leave(Leave::Jump);
             let space = SpaceId(2);
-            let f = check(b, Op::Check { space, base, lo, hi: lo + n, align: 1, tables: true, exit: Snap(0) });
+            let f = check(b, Op::Check { space, base, lo, hi: lo + n, align: 1, ask: Ask::Tables, exit: Snap(0) });
             let list = if constant.is_some() { &[0][..] } else { &bases[..] };
             compare(&f, &mut list.iter().map(|&b| [b.into(), 0, 0, 0]));
         }
     }
 
     // Merged checks. The evaluator says for each byte what one comparison and a few table entries have to find out.
-    for (n, align, tables, fixed) in
-        (0..11).flat_map(|n| (0..16).map(move |k| (n, 1 << (k & 3), k & 4 != 0, k & 8 != 0)))
-    {
+    for (n, align, ask, fixed) in (0..11).flat_map(|n| {
+        (0..16).map(move |k| (n, 1 << (k & 3), if k & 4 != 0 { Ask::Tables } else { Ask::Address }, k & 8 != 0))
+    }) {
         let n = [1, 2, 4, 8, 12, 64, 65, 100, 256, 300, 4096][n];
         for lo in [0, 8, -8, 0x38, 0x7c, -0x104] {
             let entry = |base: u32| {
                 let start = base.wrapping_add(lo as u32);
                 let inside = start.wrapping_sub(0x8000_0000) <= 4096 - n as u32;
                 // Those for tables come after those for addresses.
-                !tables || inside && start.is_multiple_of(align.into())
+                ask == Ask::Address || inside && start.is_multiple_of(align.into())
             };
             let near = [0x8000_0000u32, 0x8000_0100, 0x8000_1000, 0x8000_1000 - n as u32, 0x8000_0c40 - n as u32 / 2];
             let bases = near.iter().flat_map(|b| [0, 1, 2, 4, 8, 0x3c].map(|o| b.wrapping_add(o)));
@@ -623,7 +623,7 @@ pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
                 b.write(Reg(1), v);
                 b.leave(Leave::Jump);
                 let space = SpaceId(0);
-                let f = check(b, Op::Check { space, base, lo, hi: lo + n, align, tables, exit: Snap(0) });
+                let f = check(b, Op::Check { space, base, lo, hi: lo + n, align, ask, exit: Snap(0) });
                 let list = if constant.is_some() { &[0][..] } else { &bases[..] };
                 compare(&f, &mut list.iter().map(|&b| [b.into(), 0, 0, 0]));
             }

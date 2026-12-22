@@ -192,6 +192,7 @@ pub fn guest() -> Guest {
                 offset_mask: 0xfff,
                 storage: Storage::HostWords,
                 unaligned: false,
+                guarded: false,
                 dirty: Some(ByteMap { base: Base::Memory, offset: 0x1000, shift: 6 }),
                 protect: Some(ByteMap { base: Base::State, offset: 0x100, shift: 8 }),
             },
@@ -203,6 +204,7 @@ pub fn guest() -> Guest {
                 offset_mask: 0xff,
                 storage: Storage::Bytes,
                 unaligned: false,
+                guarded: false,
                 dirty: None,
                 protect: None,
             },
@@ -214,6 +216,7 @@ pub fn guest() -> Guest {
                 offset_mask: WINDOW as u64 - 1,
                 storage: Storage::Bytes,
                 unaligned: true,
+                guarded: false,
                 dirty: Some(ByteMap { base: Base::Memory, offset: 0x1040, shift: 6 }),
                 protect: Some(ByteMap { base: Base::Memory, offset: -0x40, shift: 8 }),
             },
@@ -830,7 +833,7 @@ impl<'a> Emu<'a> {
             let key = (self.m.pc, self.world.mode, std::mem::replace(&mut careful, !shape.merge));
             let f = cache.entry(key).or_insert_with(|| {
                 let mut f = lift(g, self.code, self.m.pc, self.world.mode, shape);
-                if !key.2 && dragoon_ir::checks::merge(g, &mut f) {
+                if !key.2 && dragoon_ir::checks::merge(g, &mut f, &|_| false) {
                     seen.known += f.insts.iter().filter(|i| is_known(i.op)).count();
                 }
                 if !key.2 && dragoon_ir::polls::merge(&mut f, 0.0) {

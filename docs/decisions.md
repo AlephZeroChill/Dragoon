@@ -79,6 +79,14 @@ One check stands for all accesses near a register, which saves game code 26% of 
 without merged checks, so there is only one kind of slow path, and an access that a check covers needs no code for
 failure at all. Poyo needs no second region, but every store in a group still tests whether the group's check passed.
 
+### Wrong addresses may fault, if the emulator wants it
+
+A [guarded space](ir.md#guarded-spaces) leaves wrong addresses to the host's page protection, which saves game code another
+5% ([x64.md](x64.md#leaving-wrong-addresses-to-the-processor)). It is an option and off by default, because it needs a
+signal handler, 12 GiB of address space and tables for every address. It gives up no exactness: alignment and strange
+addresses are still checked, and a fault goes to the same slow path as a failed check. A faster version that ignored
+those was not worth a wrong result.
+
 ### One entry convention
 
 *Partly built.* The interpreter, copy-and-patch pieces and compiled regions should jump to each other through one
