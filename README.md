@@ -8,7 +8,7 @@ operation means, decoders for R4300, PowerPC and 64-bit Arm code, an x86-64 back
 that does everything around the compiler, also for C and C++. A second backend on Cranelift is there to test against. An
 [experimental branch of Greedent64](docs/greedent64.md) runs games with it, in half the CPU time per frame of its own
 JIT, and [a fork of Cemu-Poyo](docs/cemu.md) runs Smash 4, at 92% of Poyo's speed. [A fork of OpenSmash-Ultimate](docs/opensmash.md)
-has it in place of a static recompiler, tested with a made-up game only.
+has it in place of a static recompiler, and runs Smash Ultimate at 60 frames a second.
 
 | Step | State |
 | --- | --- |

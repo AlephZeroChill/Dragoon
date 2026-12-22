@@ -2,14 +2,57 @@
 
 [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) runs a Switch game on PCs. It is not an
 emulator: it turns the game's ARM64 code into C, compiles that for hours, and links it with a native runtime. Can Dragoon take
-the place of all that? **Yes, for a made-up game of real ARM64 code. The real game has not been run.** It has to come from the
-player's own console, and none was at hand.
+the place of all that? **Yes. The real game runs at a steady 60 frames a second,** from the menus through the fights to the
+results. [The real game](#the-real-game) has the numbers.
 
 The fork, OpenSmash-Dragoon, builds in seconds, because only the runtime is compiled. Its test game prints the same 53 lines
 as when OpenSmash recompiles it: C++ exceptions, `longjmp`, threads, fibers, a module loaded later, plugins' hooks, Lua and
 eleven small programs.
 
-## Speed
+## The real game
+
+Version 13.0.5 with all fighters, on a modern x86-64 PC. The shaders were prepared before.
+
+| | |
+| --- | --- |
+| Compiled, nearly all of it ahead | 21 to 24 million instructions, about 210,000 regions |
+| Machine code, and tables | 290 to 330 MB, and 190 to 220 MB |
+| Compiling | about 40 s of processor time on 12 threads with low priority |
+| Longest region | 37 to 60 ms, on a thread of its own |
+| Frames of a fight that took over 25 ms, in four runs | 0, 1, 2 and 0 of 1,798; the longest took 42 ms |
+
+One of the four was a first start, with no list from an earlier run. It had no slow frame in the fight.
+
+- **Every fighter but the three Miis** played, on 24 stages, most of them with their Final Smash. Four matches in a row in one
+  start work too.
+- **The same fight, move for move.** With a fixed seed the log of the fight's state, about 4,035 lines, was the same whether
+  code was compiled ahead or not, with all code dropped every 3 seconds, and with 200 MB for code instead of 1,536.
+- **One fight stopped** with an error of the game's own, when the test forced one Final Smash into another. With the usual
+  time between them the same fight went on to its end. The runtime's documentation knows this error.
+
+### Against the recompiled game
+
+**Both play the same fights.** Seven fights with a fixed seed, 26 fighters and seven stages, gave the same log to the last
+line: 49,600 lines with each fighter's position, state, damage and random numbers.
+
+**Dragoon is 13% slower,** which does not show at 60 frames a second on this computer. One fight without that limit, the mean
+of 8 runs of each in turns:
+
+| | Dragoon | Recompiled | |
+| --- | --- | --- | --- |
+| Frames a second | 219 (212 to 225) | **253** (243 to 259) | 0.87 |
+| Processor time per frame | 14.3 ms (14.0 to 14.6) | **13.1 ms** (12.8 to 13.6) | 1.09 |
+| Of that, the game's own threads | 7.5 ms (7.3 to 7.7) | **6.3 ms** (6.1 to 6.6) | 1.18 |
+| Memory | 4.3 GB | **3.2 GB** | 1.36 |
+| From the start to the fight | 12.8 s (12.1 to 13.4) | **9.4 s** (9.1 to 10.0) | 1.35 |
+| Building the game | **seconds** | about 20 minutes | |
+
+At normal speed, with 4 runs each, 2 frames of a fight took over 25 ms with Dragoon and 1 recompiled. The longest were 33
+and 35 ms.
+
+Half of the additional gigabyte is machine code and tables. Where the other half goes has not been looked into.
+
+## Speed of small programs
 
 Milliseconds, the mean of 10 runs of each in turns, on a modern x86-64 CPU. The recompiled code is C from OpenSmash's
 translator, compiled by Clang.
@@ -53,8 +96,19 @@ part, and [Arm code](arm64.md) has the details. The engine from [Cemu](cemu.md) 
 - **Regions that get smaller** when they keep being out of date before they are ready. When the fork dropped all code every
   millisecond, as a test, the game stood still.
 
+The real game then showed four mistakes that no test had:
+
+- **A wrong jump.** With all registers in use, writing a condition to memory overwrote the address of the next region. The
+  game crashed after ten seconds.
+- **Half the work done over and over.** Functions of many thousand instructions were compiled again for each side of each
+  branch. [Taking the nearest code first](registers.md#how-large-should-regions-be) went from 54 to 21 million instructions,
+  and from 976 to 294 MB of code.
+- **A list that was slow to search.** Asking which region an address belongs to looked at all of them. The fork's status
+  report did that for each thread, and the game stood still for seven seconds.
+- **A list that was never written.** In the fork: closing the window ended the program before it noted what was compiled.
+
 ## Not known
 
-- Whether the real game starts, and how fast it is. Large games [behave unlike small programs](cemu.md#large-games-are-about-the-size-of-code).
 - Whether real plugins work, and rollback. The state is in one structure per thread, as for the recompiled code, but nobody
   has tried to go back.
+- How it sounds: all runs were silent. Nobody has played it by hand for long either.
