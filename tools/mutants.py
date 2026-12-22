@@ -563,6 +563,7 @@ BUGS = [
     ("capi: Arm code from another address on", "capi/arm64", "options, code, helpers", "options, code + 4, helpers"),
     ("capi: Arm step kinds mixed up", "capi/arm64", "Step::System(number) => (1,", "Step::System(number) => (2,"),
     ("capi: Arm registers mixed up", "capi/arm64", "exclusive: r.exclusive,", "exclusive: r.value,"),
+    ("x64: writing a condition loses the way to the next region", "x64/emit", "a.fload(false, FTEMP, slot(from));\n                    a.v_imm(v::EXTRACT[0], FTEMP, 0, Rm::M(to), 0);", "a.load(false, TEMP, slot(from));\n                    a.store(1, to, TEMP);"),
     ("merged checks longer than memory", "ir/checks", "span.min(s.piece().unwrap() as i64)", "span"),
 ]
 

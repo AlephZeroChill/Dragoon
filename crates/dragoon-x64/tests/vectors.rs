@@ -59,6 +59,8 @@ struct State {
     base: *mut u8,
     dirty: [u8; SIZE / 64 + 1],
     protect: [u8; SIZE / 256 + 1],
+    /// Only for the test of links.
+    links: *const u64,
 }
 
 fn layout(flat: bool) -> Layout {
@@ -211,6 +213,7 @@ fn use_registers() {
 /// A backend, its memory, and a state to run on.
 struct Runner {
     flat: bool,
+    layout: Layout,
     guest: Guest,
     compiler: Compiler,
     memory: Memory,
@@ -221,9 +224,13 @@ struct Runner {
 
 impl Runner {
     fn new(flat: bool, nan: NanRule, thorough_registers: bool) -> Self {
+        Self::with(layout(flat), flat, nan, thorough_registers)
+    }
+
+    fn with(layout: Layout, flat: bool, nan: NanRule, thorough_registers: bool) -> Self {
         let handlers = Handlers { load, store, helpers: vec![mix, just_blend] };
         let guest = guest(flat, nan);
-        let setup = Setup { guest: guest.clone(), layout: layout(flat), handlers };
+        let setup = Setup { guest: guest.clone(), layout: layout.clone(), handlers };
         let mut compiler = Compiler::new(setup, Tuning { thorough_registers });
         let mut memory = Memory::new(1 << 20);
         let entry = compiler.entry(&mut memory);
@@ -240,8 +247,9 @@ impl Runner {
             base: ram.as_mut_ptr(),
             dirty: [0; SIZE / 64 + 1],
             protect: [0; SIZE / 256 + 1],
+            links: std::ptr::null(),
         });
-        Self { flat, guest, compiler, memory, entry, state, ram }
+        Self { flat, layout, guest, compiler, memory, entry, state, ram }
     }
 
     /// Where memory starts.
@@ -264,7 +272,7 @@ impl Runner {
             s.dirty.copy_from_slice(&m.spaces[0].dirty);
             s.protect.copy_from_slice(&m.spaces[0].protect);
         }
-        let why = unsafe { self.entry.run(region, (&raw mut *s).cast(), &layout(self.flat)) };
+        let why = unsafe { self.entry.run(region, (&raw mut *s).cast(), &self.layout) };
         assert!(s.c[4..].iter().all(|&x| x == 0x5a), "wrote beyond a condition");
         to_machine(s, m);
         m.spaces[0].bytes.copy_from_slice(&self.ram);
@@ -593,6 +601,68 @@ fn shuffles() {
         for (i, plan) in all.iter().enumerate() {
             let byte = |i: u8| if i == 255 { 0 } else { i % 16 + 1 + (i & 16) * 8 };
             assert_eq!(m.get(Reg(V + 2 + i as u16)).to_le_bytes(), plan.map(byte), "{plan:?}");
+        }
+    }
+}
+
+/// Goes straight to another region while more values must reach the state than there are registers. The way there must
+/// survive writing each kind of them.
+#[test]
+fn links_with_many_values() {
+    const DONE: Leave = Leave::Stop(5);
+    let place = offset_of!(State, links) as i32;
+    let direct = Links::Direct(Direct { table: place, start: 0, count: 8, shift: 2 });
+    let hashed = Links::Hashed(Hashed { table: place, bits: 3, shift: 2 });
+    for (links, thorough, known) in (0..8).map(|k| ([direct, hashed][k & 1], k & 2 != 0, k & 4 != 0)) {
+        let mut r = Runner::with(Layout { links: Some(links), ..layout(true) }, true, NanRule::First, thorough);
+        let g = r.guest.clone();
+        for first in 0..14 {
+            // New values for all numbers and conditions but the address, starting with another one each time.
+            let mut b = Builder::new(&g, 0);
+            let all: Vec<_> = (X + 2..REGS as u16).map(Reg).collect();
+            let old: Vec<_> = all.iter().map(|&reg| b.read(reg)).collect();
+            for i in (0..all.len()).map(|i| (i + first) % all.len()) {
+                let (x, near) = (old[i], old[(i + 1) % all.len()]);
+                let v = match b.ty(x) {
+                    Type::I1 => b.cmp(Cmp::ULt, old[i % 4], old[i % 4 + 1]),
+                    t if t == b.ty(near) => b.bin(Bin::Add, x, near),
+                    t => b.bin_imm(Bin::Add, x, t.bits().into()),
+                };
+                b.write(all[i], v);
+            }
+            if known {
+                b.at(12);
+                b.leave(Leave::Jump);
+            } else {
+                let to = b.read(Reg(X));
+                b.leave_to(Leave::Jump, to);
+            }
+            let f = b.finish();
+            let mut b = Builder::new(&g, 12);
+            b.leave(DONE);
+            let next = b.finish();
+            r.check(&f);
+            r.check(&next);
+            r.memory = Memory::new(1 << 20);
+            r.entry = r.compiler.entry(&mut r.memory);
+            let [from, to] = [&f, &next].map(|f| r.compiler.compile(f, &mut r.memory));
+            // Every place has a link in it, but only the right one is for this pc.
+            let code = to.entries[0].1 as u64;
+            let mut table = [1, 0].repeat(8);
+            match links {
+                Links::Direct(d) => table[d.index(12).unwrap()] = code,
+                Links::Hashed(h) => table[h.index(12) * 2..][..2].copy_from_slice(&[12, code]),
+            }
+            r.state.links = table.as_ptr();
+            let mut m = r.fresh();
+            let mut rng = Rng(first as u64);
+            (V..C).for_each(|i| m.set(Reg(i), if i < X { rng.next().into() } else { (rng.next() >> 33).into() }));
+            m.set(Reg(X), 12);
+            let mut want = m.clone();
+            assert_eq!(eval::run(&g, &f, &mut want, &mut World), eval::Exit::Left(Leave::Jump));
+            assert_eq!(eval::run(&g, &next, &mut want, &mut World), eval::Exit::Left(DONE));
+            assert_eq!(r.run(&from, &mut m), eval::Exit::Left(DONE), "{links:?}, {thorough}, {known}, {first}");
+            assert!(m == want, "{links:?}, {thorough}, {known}, {first}: {m:?} is not {want:?}");
         }
     }
 }

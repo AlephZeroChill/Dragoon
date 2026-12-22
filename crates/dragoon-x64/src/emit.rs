@@ -369,8 +369,8 @@ impl Emit<'_> {
                 Some(r) if r.class() == RegClass::Int => a.store(bytes, to, int(from)),
                 Some(_) => a.fstore(bytes == 8, to, float(from)),
                 None if bytes == 1 => {
-                    a.load(false, TEMP, slot(from));
-                    a.store(1, to, TEMP);
+                    a.fload(false, FTEMP, slot(from));
+                    a.v_imm(v::EXTRACT[0], FTEMP, 0, Rm::M(to), 0);
                 }
                 None => {
                     a.fload(bytes == 8, FTEMP, slot(from));
