@@ -371,7 +371,7 @@ impl Inner {
                 }
                 drop(queue);
                 if self.table.get(pc) == Some(0) {
-                    self.build(pc, Kind::Usual, Some(context));
+                    self.build(pc, Kind::Usual, Some(context), 0);
                 }
                 queue = self.queue();
                 queue.busy -= 1;

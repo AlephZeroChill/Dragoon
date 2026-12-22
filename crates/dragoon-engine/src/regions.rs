@@ -194,7 +194,7 @@ impl Inner {
     /// The region for `pc`, compiled now if there is none. This thread counts as inside compiled code then. None if there is
     /// no code.
     pub(crate) unsafe fn find(&self, slot: &Slot, state: *mut u8, pc: u64, kind: Kind) -> Option<usize> {
-        loop {
+        for tries in 0.. {
             {
                 let shared = self.shared.lock().unwrap();
                 if let Some(code) = shared.regions.get(&(pc, kind)).and_then(|c| c.region.at(pc)) {
@@ -204,14 +204,16 @@ impl Inner {
                     return Some(code);
                 }
             }
-            if !self.build(pc, kind, Some(unsafe { self.decoder.context(state) })) {
-                return None;
+            if !self.build(pc, kind, Some(unsafe { self.decoder.context(state) }), tries) {
+                break;
             }
         }
+        None
     }
 
-    /// Compiles a region. False if there is no code.
-    pub(crate) fn build(&self, pc: u64, kind: Kind, context: Option<Context>) -> bool {
+    /// Compiles a region. False if there is no code. `tries` says how often one for the same pc was out of date before it was
+    /// ready. After the second time they get smaller, because one that takes less time has a better chance.
+    pub(crate) fn build(&self, pc: u64, kind: Kind, context: Option<Context>, tries: u32) -> bool {
         let start = Instant::now();
         let mut compiler = self.compiler();
         let (function, source, context, called, version) = {
@@ -238,7 +240,8 @@ impl Inner {
                     return false;
                 }
                 let one = Shape { size: 1, follow: false, entries: false, ..self.config.shape };
-                let shape = if kind == Kind::Original { one } else { self.config.shape };
+                let size = (self.config.shape.size >> (2 * tries.saturating_sub(1)).min(16)).max(1);
+                let shape = if kind == Kind::Original { one } else { Shape { size, ..self.config.shape } };
                 let mut f = self.decoder.lift(&self.setup.guest, &fetch, context.as_ref(), pc, shape);
                 self.check(&f);
                 if kind == Kind::Usual {

@@ -73,6 +73,8 @@ drops it and compiles it again. If that happens four times at one instruction, t
 - **A flush** drops everything and starts with new memory. It keeps all threads out of compiled code, asks those inside to
   leave with their stop byte, and waits. This happens when the memory is full, so it should be rare. All of
   [Smash 4](cemu.md) is 193,338 regions with 264 MiB of machine code.
+- **Out of date before it is ready:** what a flush, a hook or changed code overtakes is compiled again. From the third time on
+  each region is a quarter as long, down to one instruction, so a thread always gets on.
 
 ## A whole game at once
 

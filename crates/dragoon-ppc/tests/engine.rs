@@ -11,9 +11,11 @@ use dragoon_testing::Rng;
 use dragoon_x64::{Compiler, Tuning};
 use espresso::programs::*;
 use espresso::*;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
 use std::time::Duration;
 
 const PLAN: Plan = Plan { bits: 16, start: 0 };
@@ -57,6 +59,17 @@ unsafe extern "C" fn fetch(code: *mut c_void, pc: u64, word: *mut u32) -> bool {
 }
 
 fn engine(code: &Code, shape: Shape, polls: Option<f64>, memory: usize, threads: usize) -> Engine {
+    engine_with(Box::new(Decode), code, shape, polls, memory, threads)
+}
+
+fn engine_with(
+    decoder: Box<dyn Decoder>,
+    code: &Code,
+    shape: Shape,
+    polls: Option<f64>,
+    memory: usize,
+    threads: usize,
+) -> Engine {
     let layout = dragoon_runtime::Layout { patch: true, ..PLAN.layout() };
     let config = Config {
         layout,
@@ -68,7 +81,7 @@ fn engine(code: &Code, shape: Shape, polls: Option<f64>, memory: usize, threads:
         threads,
         backend: Box::new(|setup| Box::new(Compiler::new(setup, Tuning { thorough_registers: false }))),
     };
-    Engine::new(Box::new(Decode), config)
+    Engine::new(decoder, config)
 }
 
 /// What a hook does here. None of them changes what the program computes.
@@ -331,6 +344,67 @@ fn several_cores() {
     }
     let s = engine.stats();
     assert!(s.flushes > 5 && s.changed > 5 && calls.load(Relaxed) > 100);
+}
+
+/// Drops everything whenever a region of more than 16 instructions is being made.
+struct Interrupted {
+    engine: Arc<AtomicPtr<Engine>>,
+    regions: AtomicU32,
+}
+
+impl Decoder for Interrupted {
+    fn guest(&self) -> Guest {
+        Decode.guest()
+    }
+
+    unsafe fn context(&self, state: *const u8) -> Context {
+        unsafe { Decode.context(state) }
+    }
+
+    fn lift(
+        &self,
+        guest: &Guest,
+        fetch: &dyn Fn(u64) -> Option<u32>,
+        context: Option<&Context>,
+        pc: u64,
+        shape: Shape,
+    ) -> Function {
+        assert!(self.regions.fetch_add(1, Relaxed) < 1000, "it gets nowhere");
+        let count = Cell::new(0);
+        let counted = |pc| {
+            count.set(count.get() + 1);
+            fetch(pc)
+        };
+        let f = Decode.lift(guest, &counted, context, pc, shape);
+        if count.get() > 16 {
+            unsafe { &*self.engine.load(Relaxed) }.flush();
+        }
+        f
+    }
+}
+
+/// Code goes on even if everything is dropped again before a large region is ready.
+#[test]
+fn dropped_before_it_is_ready() {
+    const LONG: u32 = 300;
+    let mut w = shared();
+    let words = (0..LONG).map(|_| 14 << 26 | 3 << 21 | 3 << 16 | 1).chain([BLR]);
+    for (x, at) in words.zip(w.bytes()[LOOP as usize..].as_chunks_mut().0) {
+        *at = u32::to_be_bytes(x);
+    }
+    let [watch, mut s] = std::array::from_fn(|_| w.core());
+    let code = Code { core: &raw const *watch, range: LOOP..LOOP + LONG * 4 + 4 };
+    let place = Arc::new(AtomicPtr::default());
+    let decoder = Interrupted { engine: place.clone(), regions: AtomicU32::new(0) };
+    let engine = engine_with(Box::new(decoder), &code, Shape::BEST, None, 32 << 20, 0);
+    place.store((&raw const engine).cast_mut(), Relaxed);
+    s.use_links(engine.table());
+    (s.pc, s.lr, s.deadline) = (LOOP.into(), HALT as u32, 1 << 40);
+    while s.pc != HALT {
+        assert!(matches!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Interpret));
+    }
+    assert_eq!(s.gpr[3], LONG);
+    assert!(engine.stats().flushes > 2);
 }
 
 /// Lets a core out of a hook when someone says so.

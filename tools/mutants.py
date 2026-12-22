@@ -443,6 +443,7 @@ BUGS = [
     ("faults go on at the next access's slow path", "runtime/faults", "Some(start + sites[i].1 as usize)", "Some(start + sites[(i + 1) % sites.len()].1 as usize)"),
     ("a region claims a place whose code it does not have", "ir/shape", "shared.filter(|&pc| next(pc).is_some()).collect()", "shared.collect()"),
     ("pieces of an arena overlap", "runtime/memory", "let start = unsafe { self.start.add(at) };", "let start = unsafe { self.start.add(at * 0) };"),
+    ("engine: regions out of date stay as large", "engine/regions", "2 * tries.saturating_sub(1)", "0 * tries.saturating_sub(1)"),
     ("engine: a region goes on where a hook is", "engine/regions", "(alone.has(at) || self.table", "(self.table"),
     ("engine: a hook set while its region was compiled", "engine/regions", "&& self.alone.read().unwrap().version == version", ""),
     ("engine: code that changed while it was compiled", "engine/regions", "\n            && self.hash(&new.source) == Some(new.source.hash)", ""),
