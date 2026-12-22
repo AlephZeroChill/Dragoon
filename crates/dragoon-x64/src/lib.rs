@@ -33,8 +33,7 @@ pub struct Compiler {
     setup: Arc<Setup>,
     env: MachineEnv,
     options: RegallocOptions,
-    /// The stub that regions leave through.
-    stub: usize,
+    stubs: exits::Stubs,
     code: lower::Code,
     scratch: lower::Scratch,
     registers: regalloc2::Ctx,
@@ -80,7 +79,7 @@ impl Compiler {
             setup: Arc::new(setup),
             env,
             options,
-            stub: 0,
+            stubs: Default::default(),
             code: Default::default(),
             scratch: Default::default(),
             registers: Default::default(),
@@ -91,13 +90,13 @@ impl Compiler {
 impl Backend for Compiler {
     fn entry(&mut self, memory: &mut Memory) -> Entry {
         let bias = lower::bias(&self.setup).unwrap_or(0);
-        let (entry, stub) = exits::stubs(&self.setup, bias, memory);
-        self.stub = stub;
+        let (entry, stubs) = exits::stubs(&self.setup, bias, memory);
+        self.stubs = stubs;
         entry
     }
 
     fn compile(&mut self, f: &Function, memory: &mut Memory) -> Region {
-        assert_ne!(self.stub, 0, "the memory has no entry yet");
+        assert_ne!(self.stubs.leave, 0, "the memory has no entry yet");
         let start = Instant::now();
         lower::lower(&self.setup, f, &mut self.code, &mut self.scratch);
         let lowered = Instant::now();
@@ -112,13 +111,17 @@ impl Backend for Compiler {
             checker.prepare(places);
             checker.run().unwrap_or_else(|e| panic!("wrong registers: {e:?}\n{:?}", self.code));
         }
-        let emit::Emitted { mut asm, cold, map, constants, pointer, stub, extra, faults, jumps, entries } =
-            emit::emit(&self.setup, f, &self.code, places);
+        let out = emit::emit(&self.setup, f, &self.code, places);
+        let emit::Emitted { mut asm, cold, map, constants, pointer, stub, extra, faults, jumps, entries, .. } = out;
 
         let code = memory.next();
-        let tables = Box::new(Tables { setup: self.setup.clone(), cold, map, constants, code, extra });
-        asm.patch(stub, self.stub.wrapping_sub(code));
-        asm.code[pointer..pointer + 8].copy_from_slice(&(&raw const *tables as u64).to_le_bytes());
+        let (calls, sites) = out.calls.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+        let tables = Box::new(Tables { setup: self.setup.clone(), cold, map, constants, code, extra, calls });
+        asm.patch(stub, self.stubs.leave.wrapping_sub(code));
+        out.shared.into_iter().for_each(|(at, stub)| asm.patch(at, stub(&self.stubs).wrapping_sub(code)));
+        let mut point = |at: usize, to: u64| asm.code[at..at + 8].copy_from_slice(&to.to_le_bytes());
+        point(pointer, &raw const *tables as u64);
+        tables.calls.iter().zip(sites).for_each(|(exit, at)| point(at, &raw const *exit as u64));
         memory.add(&asm.code);
         memory.faults(faults.iter().map(|&(at, exit)| (code + at, code + exit)));
         let cost = Cost {

@@ -51,6 +51,10 @@ pub trait Host {
     fn store(&mut self, m: &mut Machine, acc: Access, addr: u64, value: u64) -> Slow<()>;
     /// A helper call.
     fn call(&mut self, m: &mut Machine, helper: HelperId, args: &[u64]) -> u64;
+    /// One that only computes.
+    fn compute(&mut self, _helper: HelperId, _args: &[u64]) -> u64 {
+        unimplemented!("this guest has no such helpers")
+    }
     /// The current value of an assumption's key.
     fn assumed(&mut self, key: u64) -> u64;
     /// Told of every store on the fast path, so that tests can compare them.
@@ -93,7 +97,7 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                 Op::Un(op, a) => sem::un(op, of(a), x(a)),
                 Op::Cast(op, a) => sem::cast(op, of(a), inst.ty.unwrap(), x(a)),
                 Op::Cmp(op, a, b) => sem::cmp(op, of(a), x(a), x(b)).into(),
-                Op::Fma { sub, a, b, c } => sem::fma(sub, of(a), x(a), x(b), x(c)),
+                Op::Fma { sub, a, b, c } => sem::fma(sub, (of(a), inst.ty.unwrap()), x(a), x(b), x(c)),
                 Op::Select(c, a, b) => x(if x(c) == 1 { a } else { b }),
                 Op::Get(r) => m.regs[r.0 as usize],
                 Op::Load { acc, base, offset, known, exit } => {
@@ -131,16 +135,29 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                         assert!(marks.is_none_or(marked), "v{} stores to memory that is not marked", id.0);
                     }
                     if let Some(at) = at {
-                        let space = &mut m.spaces[acc.space.0 as usize];
-                        write(&mut space.bytes, acc, at, value);
-                        if let Some(d) = g.spaces[acc.space.0 as usize].dirty {
-                            space.dirty[entries(d, at, acc)].fill(1);
-                        }
+                        put(g, m, acc, at, value);
                         host.stored(acc, addr, value);
                     } else if slow(f, &v, m, exit, |m| host.store(m, acc, addr, value)).is_none() {
                         return Exit::Slow;
                     }
                     0
+                }
+                Op::Cas { acc, base, old, new, exit } => {
+                    let addr = x(base);
+                    let cut = |v| x(v) & (u64::MAX >> (64 - u32::from(acc.bytes) * 8));
+                    // It has to be aligned everywhere.
+                    let at = fast(g, m, acc, addr, true).filter(|_| addr.is_multiple_of(acc.bytes.into()));
+                    let Some(at) = at else {
+                        sync(f, &v, m, exit);
+                        return Exit::Guard;
+                    };
+                    let found = read(&m.spaces[acc.space.0 as usize].bytes, acc, at);
+                    if found == cut(old) {
+                        host.stored(acc, addr, cut(new));
+                    }
+                    // Its entry is marked in any case.
+                    put(g, m, acc, at, if found == cut(old) { cut(new) } else { found });
+                    found
                 }
                 Op::Check { space, base, lo, hi, align, ask, exit } => {
                     if !check(g, m, space, x(base), (lo, hi), align, ask) {
@@ -193,6 +210,10 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                         assert!(may || new == old, "helper changed register {i}, which it does not declare");
                     }
                     r
+                }
+                Op::Compute { helper, args, n } => {
+                    let args: Vec<u64> = f.args[args as usize..][..n as usize].iter().map(|&a| x(a)).collect();
+                    inst.ty.unwrap().cut(host.compute(helper, &args))
                 }
             };
             v[id.0 as usize] = r;
@@ -282,6 +303,15 @@ fn fast(g: &Guest, m: &Machine, acc: Access, addr: u64, store: bool) -> Option<u
     let protected = |t| entries(t, at, acc).any(|e| m.spaces[i as usize].protect[e] != 0);
     let blocked = store && g.spaces[i as usize].protect.is_some_and(protected);
     (!blocked).then_some(at)
+}
+
+/// Stores to plain memory and marks it dirty.
+fn put(g: &Guest, m: &mut Machine, acc: Access, at: usize, value: u64) {
+    let space = &mut m.spaces[acc.space.0 as usize];
+    write(&mut space.bytes, acc, at, value);
+    if let Some(d) = g.spaces[acc.space.0 as usize].dirty {
+        space.dirty[entries(d, at, acc)].fill(1);
+    }
 }
 
 /// Does what [`Op::Check`] says. False if something is wrong.

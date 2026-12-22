@@ -128,6 +128,8 @@ impl<'a> Verifier<'a> {
                     Cast::ZExt | Cast::SExt => to > from,
                     Cast::Trunc => to != 0 && to < from,
                     Cast::FToF => to != from && to > 1 && from > 1,
+                    Cast::FWiden => (from, to) == (32, 64),
+                    Cast::FCut => (from, to) == (64, 32),
                     Cast::SToF | Cast::FToS => to > 1 && from > 1,
                 };
                 check!(ok, "bad conversion");
@@ -140,7 +142,7 @@ impl<'a> Verifier<'a> {
             }
             Op::Fma { a, b, c, .. } => {
                 check!(ty(a)? != Type::I1 && ty(a)? == ty(b)? && ty(a)? == ty(c)?, "operand types differ");
-                Some(ty(a)?)
+                if i.ty == Some(Type::I32) { i.ty } else { Some(ty(a)?) }
             }
             Op::Select(c, x, y) => {
                 check!(ty(c)? == Type::I1 && ty(x)? == ty(y)?, "bad select operands");
@@ -157,6 +159,11 @@ impl<'a> Verifier<'a> {
             Op::Store { acc, base, value, known, .. } => {
                 self.access(acc, ty(base)?, Some(ty(value)?), known)?;
                 None
+            }
+            Op::Cas { acc, base, old, new, .. } => {
+                check!(ty(old)? == ty(new)? && !acc.signed, "bad exchange");
+                self.access(acc, ty(base)?, Some(ty(new)?), Known::Nothing)?;
+                Some(ty(new)?)
             }
             Op::Check { space, base, lo, hi, align, ask, .. } => {
                 let s = self.g.spaces.get(space.0 as usize).ok_or("no such memory space")?;
@@ -183,12 +190,14 @@ impl<'a> Verifier<'a> {
                 None
             }
             Op::Tick(_) | Op::Sync { .. } => None,
-            Op::Call { helper, args, n, .. } => {
+            Op::Call { helper, args, n, .. } | Op::Compute { helper, args, n } => {
                 let h = self.g.helpers.get(helper.0 as usize).ok_or("no such helper")?;
                 let args = self.f.args.get(args as usize..args as usize + n as usize).ok_or("bad arguments")?;
                 let types = args.iter().map(|&a| ty(a)).collect::<Result<Vec<_>, _>>()?;
                 check!(types == h.params, "wrong arguments for {}", h.name);
                 check!(!types.contains(&Type::I1) && h.ret != Some(Type::I1), "{} uses conditions", h.name);
+                let computes = !matches!(i.op, Op::Compute { .. }) || h.writes.is_empty() && h.ret.is_some();
+                check!(computes, "{} does more than compute", h.name);
                 h.ret
             }
         };

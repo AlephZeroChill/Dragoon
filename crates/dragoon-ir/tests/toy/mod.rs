@@ -112,7 +112,7 @@ pub enum Insn {
     Alu(Bin, u8, u8, u8),
     AddI(u8, u8, i32),
     Un(Un, u8, u8),
-    /// The product of the first two, plus or minus the third.
+    /// The product of the first two, plus or minus the third. The result may be narrower than all of them.
     Fma(bool, u8, [u8; 3]),
     Widen(u8, u8, bool),
     Narrow(u8, u8),
@@ -166,10 +166,20 @@ pub enum Insn {
         offset: i32,
         bytes: u8,
     },
+    /// Stores `new` if memory holds `old`, which then gets what was there. Any of the three memories, but not a device.
+    Cas {
+        space: u8,
+        old: u8,
+        new: u8,
+        base: u8,
+        bytes: u8,
+    },
     /// Faults if the registers are equal.
     Trap(u8, u8),
     /// Calls the helper. The result may be dropped.
     Mix(Option<u8>, u8),
+    /// Something that only a helper can compute, from a 64-bit and a 32-bit register.
+    Blend(u8, u8, u8),
     Swap(u8, u8),
     Br(Cmp, u8, u8, u32),
     Jmp(u32),
@@ -221,13 +231,27 @@ pub fn guest() -> Guest {
                 protect: Some(ByteMap { base: Base::Memory, offset: -0x40, shift: 8 }),
             },
         ],
-        helpers: vec![Helper {
-            name: "mix".into(),
-            params: vec![Type::I32],
-            ret: Some(Type::I32),
-            writes: vec![Reg(1), Reg(W.into())],
-        }],
+        helpers: vec![
+            Helper {
+                name: "mix".into(),
+                params: vec![Type::I32],
+                ret: Some(Type::I32),
+                writes: vec![Reg(1), Reg(W.into())],
+            },
+            Helper {
+                name: "blend".into(),
+                params: vec![Type::I64, Type::I32, Type::I32],
+                ret: Some(Type::I64),
+                writes: vec![],
+            },
+            Helper { name: "blend32".into(), params: vec![Type::I32, Type::I64], ret: Some(Type::I32), writes: vec![] },
+        ],
     }
+}
+
+/// What [`Insn::Blend`] computes.
+pub fn blend(w: u64, n: u32, k: u32) -> u64 {
+    w.rotate_left(n % 61) ^ u64::from(k) << 13
 }
 
 fn ty(r: usize) -> Type {
@@ -292,12 +316,14 @@ fn insn(rng: &mut Rng, len: u64) -> Insn {
         }
         14 => Insn::Un(rng.pick(&UNS), nd(rng), n(rng)),
         15 => Insn::Un(rng.pick(&UNS), w(rng), w(rng)),
-        16 if signed => match rng.below(6) {
+        16 if signed => match rng.below(8) {
             0 => Insn::Convert(Cast::FToF, w(rng), n(rng)),
             1 => Insn::Convert(Cast::FToF, nd(rng), w(rng)),
+            2 => Insn::Convert(Cast::FWiden, w(rng), n(rng)),
+            3 => Insn::Convert(Cast::FCut, nd(rng), w(rng)),
             k => {
                 let (d, a) = (rng.below(12) as u8, rng.below(12) as u8);
-                Insn::Convert(if k < 4 { Cast::SToF } else { Cast::FToS }, d, a)
+                Insn::Convert(if k < 6 { Cast::SToF } else { Cast::FToS }, d, a)
             }
         },
         16 => Insn::Widen(w(rng), n(rng), rng.below(2) == 0),
@@ -307,13 +333,19 @@ fn insn(rng: &mut Rng, len: u64) -> Insn {
             Insn::Set(rng.pick(&CMPS), signed, d, n(rng), n(rng))
         }
         19 => Insn::Pick(rng.pick(&CMPS), nd(rng), [n(rng), n(rng)], n(rng), n(rng)),
-        20 => Insn::AddMode(nd(rng), n(rng)),
+        20 if signed => Insn::AddMode(nd(rng), n(rng)),
+        20 => Insn::Blend(if bytes > 2 { nd(rng) } else { w(rng) }, w(rng), n(rng)),
         21 if rng.below(3) == 0 => Insn::SetMode(rng.below(3) as u32),
         21..=25 => Insn::Load { d: reg, base, offset, bytes, signed },
         26..=29 => Insn::Store { s: reg, base, offset, bytes },
         30 => Insn::LoadPad { d: reg, base: w(rng), offset, bytes, signed },
         31 => Insn::StorePad { s: reg, base: w(rng), offset, bytes },
-        32 => Insn::Trap(n(rng), n(rng)),
+        32 if signed => Insn::Trap(n(rng), n(rng)),
+        32 => {
+            let (space, wide) = (rng.below(3) as u8, bytes == 8 || rng.below(3) == 0);
+            let [old, new] = [0; 2].map(|_| if wide { w(rng) } else { nd(rng) });
+            Insn::Cas { space, old, new, base: if space == 1 { w(rng) } else { base }, bytes }
+        }
         33 if signed => Insn::Mix(None, n(rng)),
         33 => Insn::Mix(Some(nd(rng)), n(rng)),
         34..=37 => Insn::Br(rng.pick(&CMPS), n(rng), n(rng), to(rng)),
@@ -322,6 +354,7 @@ fn insn(rng: &mut Rng, len: u64) -> Insn {
         45 | 46 => Insn::LoadWin { d: reg, base, offset: offset + rng.below(9) as i32 / 8, bytes, signed },
         47 | 48 => Insn::StoreWin { s: reg, base, offset: offset + rng.below(9) as i32 / 8, bytes },
         49 if bytes == 8 => Insn::Fma(signed, w(rng), [w(rng), w(rng), w(rng)]),
+        49 if bytes == 4 => Insn::Fma(signed, nd(rng), [w(rng), w(rng), w(rng)]),
         49 => Insn::Fma(signed, nd(rng), [n(rng), n(rng), n(rng)]),
         // A pointer to a place known in advance.
         42 if signed => Insn::Const(6, RAM_BASE + rng.below(0x1e0) * 8),
@@ -351,7 +384,7 @@ pub struct World {
 impl World {
     /// Takes note of the state, and of what the guest asks for.
     fn look(&mut self, m: &Machine, asked: &[u64]) -> u64 {
-        for x in m.regs.iter().chain([&m.pc, &m.cycles]).chain(asked) {
+        for x in m.regs.iter().chain([&m.pc, &m.next.unwrap_or(1), &m.cycles]).chain(asked) {
             self.seen = (self.seen ^ x).wrapping_mul(0x0100_0000_01b3).rotate_left(23);
         }
         self.seen
@@ -420,6 +453,14 @@ impl Host for World {
         m.regs[W as usize] = x.rotate_left(9);
         m.cycles += 11;
         u64::from(args[0] as u32 ^ x as u32)
+    }
+
+    fn compute(&mut self, helper: HelperId, args: &[u64]) -> u64 {
+        match helper.0 {
+            1 => blend(args[0], args[1] as u32, args[2] as u32),
+            2 => blend(args[1], args[0] as u32, args[0] as u32),
+            _ => unreachable!(),
+        }
     }
 
     fn assumed(&mut self, key: u64) -> u64 {
@@ -539,6 +580,48 @@ fn fma64(sub: bool, x: [u64; 3]) -> u64 {
     }
 }
 
+/// The same for a result in single precision, rounded once: worked out bit by bit, as on paper.
+pub fn fma_once(sub: bool, x: [u64; 3]) -> u32 {
+    let about = fma64(sub, x);
+    if [x[0], x[1], x[2], about].iter().any(|&x| !f64::from_bits(x).is_finite()) {
+        return convert(Cast::FToF, (false, true), about) as u32;
+    }
+    // Each number as its sign, a whole number, and which bit of the sum its lowest one is. The sum starts at 2^-2200.
+    let part = |x: u64| {
+        let exponent = x << 1 >> 53;
+        let whole = x << 12 >> 12 | u64::from(exponent != 0) << 52;
+        (x >> 63 == 1, u128::from(whole), exponent.max(1) as usize + 2200 - 1075)
+    };
+    let [a, b, c] = x.map(part);
+    let product = (a.0 != b.0, a.1 * b.1, a.2 + b.2 - 2200);
+    let (mut negative, mut bits) = (false, [0i8; 4600]);
+    for (minus, whole, at) in [product, (c.0 != sub, c.1, c.2)] {
+        (0..106).for_each(|i| bits[at + i] += (whole >> i & 1) as i8 * if minus { -1 } else { 1 });
+    }
+    let carry = |bits: &mut [i8; 4600]| {
+        let mut over = 0;
+        for b in bits {
+            let x = *b + over;
+            (*b, over) = (x.rem_euclid(2), x.div_euclid(2));
+        }
+        over
+    };
+    if carry(&mut bits) < 0 {
+        // A negative sum. Turn all of it round, one more for the lowest bit.
+        negative = true;
+        bits.iter_mut().for_each(|b| *b = 1 - *b);
+        bits[0] += 1;
+        carry(&mut bits);
+    }
+    let Some(top) = bits.iter().rposition(|&b| b == 1) else { return convert(Cast::FToF, (false, true), about) as u32 };
+    // 24 bits stay, or fewer if the lowest would be below 2^-149.
+    let low = (top as i32 - 23).max(2200 - 149) as usize;
+    let whole = bits[low..].iter().take(25).rev().fold(0u32, |x, &b| x << 1 | b as u32);
+    let more = bits[low - 1] == 1 && (whole & 1 == 1 || bits[..low - 1].contains(&1));
+    let r = f64::from(whole + u32::from(more)) * 2f64.powi(low as i32 - 2200);
+    (r as f32).to_bits() | u32::from(negative) << 31
+}
+
 fn holds(op: Cmp, a: u32, b: u32) -> bool {
     match op {
         Cmp::Eq => a == b,
@@ -594,6 +677,13 @@ fn convert(op: Cast, narrow: (bool, bool), a: u64) -> u64 {
         (Cast::FToF, (true, _)) => f64::from(s).to_bits(),
         (Cast::FToF, _) if d.is_nan() => (a >> 63) << 31 | 0x7fc0_0000 | a << 12 >> 41,
         (Cast::FToF, _) => (d as f32).to_bits().into(),
+        (Cast::FWiden, _) if s.is_nan() => (a >> 31) << 63 | 0x7ff << 52 | (a & 0x7f_ffff) << 29,
+        (Cast::FWiden, _) => f64::from(s).to_bits(),
+        // Between the smallest single number and the smallest normal one: how many of the former fit.
+        (Cast::FCut, _) if (2f64.powi(-149)..2f64.powi(-126)).contains(&d.abs()) => {
+            (a >> 63) << 31 | (d.abs() * 2f64.powi(149)) as u64
+        }
+        (Cast::FCut, _) => (a >> 62) << 30 | a << 5 >> 34,
         (Cast::SToF, (true, true)) => (a as i32 as f32).to_bits().into(),
         (Cast::SToF, (true, false)) => f64::from(a as i32).to_bits(),
         (Cast::SToF, (false, true)) => (a as i64 as f32).to_bits().into(),
@@ -703,7 +793,9 @@ impl<'a> Emu<'a> {
                 }
             }
             Insn::Fma(sub, d, x) => {
-                m.regs[d as usize] = if d < W {
+                m.regs[d as usize] = if d < W && x[0] >= W {
+                    fma_once(sub, x.map(|r| m.regs[r as usize])).into()
+                } else if d < W {
                     fma32(sub, x.map(|r| n(m, r))).into()
                 } else {
                     fma64(sub, x.map(|r| m.regs[r as usize]))
@@ -788,6 +880,43 @@ impl<'a> Emu<'a> {
                     assert_eq!(self.world.store(m, window(bytes, false), addr, value), Slow::Resume(()));
                 }
             }
+            Insn::Cas { space, old, new, base, bytes } => {
+                let (k, all) = (bytes as usize, u64::MAX >> (64 - 8 * u32::from(bytes)));
+                let mut addr = m.regs[base as usize];
+                let bad = match space {
+                    0 => !is_ram(addr) || !addr.is_multiple_of(bytes.into()),
+                    1 => addr >> 63 == 1,
+                    _ => false,
+                };
+                if bad {
+                    self.world.fault(m, 4);
+                    return self.due();
+                }
+                if space == 1 {
+                    addr &= !(u64::from(bytes) - 1);
+                }
+                let p = addr as usize & [0xfff, 0xff, 0xfff][space as usize];
+                let last = p + k - 1;
+                if space != 1 {
+                    let protect = &mut m.spaces[space as usize].protect;
+                    [p >> 8, last >> 8].into_iter().filter(|&e| space == 0 || e != 15).for_each(|e| protect[e] = 0);
+                }
+                let there = m.spaces[space as usize].bytes[p..=last].iter();
+                let found = match space {
+                    1 => there.rev().fold(0, |x, &b| x << 8 | u64::from(b)),
+                    _ => there.fold(0, |x, &b| x << 8 | u64::from(b)),
+                };
+                if found == m.regs[old as usize] & all {
+                    let value = m.regs[new as usize] & all;
+                    match space {
+                        0 => put_ram(m, p, bytes, value),
+                        1 => m.spaces[1].bytes[p..=last].copy_from_slice(&value.to_le_bytes()[..k]),
+                        _ => put_window(m, p, bytes, value),
+                    }
+                    self.world.stores.push((bytes, addr, value));
+                }
+                m.regs[old as usize] = found;
+            }
             Insn::Trap(a, b) => {
                 if n(m, a) == n(m, b) {
                     self.world.fault(m, 3);
@@ -800,6 +929,7 @@ impl<'a> Emu<'a> {
                     m.regs[d as usize] = x;
                 }
             }
+            Insn::Blend(d, w, a) => m.regs[d as usize] = ty(d.into()).cut(blend(m.regs[w as usize], n(m, a), n(m, a))),
             Insn::Swap(a, b) => m.regs.swap(a.into(), b.into()),
             Insn::Br(op, a, b, to) => {
                 if holds(op, n(m, a), n(m, b)) {
@@ -984,8 +1114,9 @@ pub fn lift(g: &Guest, code: &[Insn], pc: u64, mode: u64, shape: Shape) -> Funct
                     b.write(r(d), v);
                 }
                 Insn::Fma(sub, d, x) => {
+                    let single = d < W && x[0] >= W;
                     let [x, y, z] = x.map(|x| b.read(r(x)));
-                    let v = b.fma(sub, x, y, z);
+                    let v = if single { b.fma_single(sub, x, y, z) } else { b.fma(sub, x, y, z) };
                     b.write(r(d), v);
                 }
                 Insn::Widen(d, a, signed) => {
@@ -1061,6 +1192,17 @@ pub fn lift(g: &Guest, code: &[Insn], pc: u64, mode: u64, shape: Shape) -> Funct
                 Insn::StoreWin { s, base, offset, bytes } => {
                     let (a, v) = (b.read(r(base)), b.read(r(s)));
                     b.store(window(bytes, false), a, offset, v);
+                }
+                Insn::Cas { space, old, new, base, bytes } => {
+                    let a = if space == 1 { pad_addr(&mut b, r(base), 0, bytes).0 } else { b.read(r(base)) };
+                    let (x, y) = (b.read(r(old)), b.read(r(new)));
+                    let v = b.cas([ram, pad, window][space as usize](bytes, false), a, x, y);
+                    b.write(r(old), v);
+                }
+                Insn::Blend(d, w, n) => {
+                    let (w, n) = (b.read(r(w)), b.read(r(n)));
+                    let v = if d < W { b.compute(HelperId(2), &[n, w]) } else { b.compute(HelperId(1), &[w, n, n]) };
+                    b.write(r(d), v);
                 }
                 Insn::Trap(x, y) => {
                     let (x, y) = (b.read(r(x)), b.read(r(y)));
@@ -1163,19 +1305,60 @@ pub fn check_operations() {
     for (i, j, sub) in (0..26 * 26).flat_map(|i| (0..52).map(move |j| (i, j / 2, j % 2 == 0))) {
         let at = [i / 26, i % 26, j];
         let (x, y) = (at.map(|i| i32s[i]), at.map(|i| wide[i]));
-        same(&"fma", &x, sem::fma(sub, Type::I32, x[0], x[1], x[2]), fma32(sub, at.map(|i| narrow[i])).into());
-        same(&"fma", &y, sem::fma(sub, Type::I64, y[0], y[1], y[2]), fma64(sub, y));
+        let same_type = |ty| (ty, ty);
+        let got = sem::fma(sub, same_type(Type::I32), x[0], x[1], x[2]);
+        same(&"fma", &x, got, fma32(sub, at.map(|i| narrow[i])).into());
+        same(&"fma", &y, sem::fma(sub, same_type(Type::I64), y[0], y[1], y[2]), fma64(sub, y));
+    }
+    let near =
+        middles().chain((0..26 * 26 * 26).step_by(5).map(|i| [i / 26 / 26, i / 26 % 26, i % 26].map(|i| wide[i])));
+    for (i, x) in near.enumerate() {
+        let sub = i % 2 == 0;
+        let got = sem::fma(sub, (Type::I64, Type::I32), x[0], x[1], x[2]);
+        same(&"fma to single", &x, got, fma_once(sub, x).into());
     }
     for op in &UNS[3..] {
         (0..26).for_each(|i| same(op, &[i32s[i]], sem::un(*op, Type::I32, i32s[i]), float32(*op, narrow[i]).into()));
         (0..26).for_each(|i| same(op, &[wide[i]], sem::un(*op, Type::I64, wide[i]), float64(*op, wide[i])));
     }
-    for (op, from, to) in conversions().filter(|c| matches!(c.0, Cast::FToF | Cast::SToF | Cast::FToS)) {
-        for a in if from == Type::I32 { i32s } else { wide } {
+    for (op, from, to) in conversions().filter(|c| !matches!(c.0, Cast::ZExt | Cast::SExt | Cast::Trunc)) {
+        let numbers = numbers(from);
+        for a in if from == Type::I32 { i32s } else { wide }.into_iter().chain(numbers) {
             let y = convert(op, (from == Type::I32, to == Type::I32), a);
             same(&(op, from, to), &[a], sem::cast(op, from, to, a), y);
         }
     }
+    for a in numbers(Type::I32) {
+        same(&"there and back", &[a], sem::cut(sem::widen(a as u32)).into(), a);
+    }
+}
+
+/// Factors and a third number whose sum is close to the middle between two single-precision numbers.
+#[allow(dead_code)]
+pub fn middles() -> impl Iterator<Item = [u64; 3]> {
+    // Its last bit decides which of the two is even. The exponent goes down to where fewer bits are left.
+    let whole = [1u64 << 24 | 1, 1 << 24 | 3, (1 << 25) - 1, 1 << 23 | 1, 3 << 22, 1 << 24, 0x155_5555];
+    let scales = [-24, 0, 90, 103, 104, -149, -150, -151, -152, -160, -173, -174, -175, -176, -190];
+    let little = [0.0, 2f64.powi(-80), -(2f64.powi(-80)), 2f64.powi(-30), -(2f64.powi(-29)), 1.0, -0.375];
+    whole.into_iter().flat_map(move |m| {
+        scales.into_iter().flat_map(move |s| {
+            little.into_iter().flat_map(move |l| {
+                [1.0, -3.0]
+                    .map(|b| [(m as f64 * 2f64.powi(s)).to_bits(), f64::to_bits(b), (l * 2f64.powi(s)).to_bits()])
+            })
+        })
+    })
+}
+
+/// Floating-point numbers with every exponent.
+#[allow(dead_code)]
+pub fn numbers(ty: Type) -> impl Iterator<Item = u64> {
+    let (exponents, bits) = if ty == Type::I32 { (0x100, 23) } else { (0x800, 52) };
+    let all = (1u64 << bits) - 1;
+    let rests = [0, 1, all, all >> 1, 1 << (bits - 1), 0x5555_5555_5555_5555 & all];
+    (0..exponents).flat_map(move |e| {
+        rests.into_iter().flat_map(move |r| [0, 1].map(|sign| (sign << (ty.bits() - 1 - bits) | e) << bits | r))
+    })
 }
 
 /// Every conversion between numbers.
@@ -1186,5 +1369,6 @@ pub fn conversions() -> impl Iterator<Item = (Cast, Type, Type)> {
         [(I32, I32), (I32, I64), (I64, I32), (I64, I64)].into_iter().map(move |(from, to)| (op, from, to))
     });
     let widths = [(Cast::ZExt, I32, I64), (Cast::SExt, I32, I64), (Cast::Trunc, I64, I32)];
-    floats.chain(widths).chain([(Cast::FToF, I32, I64), (Cast::FToF, I64, I32)])
+    let formats = [(Cast::FToF, I32, I64), (Cast::FToF, I64, I32), (Cast::FWiden, I32, I64), (Cast::FCut, I64, I32)];
+    floats.chain(widths).chain(formats)
 }

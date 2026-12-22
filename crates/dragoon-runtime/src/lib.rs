@@ -72,13 +72,12 @@ impl Hashed {
 /// A table of 64-bit entries, each the address of a region or 0. The first is for `start`, the next one for the pc
 /// `1 << shift` bytes later. A pc without an entry has no link.
 ///
-/// It is relative to the first memory space's bytes, like the tables with [`Base::Memory`](dragoon_ir::guest::Base).
 /// Compiled code reads an entry once, so a thread can change it with one atomic store (release) while others run. Another
 /// thread may still go to the old region a moment later, so that one's memory must stay until all of them have left.
 #[derive(Clone, Copy, Debug)]
 pub struct Direct {
-    /// Offset of the first entry.
-    pub offset: i32,
+    /// Offset in the state structure of a pointer to the first entry.
+    pub table: i32,
     /// Its pc.
     pub start: u64,
     /// The number of entries, less than 2^31.
@@ -127,7 +126,7 @@ pub struct Handlers {
     pub load: unsafe extern "C" fn(*mut u8, *const Exit, u64) -> Loaded,
     /// A store that missed the fast path: `(state, exit, address, value)`. Nonzero to leave the region.
     pub store: unsafe extern "C" fn(*mut u8, *const Exit, u64, u64) -> u64,
-    /// The guest's helpers, in order: `(state, exit, arguments)`.
+    /// The guest's helpers, in order: `(state, exit, arguments)`. One that only computes gets null for the first two.
     pub helpers: Vec<unsafe extern "C" fn(*mut u8, *const Exit, u64, u64, u64, u64) -> u64>,
 }
 

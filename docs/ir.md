@@ -83,27 +83,49 @@ s1: pc=0x80001008, cycles+1, r4=v7, others=clean
   blocks where paths join. A real game showed that they are [necessary](registers.md#several-entries).
 - **`Function::code` lists the region's guest instructions,** without delay slots, so an emulator knows which code is compiled already.
 
+### An exchange and a computing helper
+
+`r4 = half(r5)`, then `r4` goes to memory if `r5` is there. `r5` gets what was there:
+
+```
+region 0x80001000
+b0():
+    v0:i32 = get r5
+    v1:i32 = compute half(v0)
+    v2:i32 = get r3
+    v3:i32 = cas.32be [v2], v0 -> v1  exit=s0
+    leave  exit=s1
+s0: pc=0x80001004, cycles+1, r4=v1, others=clean
+s1: pc=0x80001008, cycles+2, r4=v1, r5=v3, others=clean
+```
+
 ## Floating point
 
 A floating-point value is its IEEE 754 bit pattern: single precision in an `i32`, double precision in an `i64`. So
 registers, snapshots and memory need nothing new, and moving a value never changes it.
 
-- **Rounding** is to nearest, ties to even. An operation that rounds otherwise says so in its name.
+- **Rounding** is as the emulator has told the processor. That must not change while a region runs. An operation that
+  always rounds in one way says so in its name.
 - **NaN:** the result is the first operand that is NaN, made quiet. If neither is, it is the negative default NaN. That
   is what x86-64 does, so it costs nothing there. AArch64's own rule differs slightly, so step 6 has to look at this
   again.
-- **Fused multiply-add** rounds once. For NaN, the factors count before the number that is added, and subtracting that
+- **Fused multiply-add** rounds once, even from double operands to a single result. That differs from rounding to double
+  and then to single, and it is what a guest needs that keeps single numbers in double registers. For NaN, the factors count before the number that is added, and subtracting that
   number does not change a NaN's sign.
 - **Conversion to an integer** gives the closest one if the number does not fit, and 0 for NaN.
 - **Tiny numbers,** smaller than all normal ones, are ordinary numbers. But an emulator may tell the processor to take
   them for zero, as operands, results or both, and must then do so for its interpreter as well. That must not change
-  while a region runs. So nothing computed with them is ever folded into a constant. The R4300 decoder leaves writes to
-  FCR31 that change it to the emulator.
+  while a region runs either.
+- **Nothing is folded:** no floating-point operation becomes a constant, because only the processor that runs the region
+  knows its rounding and what it does with tiny numbers.
+- **Copies are exact.** `fwiden` and `fcut` go between single and double precision for guests that keep single numbers in
+  double registers, as PowerPC does. No bit of a single number is lost on the way there and back, not even in a tiny
+  number or a signaling NaN. The one condition: the processor must not take tiny *operands* for zero.
 
-A guest with other rules has to test for the cases that differ and leave them to the emulator, and likewise for other
-rounding modes and exceptions. The R4300 decoder does **not** do so yet: it always rounds to nearest and records no
-exceptions, which was enough to follow Smash Remix's own path. Only conversions to an integer follow the guest's
-rounding mode.
+A guest with other rules has to test for the cases that differ and leave them to the emulator, and likewise for
+exceptions. The R4300 decoder does **not** do so yet: it records no exceptions, and it leaves writes to FCR31 that change
+how the processor treats tiny numbers to the emulator. That was enough to follow Smash Remix's own path. Conversions to an
+integer follow the guest's rounding mode.
 
 ## Registers, dirty and clean
 
@@ -138,6 +160,7 @@ the pc.
 | Operation | Leaves when |
 | --- | --- |
 | `load`, `store` | the access leaves the fast path and the slow path asks to |
+| `cas` | the access leaves the fast path. The emulator then runs the instruction itself |
 | `guard` | the condition is 0 |
 | `check` | something is wrong with memory that several accesses share |
 | `check.cycles` | the deadline is closer than this many cycles |
@@ -166,6 +189,13 @@ Guest accesses happen exactly as written: no pass may reorder, merge, split or d
 notice most such changes, but [several cores](memory-ordering.md) would.
 
 Devices see exact cycle counts, because the snapshot's pending cycles are in the counter while they run.
+
+### Exchanges
+
+`cas` writes a value only if another one is there, and gives what was there. No other thread can come in between, so it is
+what guests with several cores build their locks from. It must be aligned, also in spaces where other accesses need not
+be, and marks its dirty entry even if it writes nothing. There is no slow path that resumes: these are rare in memory that
+is not plain, so the emulator runs the instruction.
 
 ### Open spaces
 
@@ -281,6 +311,10 @@ adds before the last poll it covers. If that holds, those polls would do nothing
 move the deadline and change memory. It may change only the registers it declares, which are then read again with `get`.
 A helper cannot leave the region. If it may need to, it returns a number, which a `cmp` and a `guard` test.
 
+`compute` calls a helper that only computes something from its arguments, such as a reciprocal estimate from a table. It
+gets no state and must not change anything, so nothing is written back for it, and a result that nobody uses needs no
+call.
+
 ## Assumptions
 
 `assume key == value` is a constant that holds only for now, such as a mode bit. Keys and values belong to the emulator.
@@ -342,7 +376,7 @@ games with it, but on one core and without guarded spaces or merged polls.
 
 ## Not in version 0
 
-- **Rounding modes, floating-point exceptions and vectors.** See
+- **Floating-point exceptions and vectors.** See
   [ppc.md](ppc.md#what-is-still-missing-for-poyo).
 - **Carry and overflow.** Decoders compute them with ordinary operations so far.
 - **Entry and link convention.** Each backend has its own. See [decisions.md](decisions.md#one-entry-convention).

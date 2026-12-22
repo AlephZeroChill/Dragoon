@@ -83,13 +83,11 @@ pub(crate) fn lower(
     for i in f.blocks.iter().flat_map(|b| &b.insts) {
         if let Op::Load { acc: Access { space, .. }, .. }
         | Op::Store { acc: Access { space, .. }, .. }
+        | Op::Cas { acc: Access { space, .. }, .. }
         | Op::Check { space, .. } = f.inst(*i).op
         {
             used[space.0 as usize] = true;
         }
-    }
-    if let Some(Links::Direct(_)) = layout.links {
-        used[0] = true;
     }
     let bases =
         used.iter().zip(&layout.bases).map(|(&used, &at)| used.then(|| fb.ins().load(types::I64, TRUSTED, state, at)));
@@ -310,9 +308,10 @@ impl Lower<'_, '_> {
                 (self.fb.ins().ishl_imm_u(i, 3), Some(inside))
             }
         };
-        let entry = self.fb.ins().iadd(self.bases[0].unwrap(), at);
+        let table = self.fb.ins().load(types::I64, TRUSTED, self.state, links.table);
+        let entry = self.fb.ins().iadd(table, at);
         // It is read only once: another thread may change it.
-        let code = self.fb.ins().load(types::I64, TRUSTED, entry, links.offset);
+        let code = self.fb.ins().load(types::I64, TRUSTED, entry, 0);
         let some = self.fb.ins().icmp_imm_u(IntCC::NotEqual, code, 0);
         let hit = inside.map_or(some, |inside| self.fb.ins().band(inside, some));
         Some((hit, code))
@@ -368,10 +367,11 @@ impl Lower<'_, '_> {
         self.fb.switch_to_block(go);
     }
 
-    /// The address, whether it is plain memory, and its offset in the space.
+    /// The address, whether it is a multiple of `align` in plain memory, and its offset in the space.
     fn address(
         &mut self,
         acc: Access,
+        align: u8,
         (base, offset, known): (Value, i32, Known),
     ) -> (clif::Value, Option<clif::Value>, clif::Value) {
         let s: &Space = &self.g.spaces[acc.space.0 as usize];
@@ -379,7 +379,7 @@ impl Lower<'_, '_> {
         let base = self.v(base);
         let addr = if offset == 0 { base } else { self.fb.ins().iadd_imm_s(base, i64::from(offset)) };
         // The alignment and range checks are one comparison.
-        let low = u64::from(s.align(acc.bytes)) - 1;
+        let low = u64::from(align) - 1;
         let (mask, value) = (t.cut(s.check_mask | low), s.check_value & !low);
         let plain = (mask != 0 && known == Known::Nothing).then(|| {
             let mask = self.iconst(t, mask);
@@ -485,6 +485,8 @@ impl Lower<'_, '_> {
                     Cast::SExt => self.fb.ins().sextend(to, a),
                     Cast::SToF => self.fb.ins().fcvt_from_sint(float(result.unwrap()), a),
                     Cast::FToF | Cast::FToS => unreachable!(),
+                    Cast::FWiden => self.widen(a),
+                    Cast::FCut => self.cut(a),
                     Cast::Trunc => {
                         let x = self.fb.ins().ireduce(to, a);
                         if to == types::I8 { self.fb.ins().band_imm_s(x, 1) } else { x }
@@ -527,6 +529,7 @@ impl Lower<'_, '_> {
                 self.store(acc, (base, offset, known), value, exit);
                 return None;
             }
+            Op::Cas { acc, base, old, new, exit } => self.cas(acc, base, [old, new], exit, result.unwrap()),
             Op::Check { .. } => {
                 self.check(op);
                 return None;
@@ -566,9 +569,13 @@ impl Lower<'_, '_> {
                 self.registers(exit);
                 return None;
             }
-            Op::Call { helper, args, n, exit } => {
-                self.sync(exit);
-                let mut list = vec![self.state, self.exit(exit)];
+            Op::Call { helper, args, n, .. } | Op::Compute { helper, args, n } => {
+                let mut list = if let Some(exit) = op.exit() {
+                    self.sync(exit);
+                    vec![self.state, self.exit(exit)]
+                } else {
+                    vec![self.imm64(0); 2]
+                };
                 for &a in &self.f.args[args as usize..][..n as usize] {
                     list.push(self.wide(a));
                 }
@@ -576,7 +583,14 @@ impl Lower<'_, '_> {
                 while list.len() < 6 {
                     list.push(self.imm64(0));
                 }
-                let r = self.call(2, self.handlers.helpers[helper.0 as usize] as usize, &list)[0];
+                let helper = self.handlers.helpers[helper.0 as usize] as usize;
+                let r = if op.exit().is_some() {
+                    self.call(2, helper, &list)[0]
+                } else {
+                    let target = self.imm64(helper as u64);
+                    let call = self.fb.ins().call_indirect(self.sigs[2], target, &list);
+                    self.fb.inst_results(call)[0]
+                };
                 match result? {
                     Type::I64 => r,
                     t => self.fb.ins().ireduce(ty(t), r),
@@ -586,7 +600,8 @@ impl Lower<'_, '_> {
     }
 
     fn load(&mut self, acc: Access, target: (Value, i32, Known), exit: Snap, to: Type) -> clif::Value {
-        let (addr, plain, at) = self.address(acc, target);
+        let align = self.g.spaces[acc.space.0 as usize].align(acc.bytes);
+        let (addr, plain, at) = self.address(acc, align, target);
         let done = self.fb.create_block();
         let result = self.fb.append_block_param(done, ty(to));
         if let Some(plain) = plain {
@@ -619,33 +634,11 @@ impl Lower<'_, '_> {
     }
 
     fn store(&mut self, acc: Access, target: (Value, i32, Known), value: Value, exit: Snap) {
-        let (addr, plain, at) = self.address(acc, target);
         let space = &self.g.spaces[acc.space.0 as usize];
-        let [protect, dirty] = [space.protect, space.dirty].map(|t| t.filter(|_| target.2 != Known::Fast));
-        // The entries for the first byte and, if that may be another one, the last.
-        let entries = |l: &mut Self, t: ByteMap| {
-            let last = if space.unaligned && acc.bytes > 1 { Some(i64::from(acc.bytes) - 1) } else { None };
-            let root = l.root(t, acc.space.0 as usize);
-            [Some(0), last]
-                .into_iter()
-                .flatten()
-                .map(|byte| {
-                    let i = l.fb.ins().iadd_imm_s(at, byte);
-                    let i = l.fb.ins().ushr_imm_u(i, i64::from(t.shift));
-                    l.fb.ins().iadd(root, i)
-                })
-                .collect::<Vec<_>>()
-        };
-        let protect = protect.map(|p| {
-            let found = entries(self, p).into_iter().map(|e| self.fb.ins().load(types::I8, TRUSTED, e, p.offset));
-            let found: Vec<_> = found.collect();
-            let any = found.into_iter().reduce(|a, b| self.fb.ins().bor(a, b)).unwrap();
-            self.fb.ins().icmp_imm_u(IntCC::Equal, any, 0)
-        });
-        let ok = match (plain, protect) {
-            (Some(a), Some(b)) => Some(self.fb.ins().band(a, b)),
-            (a, b) => a.or(b),
-        };
+        let (addr, plain, at) = self.address(acc, space.align(acc.bytes), target);
+        let tables = target.2 != Known::Fast;
+        let last = if space.unaligned { acc.bytes - 1 } else { 0 };
+        let ok = if tables { self.writable(acc, plain, at, last) } else { plain };
         let raw = self.v(value);
         let raw = if self.ty(value).bits() == u32::from(acc.bytes) * 8 {
             raw
@@ -667,14 +660,111 @@ impl Lower<'_, '_> {
         let raw = if self.halves(acc) { self.fb.ins().rotl_imm_u(raw, 32) } else { raw };
         let flags = self.flags(acc);
         self.fb.ins().store(flags, raw, host, 0);
-        if let Some(d) = dirty {
-            let one = self.fb.ins().iconst(types::I8, 1);
-            for e in entries(self, d) {
-                self.fb.ins().store(TRUSTED, one, e, d.offset);
-            }
+        if tables {
+            self.mark(acc, at, last);
         }
         self.fb.ins().jump(done, &[]);
         self.fb.switch_to_block(done);
+    }
+
+    /// The entries in a table for the first byte of an access and, if that is another one, the last.
+    fn entries(&mut self, acc: Access, t: ByteMap, at: clif::Value, last: u8) -> Vec<clif::Value> {
+        let root = self.root(t, acc.space.0 as usize);
+        let mut entry = |byte: u8| {
+            let i = self.fb.ins().iadd_imm_s(at, i64::from(byte));
+            let i = self.fb.ins().ushr_imm_u(i, i64::from(t.shift));
+            self.fb.ins().iadd(root, i)
+        };
+        [Some(0), Some(last).filter(|&l| l != 0)].into_iter().flatten().map(&mut entry).collect()
+    }
+
+    /// Whether the access is in plain memory and may write there.
+    fn writable(&mut self, acc: Access, plain: Option<clif::Value>, at: clif::Value, last: u8) -> Option<clif::Value> {
+        let protect = self.g.spaces[acc.space.0 as usize].protect.map(|p| {
+            let entries = self.entries(acc, p, at, last);
+            let found: Vec<_> =
+                entries.into_iter().map(|e| self.fb.ins().load(types::I8, TRUSTED, e, p.offset)).collect();
+            let any = found.into_iter().reduce(|a, b| self.fb.ins().bor(a, b)).unwrap();
+            self.fb.ins().icmp_imm_u(IntCC::Equal, any, 0)
+        });
+        match (plain, protect) {
+            (Some(a), Some(b)) => Some(self.fb.ins().band(a, b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Marks what it writes dirty.
+    fn mark(&mut self, acc: Access, at: clif::Value, last: u8) {
+        if let Some(d) = self.g.spaces[acc.space.0 as usize].dirty {
+            let one = self.fb.ins().iconst(types::I8, 1);
+            for e in self.entries(acc, d, at, last) {
+                self.fb.ins().store(TRUSTED, one, e, d.offset);
+            }
+        }
+    }
+
+    fn cas(&mut self, acc: Access, base: Value, values: [Value; 2], exit: Snap, to: Type) -> clif::Value {
+        let (_, plain, at) = self.address(acc, acc.bytes, (base, 0, Known::Nothing));
+        if let Some(ok) = self.writable(acc, plain, at, 0) {
+            let (go, _) = self.unless(ok);
+            self.leave(exit);
+            self.fb.switch_to_block(go);
+        }
+        let (host, swap) = self.host(acc, at);
+        let halves = self.halves(acc);
+        // The same there and back.
+        let order = |l: &mut Self, x| {
+            let x = if swap { l.fb.ins().bswap(x) } else { x };
+            if halves { l.fb.ins().rotl_imm_u(x, 32) } else { x }
+        };
+        let [old, new] = values.map(|v| {
+            let x = self.v(v);
+            let narrow = to.bits() > u32::from(acc.bytes) * 8;
+            let x = if narrow { self.fb.ins().ireduce(sized(acc.bytes), x) } else { x };
+            order(self, x)
+        });
+        let found = self.fb.ins().atomic_cas(MemFlagsData::trusted(), host, old, new);
+        self.mark(acc, at, 0);
+        let found = order(self, found);
+        self.extend(Access { signed: false, ..acc }, found, to)
+    }
+
+    /// Single to double precision with every bit.
+    fn widen(&mut self, x: clif::Value) -> clif::Value {
+        let f = self.fb.ins().bitcast(types::F32, MemFlagsData::new(), x);
+        let wide = self.fb.ins().fpromote(types::F64, f);
+        let wide = self.fb.ins().bitcast(types::I64, MemFlagsData::new(), wide);
+        // A NaN's bits only move.
+        let nan = self.fb.ins().fcmp(FloatCC::Unordered, f, f);
+        let signed = self.fb.ins().sextend(types::I64, x);
+        let high = self.fb.ins().band_imm_s(signed, i64::MIN);
+        let low = self.fb.ins().ishl_imm_u(signed, 29);
+        let low = self.fb.ins().band_imm_u(low, 0x000f_ffff_e000_0000);
+        let exact = self.fb.ins().bor(high, low);
+        let exponent = self.imm64(0x7ff << 52);
+        let exact = self.fb.ins().bor(exact, exponent);
+        self.fb.ins().select(nan, exact, wide)
+    }
+
+    /// The way back.
+    fn cut(&mut self, x: clif::Value) -> clif::Value {
+        let exponent = self.fb.ins().ushr_imm_u(x, 52);
+        let exponent = self.fb.ins().band_imm_u(exponent, 0x7ff);
+        let least = self.fb.ins().iadd_imm_s(exponent, -874);
+        let small = self.fb.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, least, 22);
+        let (up, down) = (self.fb.ins().ushr_imm_u(x, 32), self.fb.ins().ushr_imm_u(x, 29));
+        let top = self.fb.ins().band_imm_u(up, 0xc000_0000);
+        let rest = self.fb.ins().band_imm_u(down, 0x3fff_ffff);
+        let plain = self.fb.ins().bor(top, rest);
+        let sign = self.fb.ins().band_imm_u(up, 0x8000_0000);
+        let whole = self.fb.ins().band_imm_u(down, 0x7f_ffff);
+        let whole = self.fb.ins().bor_imm_u(whole, 0x80_0000);
+        let n = self.imm64(897);
+        let n = self.fb.ins().isub(n, exponent);
+        let whole = self.fb.ins().ushr(whole, n);
+        let tiny = self.fb.ins().bor(sign, whole);
+        let r = self.fb.ins().select(small, tiny, plain);
+        self.fb.ins().ireduce(types::I32, r)
     }
 
     /// One check for several accesses.
@@ -734,6 +824,19 @@ impl Lower<'_, '_> {
 
     /// Cranelift leaves open which NaN comes out, so this chooses it.
     fn fma(&mut self, sub: bool, from: [Value; 3], t: Type) -> clif::Value {
+        if self.ty(from[0]) != t {
+            // Rare enough in tests to leave it to the evaluator.
+            extern "C" fn single(sub: u64, a: u64, b: u64, c: u64, _: u64, _: u64) -> u64 {
+                dragoon_ir::sem::fma(sub != 0, (Type::I64, Type::I32), a, b, c)
+            }
+            let [a, b, c] = from.map(|x| self.v(x));
+            let zero = self.imm64(0);
+            let list = [self.imm64(sub.into()), a, b, c, zero, zero];
+            let target = self.imm64(single as *const () as u64);
+            let call = self.fb.ins().call_indirect(self.sigs[2], target, &list);
+            let r = self.fb.inst_results(call)[0];
+            return self.fb.ins().ireduce(types::I32, r);
+        }
         let [a, b, c] = from.map(|x| self.f(x));
         let term = if sub { self.fb.ins().fneg(c) } else { c };
         let r = self.fb.ins().fma(a, b, term);

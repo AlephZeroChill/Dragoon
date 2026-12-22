@@ -57,8 +57,8 @@ pub fn bin(op: Bin, ty: Type, a: u64, b: u64) -> u64 {
     })
 }
 
-/// `a * b + c`, or `a * b - c` if `sub`, in type `ty`, rounded once.
-pub fn fma(sub: bool, ty: Type, a: u64, b: u64, c: u64) -> u64 {
+/// `a * b + c`, or `a * b - c` if `sub`, for operands of type `ty`, rounded once to type `to`.
+pub fn fma(sub: bool, (ty, to): (Type, Type), a: u64, b: u64, c: u64) -> u64 {
     let r = match ty {
         Type::I32 => {
             let [a, b, c] = [a, b, c].map(|x| f32::from_bits(x as u32));
@@ -69,46 +69,70 @@ pub fn fma(sub: bool, ty: Type, a: u64, b: u64, c: u64) -> u64 {
             a.mul_add(b, if sub { -c } else { c }).to_bits()
         }
     };
-    fix_nan(ty, &[a, b, c], r)
+    let r = fix_nan(ty, &[a, b, c], r);
+    if ty == to {
+        return r;
+    }
+    // This is rounded already, and rounding again may go the wrong way from the middle between two single numbers. It
+    // cannot if the lowest bit says that something is missing. So take the odd one of the two numbers around the exact one.
+    let finite = |x| !is_nan(ty, x) && x << 1 >> 53 != 0x7ff;
+    let error = if r << 1 != 0 && [a, b, c, r].into_iter().all(finite) { missing(sub, a, b, c, r) } else { 0 };
+    let odd = match (r & 1, error) {
+        (1, _) | (_, 0) => r,
+        _ if (error > 0) == (r >> 63 == 0) => r + 1,
+        _ => r - 1,
+    };
+    cast(Cast::FToF, ty, to, odd)
 }
 
-/// The result of `op`, of type `ty`, if all its operands are constants. Floating-point operations with tiny numbers stay,
-/// because the emulator may have told the processor to take those for zero.
+/// The sign of `a * b + c - r`, or with `- c`, worked out with whole numbers. All of them are finite.
+fn missing(sub: bool, a: u64, b: u64, c: u64, r: u64) -> i32 {
+    // The sign, a whole number and a power of two.
+    let parts = |x: u64| {
+        let (exponent, rest) = ((x >> 52 & 0x7ff) as i32, x & ((1 << 52) - 1));
+        let sign = if x >> 63 == 1 { -1i64 } else { 1 };
+        if exponent == 0 { (sign, rest, -1074) } else { (sign, rest | 1 << 52, exponent - 1075) }
+    };
+    let ((sa, ma, ea), (sb, mb, eb), (sc, mc, ec), (sr, mr, er)) = (parts(a), parts(b), parts(c), parts(r));
+    let product = (sa * sb, u128::from(ma) * u128::from(mb), ea + eb);
+    // Digits of 32 bits. The first one stands for 2^-2200, which is below everything here.
+    let mut digits = [0i64; 142];
+    for (sign, m, e) in [product, (if sub { -sc } else { sc }, mc.into(), ec), (-sr, mr.into(), er)] {
+        let shift = (e + 2200) as usize;
+        for i in 0..4 {
+            let part = u64::from((m >> (32 * i)) as u32) << (shift % 32);
+            digits[shift / 32 + i] += sign * (part & 0xffff_ffff) as i64;
+            digits[shift / 32 + i + 1] += sign * (part >> 32) as i64;
+        }
+    }
+    let (mut carry, mut any) = (0, false);
+    for d in digits {
+        any |= (d + carry) & 0xffff_ffff != 0;
+        carry = (d + carry) >> 32;
+    }
+    if carry < 0 { -1 } else { any.into() }
+}
+
+/// The result of `op`, of type `ty`, if all its operands are constants. Floating-point arithmetic stays, because only the
+/// processor that runs the region knows how the emulator wants it done.
 pub fn fold(f: &Function, op: Op, ty: Option<Type>) -> Option<u64> {
     let x = |v: Value| if let Op::Const(x) = f.inst(v).op { Some(x) } else { None };
     let of = |v: Value| f.inst(v).ty.unwrap();
-    let any = |vs: &[Value]| vs.iter().any(|&v| x(v).is_some_and(|x| tiny(of(v), x)));
-    let small = match op {
-        Op::Bin(Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv, a, b)
-        | Op::Cmp(Cmp::FEq | Cmp::FLt | Cmp::FLe, a, b) => any(&[a, b]),
-        Op::Un(Un::FSqrt | Un::FNearest | Un::FTrunc | Un::FCeil | Un::FFloor, a) | Op::Cast(Cast::FToF, a) => {
-            any(&[a])
-        }
-        Op::Fma { a, b, c, .. } => any(&[a, b, c]),
-        _ => false,
-    };
-    if small {
+    if let Op::Bin(Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv, ..)
+    | Op::Cmp(Cmp::FEq | Cmp::FLt | Cmp::FLe | Cmp::FUn, ..)
+    | Op::Un(Un::FSqrt | Un::FNearest | Un::FTrunc | Un::FCeil | Un::FFloor, _)
+    | Op::Cast(Cast::FToF | Cast::SToF | Cast::FToS, _) = op
+    {
         return None;
     }
-    let r = match op {
+    Some(match op {
         Op::Bin(op, a, b) => bin(op, of(a), x(a)?, x(b)?),
         Op::Un(op, a) => un(op, of(a), x(a)?),
         Op::Cast(op, a) => cast(op, of(a), ty?, x(a)?),
         Op::Cmp(op, a, b) => cmp(op, of(a), x(a)?, x(b)?).into(),
-        Op::Fma { sub, a, b, c } => fma(sub, of(a), x(a)?, x(b)?, x(c)?),
         Op::Select(c, a, b) => x(if x(c)? == 1 { a } else { b })?,
         _ => return None,
-    };
-    let float = matches!(op, Op::Bin(Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv, ..) | Op::Fma { .. })
-        || matches!(op, Op::Cast(Cast::FToF, _));
-    (!float || !tiny(ty?, r)).then_some(r)
-}
-
-/// Whether a floating-point number is smaller than all normal ones, or was before rounding.
-fn tiny(ty: Type, x: u64) -> bool {
-    let exponent = format(ty).0;
-    let least = exponent.isolate_lowest_one();
-    (1..=least).contains(&(x & (ty.cut(u64::MAX) >> 1)))
+    })
 }
 
 /// Exponent bits and the quiet bit of a floating-point format.
@@ -130,6 +154,14 @@ fn fix_nan(ty: Type, from: &[u64], r: u64) -> u64 {
     }
 }
 
+/// `x` as a whole number. Rust's own function asks the processor, which may have been told to round in another way.
+fn nearest(x: f64) -> f64 {
+    let whole = x.trunc();
+    let rest = (x - whole).abs();
+    let away = rest > 0.5 || rest == 0.5 && whole % 2.0 != 0.0;
+    if away { whole + 1f64.copysign(x) } else { whole }
+}
+
 /// `op a` in type `ty`.
 pub fn un(op: Un, ty: Type, a: u64) -> u64 {
     if let Un::FSqrt | Un::FNearest | Un::FTrunc | Un::FCeil | Un::FFloor = op {
@@ -137,7 +169,7 @@ pub fn un(op: Un, ty: Type, a: u64) -> u64 {
         let x = if ty == Type::I32 { f32::from_bits(a as u32).into() } else { f64::from_bits(a) };
         let r = match op {
             Un::FSqrt => x.sqrt(),
-            Un::FNearest => x.round_ties_even(),
+            Un::FNearest => nearest(x),
             Un::FTrunc => x.trunc(),
             Un::FCeil => x.ceil(),
             _ => x.floor(),
@@ -166,6 +198,8 @@ pub fn cast(op: Cast, from: Type, to: Type, a: u64) -> u64 {
         }
         Cast::FToF if from == Type::I32 => f64::from(f32::from_bits(a as u32)).to_bits(),
         Cast::FToF => (f64::from_bits(a) as f32).to_bits().into(),
+        Cast::FWiden => widen(a as u32),
+        Cast::FCut => cut(a).into(),
         Cast::SToF if to == Type::I32 => (from.signed(a) as f32).to_bits().into(),
         Cast::SToF => (from.signed(a) as f64).to_bits(),
         Cast::FToS => {
@@ -173,6 +207,33 @@ pub fn cast(op: Cast, from: Type, to: Type, a: u64) -> u64 {
             to.cut(if to == Type::I32 { x as i32 as u64 } else { x as i64 as u64 })
         }
     }
+}
+
+/// [`Cast::FWiden`], without asking the processor.
+pub fn widen(x: u32) -> u64 {
+    let (sign, exponent, rest) = (u64::from(x >> 31) << 63, x >> 23 & 0xff, u64::from(x & 0x7f_ffff));
+    let bits = match (exponent, rest) {
+        (0, 0) => 0,
+        // The highest bit becomes the one that a normal number does not show.
+        (0, _) => {
+            let up = rest.leading_zeros() - 40;
+            u64::from(1023 - 126 - up) << 52 | (rest << up & 0x7f_ffff) << 29
+        }
+        (0xff, _) => 0x7ff << 52 | rest << 29,
+        _ => u64::from(exponent + 1023 - 127) << 52 | rest << 29,
+    };
+    sign | bits
+}
+
+/// [`Cast::FCut`], without asking the processor.
+pub fn cut(x: u64) -> u32 {
+    let exponent = x >> 52 & 0x7ff;
+    if (874..=896).contains(&exponent) {
+        // Too small for a normal number, but not for the others.
+        let whole = 1 << 23 | (x >> 29 & 0x7f_ffff) as u32;
+        return ((x >> 63) as u32) << 31 | whole >> (897 - exponent);
+    }
+    (x >> 32) as u32 & 0xc000_0000 | (x >> 29) as u32 & 0x3fff_ffff
 }
 
 /// Whether `a op b` holds for values of type `ty`.

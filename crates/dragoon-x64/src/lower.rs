@@ -7,7 +7,7 @@
 //! An instruction that can leave the region lists the values of its exit as extra operands that may be anywhere. That is
 //! all an exit costs here: `emit` writes their places in a table.
 
-use crate::asm::{Alu, Cc, Fp, RAX, RCX, RDX, Shift};
+use crate::asm::{Alu, Cc, Fp, R8, R9, R10, RAX, RCX, RDI, RDX, RSI, Shift};
 use dragoon_ir::guest::{Base, ByteMap, Reg, SpaceId, Storage};
 use dragoon_ir::ir::{Access, Ask, Bin, Cast, Cmp, Edge, Function, Known, Leave, Op, Pc, Snap, Term, Type, Un, Value};
 use dragoon_runtime::Setup;
@@ -59,12 +59,18 @@ pub(crate) enum M {
     F(Fp, bool),
     /// d=b, a, c: a * b + c, or minus it
     Fma { sub: bool, double: bool },
+    /// d, b, a, c: of doubles, rounded once to a single
+    FmaSingle { sub: bool },
     /// d, a
     FSqrt(bool),
     /// d, a: mode, double
     FRound(u8, bool),
     /// d, a: to double
     FConvert(bool),
+    /// d, a
+    FWiden,
+    /// d, a
+    FCut,
     /// d, a
     FromInt { wide: bool, double: bool },
     /// d, a
@@ -86,6 +92,11 @@ pub(crate) enum M {
     Load { to: Target, ty: Type, float: bool, exit: Snap },
     /// address unless constant, value unless constant, pointer, temporaries, the exit's
     Store { to: Target, value: Stored, exit: Snap },
+    /// d in rax, address unless constant, the old value in rax and the new one as they are in host memory, pointer,
+    /// temporaries, the exit's
+    Cas { to: Target, exit: Snap },
+    /// d=a: a value of so many bytes to the order of host memory, or back. Clears the bits above it.
+    Order { bytes: u8, swap: bool, halves: bool },
     /// address unless constant, the space's pointer if it `needs` that, a temporary if it `needs` one, the exit's
     Check(Range, Snap),
     /// the condition's, the exit's
@@ -98,8 +109,10 @@ pub(crate) enum M {
     CheckCycles(u32, Snap),
     /// the exit's
     Sync(Snap),
-    /// d if there is one, arguments, the exit's
-    Call { helper: u16, n: u8, ret: Option<Type>, exit: Snap },
+    /// d in rax if there is one, arguments in [`ARGS`], the exit's
+    Call { helper: u16, n: u8, ret: bool, exit: Snap },
+    /// d in rax, arguments in [`ARGS`]
+    Compute(u16),
     /// the exit's
     Leave(Leave, Snap),
     /// none; the target's parameters are passed on the edge
@@ -110,6 +123,9 @@ pub(crate) enum M {
     Branch(Cond),
 }
 
+/// Where helpers want their arguments. The state structure and the exit come before them.
+const ARGS: [u8; 4] = [RDX, RCX, R8, R9];
+
 /// Which memory an access is for.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Target {
@@ -118,6 +134,8 @@ pub(crate) struct Target {
     pub known: Known,
     /// If the address is constant.
     pub fixed: Option<Fixed>,
+    /// Whether it is an exchange, which has to be aligned everywhere.
+    pub cas: bool,
 }
 
 /// A constant address.
@@ -149,6 +167,8 @@ pub(crate) enum Stored {
     Float,
     /// As it is in host memory.
     Const(i32),
+    /// Not a store but an exchange. The value is as it is in host memory.
+    Exchange,
 }
 
 /// How to compute a condition from flags.
@@ -238,7 +258,8 @@ pub(crate) fn plan(s: &Setup, to: &Target, store: Option<bool>, float: bool) -> 
     let acc = to.acc;
     let index = acc.space.0 as usize;
     let space = &s.guest.spaces[index];
-    let low = u64::from(space.align(acc.bytes)) - 1;
+    let align = if to.cas { acc.bytes } else { space.align(acc.bytes) };
+    let low = u64::from(align) - 1;
     // Nothing to check if there is no mask at all.
     let known = to.known != Known::Nothing || to.fixed.is_some();
     let (mask, value) = (space.addr.cut(space.check_mask | low), space.check_value & !low);
@@ -262,7 +283,7 @@ pub(crate) fn plan(s: &Setup, to: &Target, store: Option<bool>, float: bool) -> 
     let tables = [space.protect, space.dirty].map(|t| t.filter(|_| looks));
     let shifts = tables.map(|t| t.map(|t| t.shift));
     let same = shifts[0].is_none() || shifts[1].is_none() || shifts[0] == shifts[1];
-    let last = if space.unaligned { i32::from(acc.bytes) - 1 } else { 0 };
+    let last = if align == 1 { i32::from(acc.bytes) - 1 } else { 0 };
     if shifts != [None, None] && !(direct && same && last == 0) {
         temps = 1;
     }
@@ -384,7 +405,15 @@ impl regalloc2::Function for Code {
     }
     fn inst_clobbers(&self, i: Inst) -> PRegSet {
         let one = |r| PRegSet::empty().with(int(r));
+        // What functions need not keep, without the result.
+        let call = |ret| {
+            let ints = [RCX, RDX, RSI, RDI, R8, R9, R10].map(int).into_iter();
+            let all = ints.chain((0..15).map(|r| PReg::new(r, RegClass::Float)));
+            all.fold(if ret { PRegSet::empty() } else { one(RAX) }, PRegSet::with)
+        };
         match self.insts[i.index()] {
+            M::Call { ret, .. } => call(ret),
+            M::Compute(_) => call(true),
             M::MulHiS(_) => one(RAX),
             M::Div { rem, .. } => one(if rem { RAX } else { RDX }),
             _ => PRegSet::empty(),
@@ -473,7 +502,7 @@ fn is_float(op: Bin) -> bool {
 /// Whether the instruction matters only for its result.
 fn pure(op: &Op) -> bool {
     use Op::*;
-    matches!(op, Const(_) | Assumed(_) | Bin(..) | Un(..) | Cast(..) | Cmp(..) | Select(..) | Get(_))
+    matches!(op, Const(_) | Assumed(_) | Bin(..) | Un(..) | Cast(..) | Cmp(..) | Select(..) | Get(_) | Compute { .. })
 }
 
 fn used(v: VReg) -> Operand {
@@ -515,7 +544,7 @@ impl Lower<'_> {
                 Op::Bin(_, x, y) | Op::Cmp(_, x, y) => [x, y].into_iter().for_each(|x| self.count_int(x)),
                 Op::Fma { a, b, c, .. } => [a, b, c].into_iter().for_each(|x| self.count_float(x)),
                 Op::Un(Un::Clz | Un::SExt8 | Un::SExt16, x) => self.count_int(x),
-                Op::Cast(Cast::FToF | Cast::FToS, x) | Op::Un(_, x) => self.count_float(x),
+                Op::Cast(Cast::FToF | Cast::FToS | Cast::FWiden, x) | Op::Un(_, x) => self.count_float(x),
                 Op::Cast(_, x) => self.count_int(x),
                 Op::Select(c, x, y) => {
                     self.count_cond(c);
@@ -527,8 +556,9 @@ impl Lower<'_> {
                     self.count_int(base);
                     self.uses[value.0 as usize].all += 1;
                 }
-                Op::Call { args, n, .. } => {
-                    f.args[args as usize..][..n as usize].iter().for_each(|&a| self.uses[a.0 as usize].all += 1)
+                Op::Cas { base, old, new, .. } => [base, old, new].into_iter().for_each(|x| self.count_int(x)),
+                Op::Call { args, n, .. } | Op::Compute { args, n, .. } => {
+                    f.args[args as usize..][..n as usize].iter().for_each(|&a| self.count_int(a))
                 }
                 _ => {}
             }
@@ -666,6 +696,7 @@ impl Lower<'_> {
             for &v in &b.insts {
                 if let Op::Load { acc: Access { space, .. }, .. }
                 | Op::Store { acc: Access { space, .. }, .. }
+                | Op::Cas { acc: Access { space, .. }, .. }
                 | Op::Check { space, .. } = self.f.inst(v).op
                 {
                     let i = space.0 as usize;
@@ -869,9 +900,9 @@ impl Lower<'_> {
         // the register from their first operand.
         self.c.clean[v.0 as usize] = match i.op {
             Op::Bin(op, x, _) if is_float(op) => self.clear(x),
-            Op::Fma { b, .. } => self.clear(b),
+            Op::Fma { b, .. } => self.ty(b) == i.ty.unwrap() && self.clear(b),
             Op::Un(Un::FSqrt | Un::FNearest | Un::FFloor | Un::FCeil | Un::FTrunc, x) => self.clear(x),
-            Op::Cast(Cast::FToF, _) => false,
+            Op::Cast(Cast::FToF, _) | Op::Call { .. } | Op::Compute { .. } => false,
             _ => true,
         };
         let r = match i.op {
@@ -891,6 +922,11 @@ impl Lower<'_> {
                 // Of several NaNs the processor takes the first in this form's order, which begins with the second operand.
                 let from = [b, a, c].map(|x| used(self.float(x)));
                 let d = self.fresh(RegClass::Float);
+                if self.ty(a) != i.ty.unwrap() {
+                    self.push(M::FmaSingle { sub }, &[made(d), from[0], from[1], from[2]]);
+                    self.vals[v.0 as usize] = d;
+                    return;
+                }
                 let ops = [Operand::reg_reuse_def(d, 1), from[0], from[1], from[2]];
                 self.push(M::Fma { sub, double: i.ty == Some(Type::I64) }, &ops);
                 d
@@ -922,7 +958,7 @@ impl Lower<'_> {
             Op::Load { acc, base, offset, known, exit } => {
                 let ty = i.ty.unwrap();
                 let mut ops = vec![];
-                let to = self.target(acc, base, offset, known, &mut ops);
+                let to = self.target(acc, base, (offset, known), false, &mut ops);
                 let plain = u32::from(acc.bytes) * 8 == ty.bits() && !plan(self.s, &to, None, true).swap;
                 let float = plain && self.floats(v);
                 let plan = plan(self.s, &to, None, float);
@@ -937,9 +973,26 @@ impl Lower<'_> {
             }
             Op::Store { acc, base, offset, value, known, exit } => {
                 let mut ops = vec![];
-                let to = self.target(acc, base, offset, known, &mut ops);
+                let to = self.target(acc, base, (offset, known), false, &mut ops);
                 self.store(to, value, exit, ops);
                 return;
+            }
+            Op::Cas { acc, base, old, new, exit } => {
+                let mut ops = vec![];
+                let to = self.target(acc, base, (0, Known::Nothing), true, &mut ops);
+                let plan = plan(self.s, &to, Some(false), false);
+                let order = M::Order { bytes: acc.bytes, swap: plan.swap, halves: plan.halves };
+                let [old, new] = [old, new].map(|x| {
+                    let r = self.int(x);
+                    if plan.swap || plan.halves { self.change(order, r, &[]) } else { r }
+                });
+                ops.extend([Operand::reg_fixed_use(old, int(RAX)), used(new)]);
+                self.memory(acc, &plan, &mut ops);
+                self.exit(exit, &mut ops, false);
+                let d = self.fresh(RegClass::Int);
+                ops.insert(0, Operand::reg_fixed_def(d, int(RAX)));
+                self.push(M::Cas { to, exit }, &ops);
+                self.change(order, d, &[])
             }
             Op::Check { space, base, lo, hi, align, ask, exit } => {
                 let start = self.constant(base).map(|x| x.wrapping_add(lo as u64));
@@ -986,21 +1039,30 @@ impl Lower<'_> {
                 return;
             }
             Op::Call { helper, args, n, exit } => {
-                let mut ops = vec![];
-                for &a in &f.args[args as usize..][..n as usize] {
-                    let r = self.whole(a);
-                    ops.push(Operand::any_use(r));
-                }
+                let mut ops = self.arguments(&f.args[args as usize..][..n as usize]);
                 self.exit(exit, &mut ops, false);
                 let d = self.fresh(RegClass::Int);
                 if i.ty.is_some() {
-                    ops.insert(0, made(d));
+                    ops.insert(0, Operand::reg_fixed_def(d, int(RAX)));
                 }
-                self.push(M::Call { helper: helper.0, n, ret: i.ty, exit }, &ops);
+                self.push(M::Call { helper: helper.0, n, ret: i.ty.is_some(), exit }, &ops);
+                d
+            }
+            Op::Compute { helper, args, n } => {
+                let mut ops = self.arguments(&f.args[args as usize..][..n as usize]);
+                let d = self.fresh(RegClass::Int);
+                ops.insert(0, Operand::reg_fixed_def(d, int(RAX)));
+                self.push(M::Compute(helper.0), &ops);
                 d
             }
         };
         self.vals[v.0 as usize] = r;
+    }
+
+    /// The operands for a helper's arguments. A value may be there twice; the register allocator copies it.
+    fn arguments(&mut self, args: &[Value]) -> Vec<Operand> {
+        assert!(args.len() <= ARGS.len(), "a helper takes at most four arguments");
+        args.iter().zip(ARGS).map(|(&a, to)| Operand::reg_fixed_use(self.whole(a), int(to))).collect()
     }
 
     /// Whether a value that could be made in either kind of register is better off in a vector register.
@@ -1010,14 +1072,21 @@ impl Lower<'_> {
     }
 
     /// Where an access goes. Adds the address to the operands unless it is constant.
-    fn target(&mut self, acc: Access, base: Value, offset: i32, known: Known, ops: &mut Vec<Operand>) -> Target {
+    fn target(
+        &mut self,
+        acc: Access,
+        base: Value,
+        (offset, known): (i32, Known),
+        cas: bool,
+        ops: &mut Vec<Operand>,
+    ) -> Target {
         let addr = self.constant(base).map(|x| x.wrapping_add(offset as u64));
-        let align = self.s.guest.spaces[acc.space.0 as usize].align(acc.bytes);
+        let align = if cas { acc.bytes } else { self.s.guest.spaces[acc.space.0 as usize].align(acc.bytes) };
         let fixed = addr.and_then(|x| fixed(self.s, acc.space, x, align));
         if fixed.is_none() {
             ops.push(used(self.int(base)));
         }
-        Target { acc, offset, known, fixed }
+        Target { acc, offset, known, fixed, cas }
     }
 
     /// The operands after the address and the value that an access needs.
@@ -1222,6 +1291,14 @@ impl Lower<'_> {
             Cast::FToF => {
                 let a = self.float(x);
                 self.make(M::FConvert(wide), RegClass::Float, &[a])
+            }
+            Cast::FWiden => {
+                let a = self.float(x);
+                self.make(M::FWiden, RegClass::Float, &[a])
+            }
+            Cast::FCut => {
+                let a = self.int(x);
+                self.make(M::FCut, RegClass::Int, &[a])
             }
             Cast::SToF => {
                 let a = self.int(x);

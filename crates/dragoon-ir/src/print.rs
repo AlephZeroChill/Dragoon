@@ -72,6 +72,9 @@ impl Text<'_> {
             Op::Store { acc, base, offset, value, known, .. } => {
                 format!("{}, v{}{}", self.access("store", acc, base, offset), value.0, self.known(known))
             }
+            Op::Cas { acc, base, old, new, .. } => {
+                format!("{}, v{} -> v{}", self.access("cas", acc, base, 0), old.0, new.0)
+            }
             Op::Check { base, lo, hi, align, ask, .. } => {
                 format!("check.{} [v{} + {lo}..{hi}] align {align}", lower(ask), base.0)
             }
@@ -80,9 +83,10 @@ impl Text<'_> {
             Op::Tick(n) => format!("tick {n}"),
             Op::Poll { .. } => "poll".into(),
             Op::Sync { .. } => "sync".into(),
-            Op::Call { helper, args, n, .. } => {
+            Op::Call { helper, args, n, .. } | Op::Compute { helper, args, n } => {
                 let args = &f.args[args as usize..][..n as usize];
-                format!("call {}({})", g.helpers[helper.0 as usize].name, list(args))
+                let how = if op.exit().is_some() { "call" } else { "compute" };
+                format!("{how} {}({})", g.helpers[helper.0 as usize].name, list(args))
             }
         }
     }

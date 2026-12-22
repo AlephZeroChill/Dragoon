@@ -8,6 +8,8 @@ use dragoon_ir::eval::{self, Host, Machine, Slow};
 use dragoon_ir::guest::{HelperId, Reg, SpaceId};
 use dragoon_ir::ir::*;
 use dragoon_runtime::*;
+use std::arch::asm;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use toy::*;
@@ -23,7 +25,9 @@ struct State {
     bases: [*mut u8; 3],
     outside: *mut Outside,
     stop: u8,
-    pad: [u64; 7],
+    /// To the table of links, if they are direct.
+    links: *mut u64,
+    pad: [u64; 6],
     protect: [u8; 16],
 }
 
@@ -133,8 +137,61 @@ unsafe extern "C" fn store(state: *mut u8, exit: *const Exit, addr: u64, value: 
 unsafe extern "C" fn mix(state: *mut u8, exit: *const Exit, a: u64, _: u64, _: u64, _: u64) -> u64 {
     let r = unsafe { outside(state, exit, |_, m, w| w.call(m, HelperId(0), &[a])) };
     unsafe { (*exit).resume(state, &LAYOUT) };
+    use_registers();
     r
 }
+
+unsafe extern "C" fn blend64(state: *mut u8, exit: *const Exit, w: u64, n: u64, k: u64, _: u64) -> u64 {
+    assert!(state.is_null() && exit.is_null() && n >> 32 == 0 && k >> 32 == 0);
+    use_registers();
+    blend(w, n as u32, k as u32)
+}
+
+unsafe extern "C" fn blend32(state: *mut u8, exit: *const Exit, n: u64, w: u64, _: u64, _: u64) -> u64 {
+    assert!(state.is_null() && exit.is_null() && n >> 32 == 0);
+    use_registers();
+    // Whatever is above the result's bits means nothing.
+    blend(w, n as u32, n as u32)
+}
+
+/// Overwrites every register that a function may, and asks for the stack that it may ask for.
+#[inline(always)]
+fn use_registers() {
+    #[repr(align(16))]
+    struct Aligned(#[allow(dead_code)] u128);
+    let on_stack = std::hint::black_box(&raw const *std::hint::black_box(&Aligned(0)));
+    assert!(on_stack.addr().is_multiple_of(16), "the stack is not aligned");
+    macro_rules! all {
+        ([$($int:tt)*] [$($float:tt)*]) => {
+            unsafe {
+                asm!(
+                    $(concat!("mov ", $int, ", -7"),)*
+                    $(concat!("pcmpeqd ", $float, ", ", $float),)*
+                    $(out($int) _,)* $(out($float) _,)*
+                )
+            }
+        };
+    }
+    all!(["rax" "rcx" "rdx" "rsi" "rdi" "r8" "r9" "r10" "r11"]
+         ["xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7"
+          "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14" "xmm15"]);
+}
+
+/// Runs `f` with the processor told to do floating point as `mode` says. That is the MXCSR register.
+fn floating<T>(mode: u32, f: impl FnOnce() -> T) -> T {
+    let set = |mode: u32| unsafe { asm!("ldmxcsr [{}]", in(reg) &mode, options(nostack, readonly)) };
+    set(mode);
+    let r = f();
+    set(NORMAL);
+    r
+}
+
+/// Rounds to nearest and keeps tiny numbers, as every thread does at first.
+const NORMAL: u32 = 0x1f80;
+/// Results that are tiny become zero.
+const FLUSH: u32 = NORMAL | 1 << 15;
+/// Rounds up.
+const UP: u32 = NORMAL | 2 << 13;
 
 /// A backend, the memory for its code, and a state to run it on.
 struct Runner {
@@ -149,7 +206,7 @@ struct Runner {
 
 impl Runner {
     fn new(backend: impl FnOnce(Setup) -> Box<dyn Backend>, links: Option<Links>, patch: bool) -> Self {
-        let handlers = Handlers { load, store, helpers: vec![mix] };
+        let handlers = Handlers { load, store, helpers: vec![mix, blend64, blend32] };
         let mut compiler =
             backend(Setup { guest: guest(), layout: Layout { links, patch, ..LAYOUT.clone() }, handlers });
         let mut spaces = [vec![0u64; 512 + 8], vec![0u64; 32], vec![0u64; 0x1100 / 8]];
@@ -163,7 +220,8 @@ impl Runner {
             bases: spaces.each_mut().map(|s| s.as_mut_ptr().cast()),
             outside: &raw mut *out,
             stop: 0,
-            pad: [0; 7],
+            links: std::ptr::null_mut(),
+            pad: [0; 6],
             protect: [0; 16],
         });
         let mut memory = Memory::new(1 << 20);
@@ -247,8 +305,10 @@ pub fn programs(backend: impl FnOnce(Setup) -> Box<dyn Backend>, seeds: std::ops
 pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>, patch: bool) {
     const MADE: Leave = Leave::Stop(9);
     let g = guest();
-    // The table is in the first space's memory, or in the second one, whose pointer then serves for it.
-    let direct = |start| Links::Direct(Direct { offset: 0x800, start, count: 16, shift: 2 });
+    // The hashed table is in the memory of the second space, whose pointer then serves for it.
+    let mut places = [0u64; 18];
+    let table = std::mem::offset_of!(State, links) as i32;
+    let direct = |start| Links::Direct(Direct { table, start, count: 16, shift: 2 });
     let table = std::mem::offset_of!(State, bases) as i32 + 8;
     let hashed = Links::Hashed(Hashed { table, bits: 4, shift: 2 });
     let starts = [0, 0x8000_1000, 0xffff_ffff_8000_1000];
@@ -266,10 +326,10 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>, patch: bool) {
                 match links {
                     Links::Direct(d) => {
                         assert_eq!(d.index(pc(i)), Some(i));
-                        let table = r.state.bases[0].offset(d.offset as isize).cast::<usize>();
-                        *table.add(i) = place(i);
                         // What lies around the table looks like links, but is none.
-                        (*table.sub(1), *table.add(16)) = (target.address, target.address);
+                        (places[0], places[17]) = (target.address as u64, target.address as u64);
+                        places[i + 1] = place(i) as u64;
+                        r.state.links = places.as_mut_ptr().add(1);
                     }
                     Links::Hashed(h) => {
                         let link = Link { pc: if i == 3 { 1 } else { pc(i) }, code: place(i) };
@@ -339,6 +399,7 @@ pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
     let g = guest();
     let mut r = Runner::new(backend, None, false);
     let (narrow, wide) = AWKWARD;
+    let wide_values = wide;
     let pairs = || (0..26).flat_map(|i| (0..26).map(move |j| (i, j)));
     let ty = |wide: bool| if wide { Type::I64 } else { Type::I32 };
     // n0 and n1, w0 and w1 are the operands.
@@ -349,17 +410,28 @@ pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
         f
     };
     let fresh = Emu::new(&[Insn::Ret], &mut Rng(1)).m;
+    let mode = Cell::new(NORMAL);
     let mut compare = |f: &Function, inputs: &mut dyn Iterator<Item = [u64; 4]>| {
+        let mode = mode.get();
         r.clear();
         let region = r.compile(f);
         for x in inputs {
             let mut want = Machine { deadline: 1 << 40, ..fresh.clone() };
             [want.regs[0], want.regs[1], want.regs[8], want.regs[9]] = x;
             let (mut got, mut w) = (want.clone(), [World::default(), World::default()]);
-            let how = eval::run(&g, f, &mut want, &mut w[0]);
-            let same = how == r.run(&region, &mut got, &mut w[1]) && got == want;
+            let how = floating(mode, || eval::run(&g, f, &mut want, &mut w[0]));
+            let same = how == floating(mode, || r.run(&region, &mut got, &mut w[1])) && got == want;
             w.iter_mut().for_each(|w| w.stores.clear());
-            assert!(same && w[0] == w[1], "{x:x?}\n{}", f.display(&g));
+            let first = || {
+                let regs = (0..16).find(|&i| got.regs[i] != want.regs[i]);
+                let memory = got
+                    .spaces
+                    .iter()
+                    .zip(&want.spaces)
+                    .map(|(a, b)| (0..4096).find(|&i| a.bytes.get(i) != b.bytes.get(i)));
+                format!("the first difference is in register {regs:?}, memory {:?}", memory.collect::<Vec<_>>())
+            };
+            assert!(same && w[0] == w[1], "{x:x?}, floating point {mode:#x}: {}\n{}", first(), f.display(&g));
         }
     };
     let every = || pairs().map(|(i, j)| [narrow[i].into(), narrow[j].into(), wide[i], wide[j]]);
@@ -396,7 +468,11 @@ pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
         let x = [0, 1].map(|i| operand(&mut b, w, i));
         all(&mut b, x, &mut 0);
         b.leave(Leave::Jump);
-        compare(&finish(b), &mut every());
+        let f = finish(b);
+        for how in [FLUSH, UP, NORMAL] {
+            mode.set(how);
+            compare(&f, &mut every());
+        }
         for (i, side) in pairs().filter(|p| p.1 < 2) {
             let mut b = Builder::new(&g, 0);
             let mut x = [operand(&mut b, w, 0); 2];
@@ -453,6 +529,28 @@ pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
         }
     }
 
+    // Copies of numbers, from either kind of register and to either.
+    for float in [false, true] {
+        let mut b = Builder::new(&g, 0);
+        let (n, w) = (operand(&mut b, false, 0), operand(&mut b, true, 0));
+        let wide = b.cast(Cast::FWiden, Type::I64, n);
+        let there = b.cast(Cast::FCut, Type::I32, w);
+        let back = b.cast(Cast::FCut, Type::I32, wide);
+        let again = b.cast(Cast::FWiden, Type::I64, there);
+        for v in [wide, there, back, again] {
+            put(&mut b, &mut (v.0 as i32 * 8), v);
+            let twice = b.bin(if float { Bin::FAdd } else { Bin::Add }, v, v);
+            put(&mut b, &mut (v.0 as i32 * 8 + 0x400), twice);
+        }
+        b.leave(Leave::Jump);
+        let f = finish(b);
+        for how in [FLUSH, UP, NORMAL] {
+            mode.set(how);
+            let narrow = numbers(Type::I32).chain(narrow.map(u64::from)).map(|x| [x, 0, 0, 0]);
+            compare(&f, &mut narrow.chain(numbers(Type::I64).chain(wide_values).map(|x| [0, 0, x, 0])));
+        }
+    }
+
     // Three operands: two of n0, n1 and w0 or of w0, w1 and the other two together, and maybe a constant.
     let triples = |k: usize| (0..26 * 26 * k).map(move |i| [i / k / 26, i / k % 26, i % k]);
     for (w, sub, constant) in (0..16).map(|k| (k & 1 != 0, k & 2 != 0, k >> 2)) {
@@ -482,6 +580,31 @@ pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
                     false => [narrow[i].into(), narrow[j].into(), narrow[k].into(), 0],
                 }),
             );
+        }
+    }
+
+    // The same from double to single precision, rounded once. All three are spread over the registers.
+    for (sub, same) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut b = Builder::new(&g, 0);
+        let [low, high] = [0, 1].map(|i| {
+            let v = operand(&mut b, false, i);
+            b.cast(Cast::ZExt, Type::I64, v)
+        });
+        let high = b.bin_imm(Bin::Shl, high, 32);
+        let x = [operand(&mut b, true, 0), operand(&mut b, true, 1), b.bin(Bin::Or, low, high)];
+        // Others that have to survive, enough for all vector registers.
+        let mut others = vec![b.fma(sub, x[0], x[1], x[2]), high];
+        for op in [Bin::FAdd, Bin::FMul, Bin::FSub, Bin::FDiv] {
+            others.extend([(0, 1), (1, 2), (2, 0), (1, 1)].map(|(i, k)| b.bin(op, x[i], x[k])));
+        }
+        let v = b.fma_single(sub, x[0], x[1], if same { x[0] } else { x[2] });
+        others.into_iter().chain(x).chain([v]).zip(0..).for_each(|(v, i)| put(&mut b, &mut (i * 8), v));
+        b.leave(Leave::Jump);
+        let f = finish(b);
+        for how in [FLUSH, UP, NORMAL] {
+            mode.set(how);
+            let any = triples(26).step_by(3).map(|x| x.map(|i| wide[i]));
+            compare(&f, &mut middles().chain(any).map(|[x, y, z]| [z & 0xffff_ffff, z >> 32, x, y]));
         }
     }
 
@@ -537,6 +660,84 @@ pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
                 compare(&finish(b), &mut inputs);
             }
         }
+    }
+
+    // An exchange: w0 is the address, or a constant, w1 is stored if n1 or a part of memory is there.
+    let mut exchange = |(space, bytes, big, _, w): (u8, u8, bool, bool, bool), fixed: Option<u64>, equal: bool| {
+        let acc = Access { space: SpaceId(space), bytes, big, signed: false };
+        let addr = if space == 1 { Type::I64 } else { Type::I32 };
+        let mut b = Builder::new(&g, 0);
+        let a = match fixed {
+            Some(x) => b.iconst(addr, x),
+            None => {
+                let a = operand(&mut b, true, 0);
+                if space == 1 { a } else { b.cast(Cast::Trunc, Type::I32, a) }
+            }
+        };
+        let new = operand(&mut b, true, 1);
+        let new = if w { new } else { b.cast(Cast::Trunc, Type::I32, new) };
+        // What is above the size does not count.
+        let old = if equal { b.load(acc, ty(w), a, 0) } else { new };
+        let old = if bytes == 8 { old } else { b.bin_imm(Bin::Or, old, ty(w).cut(!0 << (bytes * 8 - 1) << 1)) };
+        b.at(4);
+        b.cycles(2);
+        let v = b.cas(acc, a, old, new);
+        b.write(Reg(if w { 10 } else { 2 }), v);
+        let v = b.cas(acc, a, new, new);
+        b.write(Reg(if w { 11 } else { 3 }), v);
+        b.leave(Leave::Jump);
+        let above = if space == 1 { 0 } else { 0x5555 << 32 };
+        let places = (0..8).map(|i| [0, 0, address(space, i) | above, 0xfedc_ba98_7654_3210]);
+        let more = [0x8000_0302, 0x8000_0301, 0x8000_0304].map(|x| [0, 0, x | above, 0x8000_0000_0000_0080]);
+        compare(&finish(b), &mut places.chain(more));
+    };
+    for (kind, equal) in shapes.clone().filter(|&(_, n, .., w)| w || n < 8).flat_map(|k| [(k, false), (k, true)]) {
+        exchange(kind, None, equal);
+        (0..8).for_each(|i| exchange(kind, Some(address(kind.0, i)), equal));
+    }
+
+    // Helpers, with other values around that they must not touch.
+    for (first, constant, call) in (0..20).map(|k| (k & 1 != 0, k >> 1 & 1 != 0, k >> 2)) {
+        let mut b = Builder::new(&g, 0);
+        let mut n: Vec<Value> = (0..8).map(|r| b.read(Reg(r))).collect();
+        let mut w: Vec<Value> = (8..12).map(|r| b.read(Reg(r))).collect();
+        for i in 0..8 {
+            n.push(b.bin(Bin::Add, n[i], n[(i + 1) % 8]));
+            n.push(b.bin(Bin::FAdd, n[i], n[(i + 3) % 8]));
+            w.push(b.bin(Bin::FMul, w[i % 4], w[(i + 1) % 4]));
+        }
+        let fixed = [b.iconst(Type::I32, 0x8000_0003), b.iconst(Type::I64, !5)];
+        let (x, y) = if constant { (fixed[0], fixed[1]) } else { (n[1], w[1]) };
+        // No instruction is at an odd address, such as the one that stands for none.
+        let place = b.bin_imm(Bin::And, w[5], !3);
+        // The same value as several arguments, or nearly.
+        let y = if first { b.cast(Cast::ZExt, Type::I64, x) } else { y };
+        b.cycles(3);
+        b.at(12);
+        let v = match call {
+            0 => b.compute(HelperId(2), &[x, y]),
+            1 => b.compute(HelperId(1), &[y, x, if first { x } else { n[2] }]),
+            _ => {
+                // In a delay slot, too.
+                match call {
+                    3 => b.at_delayed(12, Pc::Const(0x1_2345_6789)),
+                    4 => b.at_delayed(12, Pc::Value(place)),
+                    _ => {}
+                }
+                b.write(Reg(4), n[9]);
+                b.write(Reg(1), n[10]);
+                b.call(HelperId(0), &[x]).unwrap()
+            }
+        };
+        let mut at = 0;
+        put(&mut b, &mut at, v);
+        n.into_iter().chain(w).for_each(|v| put(&mut b, &mut at, v));
+        let v = b.read(Reg(1));
+        put(&mut b, &mut at, v);
+        b.at(16);
+        b.poll();
+        b.leave(Leave::Jump);
+        compare(&finish(b), &mut every().step_by(7));
     }
 
     // The same with constant addresses.

@@ -42,6 +42,8 @@ pub struct State {
     pub pc: u64,
     next: u64,
     window: *mut u8,
+    /// Shared, too.
+    links: *mut u64,
     pub stop: AtomicU8,
     plan: Plan,
     /// Pages with compiled code that a store has changed.
@@ -74,7 +76,13 @@ pub struct Plan {
 
 impl Plan {
     fn links(self) -> Direct {
-        Direct { offset: -2 << self.bits, start: self.start.into(), count: 1 << (self.bits - 2), shift: 2 }
+        let table = offset_of!(State, links) as i32;
+        Direct { table, start: self.start.into(), count: 1 << (self.bits - 2), shift: 2 }
+    }
+
+    /// Bytes before the window.
+    fn before(self) -> usize {
+        self.links().count as usize * 8
     }
 
     fn protect(self) -> ByteMap {
@@ -128,9 +136,8 @@ impl State {
     }
 
     fn link(&self, pc: u32) -> Option<&AtomicU64> {
-        let links = self.plan.links();
-        let i = links.index(pc.into())?;
-        Some(unsafe { AtomicU64::from_ptr(self.window.offset(links.offset as isize).cast::<u64>().add(i)) })
+        let i = self.plan.links().index(pc.into())?;
+        Some(unsafe { AtomicU64::from_ptr(self.links.add(i)) })
     }
 
     pub fn load(&self, addr: u32, bytes: usize) -> u64 {
@@ -427,14 +434,14 @@ pub struct Window {
 
 impl Window {
     pub fn new(plan: Plan) -> Self {
-        let bytes = (plan.dirty().offset - plan.links().offset) as usize + (1 << (plan.bits - LINE)) + 64;
+        let bytes = plan.before() + plan.dirty().offset as usize + (1 << (plan.bits - LINE)) + 64;
         let mut w = Self { plan, all: vec![0; bytes / 8] };
         w.reset();
         w
     }
 
     fn base(&mut self) -> *mut u8 {
-        unsafe { self.all.as_mut_ptr().cast::<u8>().offset(-self.plan.links().offset as isize) }
+        unsafe { self.all.as_mut_ptr().cast::<u8>().add(self.plan.before()) }
     }
 
     /// The window and the bytes behind it that an access can reach.
@@ -478,6 +485,7 @@ impl Window {
             pc: 0,
             next: NO_NEXT,
             window: self.base(),
+            links: self.all.as_mut_ptr(),
             stop: AtomicU8::new(0),
             plan: self.plan,
             changed: vec![],

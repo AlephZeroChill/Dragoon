@@ -22,7 +22,10 @@ fn guest() -> Guest {
         dirty: None,
         protect: None,
     };
-    Guest { regs: (0..8).map(reg).collect(), spaces: vec![ram], helpers: vec![] }
+    let helper =
+        |name: &str, writes| Helper { name: name.into(), params: vec![Type::I32], ret: Some(Type::I32), writes };
+    let helpers = vec![helper("ask", vec![Reg(1)]), helper("half", vec![])];
+    Guest { regs: (0..8).map(reg).collect(), spaces: vec![ram], helpers }
 }
 
 /// `do { r4 += r5; r5 = r3[4]; r3 += 1 } while (r3 != r6)`, three instructions and a branch.
@@ -85,6 +88,34 @@ fn two(g: &Guest) -> Function {
     b.finish()
 }
 
+/// `r4 = half(r5); if r3[0] == r5 { r3[0] = r4 }`, where `r5` then gets what was there.
+fn exchange(g: &Guest) -> Function {
+    let mut b = Builder::new(g, 0x8000_1000);
+    let old = b.read(Reg(5));
+    let new = b.compute(HelperId(1), &[old]);
+    b.write(Reg(4), new);
+    b.cycles(1);
+    b.at(0x8000_1004);
+    let base = b.read(Reg(3));
+    let there = b.cas(BE32, base, old, new);
+    b.write(Reg(5), there);
+    b.cycles(1);
+    b.at(0x8000_1008);
+    b.leave(Leave::Jump);
+    b.finish()
+}
+
+/// `r4 = r3 * r3 + r3` in double precision, rounded once to single. All numbers in the registers are single.
+fn fused(g: &Guest) -> Function {
+    let mut b = Builder::new(g, 0x8000_1000);
+    let x = b.read(Reg(3));
+    let x = b.cast(Cast::FWiden, Type::I64, x);
+    let r = b.fma_single(false, x, x, x);
+    b.write(Reg(4), r);
+    b.leave(Leave::Jump);
+    b.finish()
+}
+
 /// For regions that never ask the emulator for anything.
 struct Nobody;
 
@@ -118,7 +149,7 @@ fn a_region_runs_from_the_entry_for_the_pc() {
 #[test]
 fn the_specification_shows_what_is_printed() {
     let g = guest();
-    for f in [sum(&g), two(&g)] {
+    for f in [sum(&g), two(&g), exchange(&g)] {
         verify(&g, &f).unwrap();
         let text = f.display(&g).to_string();
         let spec = include_str!("../../../docs/ir.md");
@@ -126,38 +157,27 @@ fn the_specification_shows_what_is_printed() {
     }
 }
 
-/// The processor may take tiny numbers for zero when the region runs, but not when it is compiled.
+/// Only the emulator knows how the processor rounds when the region runs, and what it does with tiny numbers.
 #[test]
-fn tiny_numbers_are_not_folded() {
+fn floating_point_is_not_folded() {
     let g = guest();
     let mut b = Builder::new(&g, 0x8000_1000);
-    // Normal numbers, then a large subnormal, the smallest normal one and both signs.
-    for (ty, normal, tiny) in [
-        (Type::I32, [0x3f80_0000, 0x0080_0001], [0x007f_ffff, 0x0080_0000, 0x8000_0001]),
-        (Type::I64, [0x3ff0 << 48, (0x10 << 48) + 1], [(0x10 << 48) - 1, 0x10 << 48, 1 << 63 | 1]),
-    ] {
-        let one = b.iconst(ty, normal[0]);
-        for (x, known) in normal.map(|x| (x, true)).into_iter().chain(tiny.map(|x| (x, false))) {
-            let a = b.iconst(ty, x);
-            let other = if ty == Type::I32 { Type::I64 } else { Type::I32 };
-            let mut all = [Bin::FAdd, Bin::FSub, Bin::FMul, Bin::FDiv].map(|op| b.bin(op, a, one)).to_vec();
-            all.extend([Cmp::FEq, Cmp::FLt, Cmp::FLe].map(|op| b.cmp(op, one, a)));
-            all.extend([Un::FSqrt, Un::FNearest, Un::FTrunc, Un::FCeil, Un::FFloor].map(|op| b.un(op, a)));
-            all.push(b.fma(true, one, one, a));
-            for (i, v) in all.into_iter().enumerate() {
-                assert_eq!(b.constant(v).is_some(), known, "operation {i} on {x:#x}");
-            }
-            let v = b.cast(Cast::FToF, other, a);
-            assert_eq!(b.constant(v).is_some(), known, "converting {x:#x}");
+    for (ty, one) in [(Type::I32, 0x3f80_0000), (Type::I64, 0x3ff0 << 48)] {
+        let a = b.iconst(ty, one);
+        let other = if ty == Type::I32 { Type::I64 } else { Type::I32 };
+        let mut all = [Bin::FAdd, Bin::FSub, Bin::FMul, Bin::FDiv].map(|op| b.bin(op, a, a)).to_vec();
+        all.extend([Cmp::FEq, Cmp::FLt, Cmp::FLe, Cmp::FUn].map(|op| b.cmp(op, a, a)));
+        all.extend([Un::FSqrt, Un::FNearest, Un::FTrunc, Un::FCeil, Un::FFloor].map(|op| b.un(op, a)));
+        all.extend([Cast::FToF, Cast::SToF, Cast::FToS].map(|op| b.cast(op, other, a)));
+        all.push(b.fma(true, a, a, a));
+        for (i, v) in all.into_iter().enumerate() {
+            assert_eq!(b.constant(v), None, "operation {i}");
         }
-        // Results that are tiny, though the operands are not.
-        let (least, half) = (b.iconst(ty, normal[1]), if ty == Type::I32 { 0x3f00_0000 } else { 0x3fe0 << 48 });
-        let half = b.iconst(ty, half);
-        let v = b.bin(Bin::FMul, least, half);
-        assert_eq!(b.constant(v), None);
-        let next = b.iconst(ty, normal[1] + 1);
-        let v = b.fma(true, one, least, next);
-        assert_eq!(b.constant(v), None);
+        // Copies are always the same.
+        let v = b.cast(if ty == Type::I32 { Cast::FWiden } else { Cast::FCut }, other, a);
+        assert_eq!(b.constant(v), Some(if ty == Type::I32 { 0x3ff0 << 48 } else { 0x3f80_0000 }));
+        let v = b.bin(Bin::Add, a, a);
+        assert_eq!(b.constant(v), Some(one * 2));
     }
 }
 
@@ -242,8 +262,48 @@ fn the_verifier_rejects_broken_regions() {
             (f.insts[i].op, f.snaps[0].cycles) = (Op::Poll { exit: Snap(0) }, 0);
         }),
     ];
+    let cas = |f: &Function| find(f, |o| matches!(o, Op::Cas { .. }));
+    let exchanges: &[(&str, Break)] = &[
+        ("bad exchange", &|f| {
+            let i = cas(f);
+            if let Op::Cas { acc, .. } = &mut f.insts[i].op {
+                acc.signed = true;
+            }
+        }),
+        ("value too narrow", &|f| {
+            let i = cas(f);
+            if let Op::Cas { acc, .. } = &mut f.insts[i].op {
+                acc.bytes = 8;
+            }
+        }),
+        ("does not list r4, which is dirty", &|f| {
+            let m = map(f, f.insts[cas(f)].op.exit().unwrap());
+            let Term::Leave(_, last) = f.blocks[0].term else { unreachable!() };
+            let last = map(f, last);
+            assert_ne!(m, last);
+            f.maps[last].remove(0);
+        }),
+        ("ask does more than compute", &|f| {
+            let i = find(f, |o| matches!(o, Op::Compute { .. }));
+            if let Op::Compute { helper, .. } = &mut f.insts[i].op {
+                *helper = HelperId(0);
+            }
+        }),
+        ("wrong arguments for half", &|f| {
+            let i = find(f, |o| matches!(o, Op::Compute { .. }));
+            if let Op::Compute { n, .. } = &mut f.insts[i].op {
+                *n = 0;
+            }
+        }),
+    ];
+    let fusions: &[(&str, Break)] = &[("result type is Some(I64), not Some(I32)", &|f| {
+        let narrow = Value(find(f, |o| matches!(o, Op::Get(_))) as u32);
+        let i = find(f, |o| matches!(o, Op::Fma { .. }));
+        f.insts[i] = Inst { op: Op::Fma { sub: false, a: narrow, b: narrow, c: narrow }, ty: Some(Type::I64) };
+    })];
     let cases = cases.iter().map(|c| (c, sum as fn(&Guest) -> Function));
-    for ((want, break_it), whole) in cases.chain(entries.iter().map(|c| (c, two as _))) {
+    let cases = cases.chain(entries.iter().map(|c| (c, two as _))).chain(fusions.iter().map(|c| (c, fused as _)));
+    for ((want, break_it), whole) in cases.chain(exchanges.iter().map(|c| (c, exchange as _))) {
         let mut f = whole(&g);
         verify(&g, &f).unwrap();
         break_it(&mut f);

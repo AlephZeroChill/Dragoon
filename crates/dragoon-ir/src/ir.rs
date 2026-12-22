@@ -49,8 +49,9 @@ pub struct Snap(pub u32);
 
 /// Two-operand arithmetic. No operation has undefined results.
 ///
-/// Floating-point values are IEEE 754 bit patterns: single precision in an `i32`, double in an `i64`. Results are rounded
-/// to nearest, ties to even. A NaN result is the first operand that is NaN, made quiet, or else the negative default NaN.
+/// Floating-point values are IEEE 754 bit patterns: single precision in an `i32`, double in an `i64`. How results are
+/// rounded, and whether tiny ones become zero, is what the emulator has told the processor. That must not change while a
+/// region runs. A NaN result is the first operand that is NaN, made quiet, or else the negative default NaN.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[allow(missing_docs)]
 pub enum Bin {
@@ -94,7 +95,7 @@ pub enum Un {
     /// Sign-extends the low 16 bits.
     SExt16,
     FSqrt,
-    /// Rounds to a whole number: to nearest with ties to even, towards zero, up or down.
+    /// Rounds to a whole number: to nearest with ties to even, towards zero, up or down. These four are always the same.
     FNearest,
     FTrunc,
     FCeil,
@@ -110,6 +111,12 @@ pub enum Cast {
     Trunc,
     /// Between single and double precision.
     FToF,
+    /// Single to double precision, for guests that keep single numbers in double registers. Every bit survives, even those
+    /// of a NaN that is not quiet.
+    FWiden,
+    /// The way back, which gives exactly what was widened. Of other numbers it drops the bits that do not fit: the lowest
+    /// ones, and the three after the first of the exponent.
+    FCut,
     /// A signed integer to floating point.
     SToF,
     /// Floating point to a signed integer, towards zero. The closest one if it does not fit; 0 for NaN.
@@ -193,8 +200,9 @@ pub enum Op {
     Cast(Cast, Value),
     /// Comparison.
     Cmp(Cmp, Value, Value),
-    /// The first two operands multiplied, plus the third, or minus it if `sub`. Rounded only once. A NaN result follows the
-    /// rule of [`Bin`]; subtracting does not change the sign of a NaN.
+    /// The first two operands multiplied, plus the third, or minus it if `sub`. Rounded only once, even if the operands are
+    /// double and the result is single precision. A NaN result follows the rule of [`Bin`]; subtracting does not change the
+    /// sign of a NaN.
     Fma {
         /** Whether to subtract. */
         sub: bool,
@@ -234,6 +242,22 @@ pub enum Op {
         value: Value,
         /** What needs no check. */
         known: Known,
+        /** State before the instruction. */
+        exit: Snap,
+    },
+    /// Writes `new` to guest memory if `old` is there, all at once for other threads. Gives what was there, zero-extended.
+    /// It has to be aligned in every space, and marks its dirty entry even if it writes nothing.
+    /// Without a fast path it leaves the region like a guard, and nothing has happened yet: the emulator has to run the
+    /// instruction itself.
+    Cas {
+        /** Shape. */
+        acc: Access,
+        /** Address. */
+        base: Value,
+        /** What must be there, cut to the access size. */
+        old: Value,
+        /** Value written, cut to the access size. */
+        new: Value,
         /** State before the instruction. */
         exit: Snap,
     },
@@ -292,6 +316,15 @@ pub enum Op {
         n: u8,
         /** State the helper sees. */
         exit: Snap,
+    },
+    /// Calls a helper that only computes something from its arguments. It sees no state and changes none.
+    Compute {
+        /** The helper. */
+        helper: HelperId,
+        /** First argument. */
+        args: u32,
+        /** Argument count. */
+        n: u8,
     },
 }
 
@@ -436,6 +469,7 @@ impl Op {
             Op::Load { known: Known::Fast, .. } | Op::Store { known: Known::Fast, .. } => None,
             Op::Load { exit, .. }
             | Op::Store { exit, .. }
+            | Op::Cas { exit, .. }
             | Op::Check { exit, .. }
             | Op::CheckCycles { exit, .. }
             | Op::Guard { exit, .. }
@@ -457,7 +491,8 @@ impl Op {
             | Op::Poll { .. }
             | Op::CheckCycles { .. }
             | Op::Sync { .. }
-            | Op::Call { .. } => {}
+            | Op::Call { .. }
+            | Op::Compute { .. } => {}
             Op::Un(_, a)
             | Op::Cast(_, a)
             | Op::Load { base: a, .. }
@@ -467,7 +502,7 @@ impl Op {
                 f(a);
                 f(b);
             }
-            Op::Select(a, b, c) | Op::Fma { a, b, c, .. } => {
+            Op::Select(a, b, c) | Op::Fma { a, b, c, .. } | Op::Cas { base: a, old: b, new: c, .. } => {
                 f(a);
                 f(b);
                 f(c);

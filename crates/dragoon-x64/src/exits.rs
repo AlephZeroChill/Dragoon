@@ -81,12 +81,6 @@ pub(crate) enum Kind {
         offset: i32,
         value: Place,
     },
-    /// Arguments follow the exit's registers in its map.
-    Helper {
-        helper: u16,
-        n: u8,
-        ret: Option<(Type, Place)>,
-    },
 }
 
 /// One exit.
@@ -118,12 +112,18 @@ pub(crate) struct Tables {
     pub code: usize,
     /// Stack space beyond [`FRAME`].
     pub extra: i32,
+    /// What helpers get to see. Compiled code points to these.
+    pub calls: Vec<Exit>,
 }
 
 impl Tables {
     /// Memory used, in bytes.
     pub fn size(&self) -> usize {
-        size_of_val(self) + size_of_val(&*self.cold) + size_of_val(&*self.map) + size_of_val(&*self.constants)
+        size_of_val(self)
+            + size_of_val(&*self.cold)
+            + size_of_val(&*self.map)
+            + size_of_val(&*self.constants)
+            + size_of_val(&*self.calls)
     }
 }
 
@@ -185,7 +185,6 @@ unsafe extern "C" fn slow(frame: *mut Frame) -> usize {
         Kind::Guard => Why::Guard,
         Kind::Check => Why::Check,
         Kind::Load { acc, .. } | Kind::Store { acc, .. } => Why::Slow(acc),
-        Kind::Helper { .. } => Why::Call,
     };
     let next = if c.next == Place::NONE { NO_NEXT } else { get(c.next) };
     // The stack as `entry` left it, where the pointer to the caller's exit is. Writing that one directly matters: a copy
@@ -214,15 +213,6 @@ unsafe extern "C" fn slow(frame: *mut Frame) -> usize {
             let x = get(value) & (u64::MAX >> (64 - u32::from(acc.bytes) * 8));
             let leave = unsafe { (handlers.store)(state, exit, address(acc, base, offset), x) };
             (leave == 0).then_some(None)
-        }
-        Kind::Helper { helper, n, ret } => {
-            let mut args = [0; 4];
-            for (a, (_, p)) in args.iter_mut().zip(&t.map[c.map as usize + c.n as usize..][..n as usize]) {
-                *a = get(*p);
-            }
-            let [a, b, c, d] = args;
-            let r = unsafe { (handlers.helpers[helper as usize])(state, exit, a, b, c, d) };
-            Some(ret.map(|(ty, p)| (p, ty.cut(r))))
         }
         _ => {
             unsafe { exit.apply(state, layout) };
@@ -258,8 +248,20 @@ pub(crate) unsafe fn set_jump(at: usize, to: usize) {
     group.store(others | u64::from(distance as u32) << shift, Release);
 }
 
-/// The way in, and the stub that regions leave through. Gives the entry and the stub's address.
-pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, usize) {
+/// Code that all regions in a memory use.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Stubs {
+    /// What they leave through.
+    pub leave: usize,
+    /// [`Cast::FCut`](dragoon_ir::ir::Cast) for any number, from [`TEMP`] to its lower half. Keeps all other registers.
+    pub cut: usize,
+    /// The first two numbers on the stack multiplied, plus the third, rounded once to single precision. Gives the result in
+    /// [`TEMP`] and keeps all other registers but [`FTEMP`].
+    pub fma: usize,
+}
+
+/// The way in, and the stubs.
+pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs) {
     let mut a = Asm::default();
     let state = |offset| Mem { base: RDI, index: None, disp: offset };
     SAVED.iter().for_each(|&r| a.push(r));
@@ -303,10 +305,71 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, usize)
     a.imm(RAX, 0);
     a.ret();
 
+    a.code.resize(a.code.len().next_multiple_of(32), 0xcc);
+    let cut = a.here();
+    a.push(RAX);
+    a.push(RCX);
+    a.rorx(true, RAX, Rm::R(TEMP), 52);
+    a.alu_imm(Alu::And, false, Rm::R(RAX), 0x7ff);
+    a.imm(RCX, 897);
+    a.alu(Alu::Sub, false, RCX, RAX);
+    // By how much a small number has to move: 1 to 23 bits.
+    a.lea(false, RAX, Mem { base: RCX, index: None, disp: -1 });
+    a.alu_imm(Alu::Cmp, false, Rm::R(RAX), 23);
+    a.rorx(true, RAX, Rm::R(TEMP), 29);
+    let other = a.skip(Some(Cc::AE));
+    a.alu_imm(Alu::And, false, Rm::R(RAX), 0x7f_ffff);
+    a.alu_imm(Alu::Or, false, Rm::R(RAX), 0x80_0000);
+    a.shift(Shift::Shr, false, RAX, RAX, RCX);
+    a.rorx(true, TEMP, Rm::R(TEMP), 32);
+    a.alu_imm(Alu::And, false, Rm::R(TEMP), i32::MIN);
+    let done = a.skip(None);
+    a.land(other);
+    a.alu_imm(Alu::And, false, Rm::R(RAX), 0x3fff_ffff);
+    a.rorx(true, TEMP, Rm::R(TEMP), 32);
+    a.alu_imm(Alu::And, false, Rm::R(TEMP), 0xc000_0000u32 as i32);
+    a.land(done);
+    a.alu(Alu::Or, false, TEMP, RAX);
+    a.pop(RCX);
+    a.pop(RAX);
+    a.ret();
+
+    a.code.resize(a.code.len().next_multiple_of(32), 0xcc);
+    let fma = a.here();
+    let stack = |disp| Mem { base: RSP, index: None, disp };
+    // How to round, how to round here, a vector register, and the caller's address are below the numbers.
+    (0..3).for_each(|_| a.push(RAX));
+    a.fstore(true, stack(8), 0);
+    a.fload(true, FTEMP, stack(32));
+    a.fload(true, 0, stack(40));
+    // Towards zero, with nothing noted yet. Whether it had to round is the note in bit 5. A number whose lowest bit says
+    // so rounds to single precision as the exact one would.
+    a.mxcsr(true, stack(0));
+    a.load(false, RAX, stack(0));
+    a.alu_imm(Alu::Or, false, Rm::R(RAX), 0x603f);
+    a.alu_imm(Alu::Xor, false, Rm::R(RAX), 0x3f);
+    a.store(4, stack(4), RAX);
+    a.mxcsr(false, stack(4));
+    a.fma(false, true, FTEMP, 0, Rm::M(stack(48)));
+    a.mxcsr(true, stack(4));
+    a.mxcsr(false, stack(0));
+    a.load(false, RAX, stack(4));
+    a.shift_imm(Shift::Shr, false, RAX, 5);
+    a.alu_imm(Alu::And, false, Rm::R(RAX), 1);
+    a.mov_from_vector(true, TEMP, FTEMP);
+    a.alu(Alu::Or, true, TEMP, RAX);
+    a.mov_to_vector(true, FTEMP, TEMP);
+    a.convert(false, FTEMP, FTEMP);
+    a.mov_from_vector(false, TEMP, FTEMP);
+    a.fload(true, 0, stack(8));
+    a.alu_imm(Alu::Add, true, Rm::R(RSP), 16);
+    a.pop(RAX);
+    a.ret();
+
     let at = memory.add(&a.code);
     // What the code above does with its arguments is what `Entry` says.
     let entry = unsafe {
         std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut u8, usize, *mut MaybeUninit<Exit>) -> usize>(at)
     };
-    (Entry(entry), at as usize + stub)
+    (Entry(entry), Stubs { leave: at as usize + stub, cut: at as usize + cut, fma: at as usize + fma })
 }

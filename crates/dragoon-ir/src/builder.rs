@@ -278,6 +278,11 @@ impl<'g> Builder<'g> {
         self.push(Op::Fma { sub, a, b, c }, Some(ty))
     }
 
+    /// The same in single precision for operands in double precision, still rounded once.
+    pub fn fma_single(&mut self, sub: bool, a: Value, b: Value, c: Value) -> Value {
+        self.push(Op::Fma { sub, a, b, c }, Some(Type::I32))
+    }
+
     /// `a` if `cond`, else `b`.
     pub fn select(&mut self, cond: Value, a: Value, b: Value) -> Value {
         let ty = self.ty(a);
@@ -294,6 +299,13 @@ impl<'g> Builder<'g> {
     pub fn store(&mut self, acc: Access, base: Value, offset: i32, value: Value) {
         let exit = self.exit();
         self.push(Op::Store { acc, base, offset, value, known: Known::Nothing, exit }, None);
+    }
+
+    /// Writes `new` to guest memory if `old` is there, and gives what was there. The exit is the state as it is now. The
+    /// emulator runs the guest instruction itself if it takes that.
+    pub fn cas(&mut self, acc: Access, base: Value, old: Value, new: Value) -> Value {
+        let (exit, ty) = (self.exit(), self.ty(new));
+        self.push(Op::Cas { acc, base, old, new, exit }, Some(ty))
     }
 
     /// Leaves the region here unless `cond` holds.
@@ -331,6 +343,14 @@ impl<'g> Builder<'g> {
             self.blocks[self.cur].now[r.0 as usize] = Some(g);
         }
         h.ret.map(|_| v)
+    }
+
+    /// Calls a helper that only computes something from its arguments.
+    pub fn compute(&mut self, helper: HelperId, args: &[Value]) -> Value {
+        let first = self.f.args.len() as u32;
+        self.f.args.extend_from_slice(args);
+        let ret = self.guest.helpers[helper.0 as usize].ret;
+        self.push(Op::Compute { helper, args: first, n: args.len() as u8 }, ret)
     }
 
     /// Ends the block by going to `to`.

@@ -1,12 +1,15 @@
 //! Machine instructions with allocated registers to bytes, and exits to tables.
 
 use crate::asm::*;
-use crate::exits::{COUNT, Cold, FRAME, FTEMP, Kind, Place, RAM, STATE, STATE_BIAS, TEMP};
+use crate::exits::{COUNT, Cold, FRAME, FTEMP, Kind, Place, RAM, STATE, STATE_BIAS, Stubs, TEMP};
 use crate::lower::{Code, Cond, M, Plan, Range, Stored, Target, Test, bias, host_order, needs, plan, simm};
 use dragoon_ir::guest::{Base, ByteMap, Reg};
 use dragoon_ir::ir::{Access, Ask, Function, Leave, Op, Pc, Snap, Type, Value};
-use dragoon_runtime::{Direct, Hashed, Links, Setup};
+use dragoon_runtime::{Direct, Exit, Hashed, Links, NO_NEXT, Setup, Why};
 use regalloc2::{Allocation, AllocationKind, Block, Edit, Inst, InstOrEdit, Output, ProgPoint, RegClass};
+
+/// Picks one of the pieces of code that all regions share.
+type Shared = fn(&Stubs) -> usize;
 
 /// What becomes of a region.
 #[derive(Default)]
@@ -26,6 +29,21 @@ pub(crate) struct Emitted {
     pub jumps: Vec<(u64, usize, usize)>,
     /// The region's entries: the pc and where the code is.
     pub entries: Vec<(u64, usize)>,
+    /// What helpers get to see, and where the code has its address.
+    pub calls: Vec<(Exit, usize)>,
+    /// Calls of code that all regions share, and which.
+    pub shared: Vec<(usize, Shared)>,
+}
+
+/// Rare parts of instructions, which come after everything else.
+#[derive(Clone, Copy, Debug)]
+enum Rare {
+    /// [`M::FWiden`] for a NaN: the result and the operand.
+    Widen(u8, u8),
+    /// [`M::FCut`] for a small number.
+    Cut(u8, u8),
+    /// [`M::FmaSingle`] for a result with zeros at the end, which is in both temporaries.
+    Fma { sub: bool, to: u8, from: [u8; 3] },
 }
 
 struct Emit<'a> {
@@ -37,6 +55,8 @@ struct Emit<'a> {
     exits: Vec<(usize, u32)>,
     jumps: Vec<(usize, usize)>,
     blocks: Vec<usize>,
+    /// Jumps to rare parts, and where those go on.
+    rare: Vec<(usize, Rare, usize)>,
     /// Added to a guest address to make up for the first space's moved pointer.
     unbias: i32,
     /// Whether the instruction before, in the same block, counted cycles: the flags then compare the counter with the
@@ -58,6 +78,7 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
         out,
         exits: vec![],
         jumps: vec![],
+        rare: vec![],
         blocks: vec![UNKNOWN; c.blocks.len()],
         unbias,
         ticked: false,
@@ -405,11 +426,13 @@ impl Emit<'_> {
 
     /// The same for a table with one entry for each pc. None if this one has no entry.
     fn direct(&mut self, links: Direct, pc: Pc, regs: &[Allocation]) -> Option<Rm> {
-        let start = i64::from(links.offset) + i64::from(self.unbias);
+        let table = state(links.table);
+        let at = |disp| Mem { base: TEMP, index: None, disp };
         match pc {
             Pc::Const(pc) => {
-                let disp = i32::try_from(start + links.index(pc)? as i64 * 8).ok()?;
-                self.asm().load(true, TEMP, Mem { base: RAM, index: None, disp });
+                let disp = i32::try_from(links.index(pc)? * 8).ok()?;
+                self.asm().load(true, TEMP, table);
+                self.asm().load(true, TEMP, at(disp));
             }
             Pc::Value(v) => {
                 let (pc, wide) = (int(regs[0]), self.f.inst(v).ty == Some(Type::I64));
@@ -425,8 +448,9 @@ impl Emit<'_> {
                 self.asm().rorx(wide, TEMP, Rm::R(TEMP), links.shift);
                 self.asm().alu_imm(Alu::Cmp, wide, Rm::R(TEMP), links.count as i32);
                 self.cold(Some(Cc::AE));
-                let disp = start.try_into().expect("the table of links is too far from the memory");
-                self.asm().load_entry(TEMP, RAM, TEMP, disp);
+                self.asm().shift_imm(Shift::Shl, true, TEMP, 3);
+                self.asm().alu_rm(Alu::Add, true, TEMP, Rm::M(table));
+                self.asm().load(true, TEMP, at(0));
             }
         }
         self.asm().test(true, TEMP, TEMP);
@@ -698,6 +722,22 @@ impl Emit<'_> {
         }
     }
 
+    fn cas(&mut self, to: Target, exit: Snap, regs: &[Allocation]) {
+        let (acc, p) = (to.acc, plan(self.s, &to, Some(false), false));
+        let (address, regs) = regs[1..].split_at(usize::from(to.fixed.is_none()));
+        let (new, regs) = (regs[1], &regs[2..]);
+        let (pointer, regs) = regs.split_at(usize::from(acc.space.0 != 0));
+        let (temps, rest) = regs.split_at(p.temps);
+        let base = address.first().map(|&r| int(r));
+        let pointer = pointer.first().map_or(RAM, |&r| int(r));
+        if self.locate(&to, &p, base, temps.first().map(|&r| int(r)), p.tables != [None, None]) {
+            self.write_memory(&to, &p, (Stored::Exchange, Some(new)), base, pointer, temps);
+        } else {
+            self.cold(None);
+        }
+        self.exit(exit, Kind::Guard, rest);
+    }
+
     /// The part of a store that follows once its address is known to be good.
     fn write_memory(
         &mut self,
@@ -757,6 +797,7 @@ impl Emit<'_> {
         let a = &mut self.out.asm;
         match (value, from) {
             (Stored::Const(x), _) => a.store_imm(bytes, to, x),
+            (Stored::Exchange, Some(r)) => a.exchange(bytes, to, int(r)),
             (Stored::Float, Some(r)) => a.fstore(bytes == 8, to, if p.halves { FTEMP } else { float(r) }),
             (_, r) => {
                 let r = if p.halves { int(*temps.last().unwrap()) } else { int(r.unwrap()) };
@@ -890,10 +931,43 @@ impl Emit<'_> {
             M::Rotr(wide) => a.ror_cl(wide, r(0)),
             M::Clz(wide) => a.lzcnt(wide, r(0), r(1)),
             M::F(op, double) => a.fp(op, double, x(0), x(1), x(2)),
-            M::Fma { sub, double } => a.fma(sub, double, x(0), x(2), x(3)),
+            M::Fma { sub, double } => a.fma(sub, double, x(0), x(2), Rm::R(x(3))),
+            M::FmaSingle { sub } => {
+                a.fmov(FTEMP, x(1));
+                a.fma(sub, true, FTEMP, x(2), Rm::R(x(3)));
+                a.mov_from_vector(true, TEMP, FTEMP);
+                // Rounding again can only go wrong from the middle between two single numbers.
+                a.test_imm(false, TEMP, (1 << 28) - 1);
+                let maybe = a.jcc(Cc::E);
+                a.convert(false, x(0), FTEMP);
+                let next = a.here();
+                self.rare.push((maybe, Rare::Fma { sub, to: x(0), from: [x(2), x(1), x(3)] }, next));
+            }
             M::FSqrt(double) => a.fp(Fp::Sqrt, double, x(0), x(1), x(1)),
             M::FRound(mode, double) => a.round(mode, double, x(0), x(1)),
             M::FConvert(double) => a.convert(double, x(0), x(1)),
+            M::FWiden => {
+                a.ucomis(false, x(1), x(1));
+                let nan = a.jcc(Cc::P);
+                a.convert(true, x(0), x(1));
+                let next = a.here();
+                self.rare.push((nan, Rare::Widen(x(0), x(1)), next));
+            }
+            M::FCut => {
+                let (to, from) = (r(0), r(1));
+                // Twice the number without its sign, minus one, so that zero is not a small number.
+                a.lea(true, TEMP, Mem { base: from, index: Some(from), disp: -1 });
+                a.shift_imm(Shift::Shr, true, TEMP, 53);
+                a.alu_imm(Alu::Cmp, false, Rm::R(TEMP), 896);
+                let small = a.jcc(Cc::BE);
+                a.rorx(true, TEMP, Rm::R(from), 29);
+                a.alu_imm(Alu::And, false, Rm::R(TEMP), 0x3fff_ffff);
+                a.rorx(true, to, Rm::R(from), 32);
+                a.alu_imm(Alu::And, false, Rm::R(to), 0xc000_0000u32 as i32);
+                a.alu(Alu::Or, false, to, TEMP);
+                let next = a.here();
+                self.rare.push((small, Rare::Cut(to, from), next));
+            }
             M::FromInt { wide, double } => {
                 // The rest of the register comes from somewhere. Zero does not make this wait for an unrelated value.
                 a.fzero(FTEMP);
@@ -931,6 +1005,22 @@ impl Emit<'_> {
             }
             M::Load { .. } => self.load(m, regs),
             M::Store { .. } => self.store(m, regs),
+            M::Cas { to, exit } => self.cas(to, exit, regs),
+            M::Order { bytes, swap, halves } => {
+                match bytes {
+                    2 if swap => a.swap_low(r(0)),
+                    4 | 8 if swap => a.bswap(bytes == 8, r(0)),
+                    _ => {}
+                }
+                if halves {
+                    a.rorx(true, r(0), Rm::R(r(0)), 32);
+                }
+                match bytes {
+                    1 | 2 => a.load_extend(bytes, false, false, r(0), Rm::R(r(0))),
+                    4 if !swap => a.mov(false, r(0), r(0)),
+                    _ => {}
+                }
+            }
             M::Guard(c, exit) => {
                 self.test(&c, regs);
                 self.cold(Some(c.cc.not()));
@@ -950,17 +1040,56 @@ impl Emit<'_> {
                 self.exit(exit, Kind::Check, regs);
             }
             M::Sync(exit) => self.write(exit, regs),
-            M::Call { helper, n, ret, exit } => {
-                self.cold(None);
-                let (d, regs) = regs.split_at(usize::from(ret.is_some()));
-                let (args, regs) = regs.split_at(n as usize);
-                let ret = ret.map(|t| (t, place(d[0])));
-                self.exit(exit, Kind::Helper { helper, n, ret }, regs);
-                self.out.map.extend(args.iter().map(|&a| (0, place(a))));
+            M::Call { helper, n, ret, exit } => self.call(helper, exit, &regs[usize::from(ret) + n as usize..]),
+            M::Compute(helper) => {
+                a.imm(RDI, 0);
+                a.imm(RSI, 0);
+                a.imm(RAX, self.s.handlers.helpers[helper as usize] as usize as u64);
+                a.call_rm(Rm::R(RAX));
             }
             M::Leave(how, exit) => self.leave(how, exit, regs),
             M::Jump | M::Branch(_) | M::Enter => unreachable!("handled with the blocks"),
         }
+    }
+
+    /// Calls a helper with the state up to date but for what the exit says. Its arguments are where they belong. `regs` are
+    /// the exit's.
+    fn call(&mut self, helper: u16, s: Snap, regs: &[Allocation]) {
+        self.write(s, regs);
+        let (snap, _) = self.f.snap(s);
+        let layout = &self.s.layout;
+        let mut computed = regs.iter();
+        // The pcs that the exit does not know.
+        let mut known = |e: &mut Self, pc: Pc, to: i32| match pc {
+            Pc::Const(x) => Some(x),
+            Pc::Value(_) => {
+                let from = *computed.next().unwrap();
+                match from.as_reg() {
+                    Some(_) => e.asm().store(8, state(to), int(from)),
+                    None => {
+                        e.asm().fload(true, FTEMP, slot(from));
+                        e.asm().fstore(true, state(to), FTEMP);
+                    }
+                }
+                None
+            }
+        };
+        let pc = known(self, snap.pc, layout.pc);
+        let next = snap.next.map_or(Some(NO_NEXT), |next| known(self, next, layout.next));
+        let (cycles, deadline) = (state(layout.cycles), state(layout.deadline));
+        let a = &mut self.out.asm;
+        a.mov(true, RAX, COUNT);
+        a.alu_rm(Alu::Add, true, RAX, Rm::M(deadline));
+        a.store(8, cycles, RAX);
+        a.lea(true, RDI, state(0));
+        // Any number that takes all eight bytes.
+        a.imm(RSI, u64::MAX / 3);
+        self.out.calls.push((Exit { why: Why::Call, pc, next, cycles: snap.cycles }, a.here() - 8));
+        a.imm(RAX, self.s.handlers.helpers[helper as usize] as usize as u64);
+        a.call_rm(Rm::R(RAX));
+        // The helper may have moved either.
+        a.load(true, COUNT, cycles);
+        a.alu_rm(Alu::Sub, true, COUNT, Rm::M(deadline));
     }
 
     /// Division never traps: x / 0 is 0 with remainder x, and the one quotient that does not fit wraps around.
@@ -1018,7 +1147,60 @@ impl Emit<'_> {
         [fits, low, high].into_iter().for_each(|from| a.land(from));
     }
 
+    /// Instructions that do rare things.
+    fn rare(&mut self) {
+        let a = &mut self.out.asm;
+        for (at, rare, next) in std::mem::take(&mut self.rare) {
+            let start = a.here();
+            a.patch(at, start);
+            match rare {
+                Rare::Widen(to, from) => {
+                    a.mov_from_vector(false, TEMP, from);
+                    a.convert(true, to, from);
+                    // The conversion has made it quiet.
+                    a.test_imm(false, TEMP, 1 << 22);
+                    a.back(Some(Cc::NE), next);
+                    a.mov_from_vector(true, TEMP, to);
+                    a.clear_bit(TEMP, 51);
+                    a.mov_to_vector(true, to, TEMP);
+                }
+                Rare::Cut(to, from) => {
+                    a.mov(true, TEMP, from);
+                    self.out.shared.push((a.call(), |s| s.cut));
+                    a.mov(false, to, TEMP);
+                }
+                Rare::Fma { sub, to, from } => {
+                    a.test_imm(false, TEMP, 1 << 28);
+                    let middle = a.skip(Some(Cc::NE));
+                    // Below the smallest normal number there are fewer, so the middle is somewhere else.
+                    a.shift_imm(Shift::Shl, true, TEMP, 1);
+                    let zero = a.skip(Some(Cc::E));
+                    a.shift_imm(Shift::Shr, true, TEMP, 53);
+                    a.alu_imm(Alu::Cmp, false, Rm::R(TEMP), 896);
+                    let small = a.skip(Some(Cc::BE));
+                    a.land(zero);
+                    a.convert(false, to, FTEMP);
+                    a.back(None, next);
+                    a.land(middle);
+                    a.land(small);
+                    for (i, x) in from.into_iter().enumerate().rev() {
+                        a.mov_from_vector(true, TEMP, x);
+                        if sub && i == 2 {
+                            a.flip_bit(TEMP, 63);
+                        }
+                        a.push(TEMP);
+                    }
+                    self.out.shared.push((a.call(), |s| s.fma));
+                    a.alu_imm(Alu::Add, true, Rm::R(RSP), 24);
+                    a.mov_to_vector(false, to, TEMP);
+                }
+            }
+            a.back(None, next);
+        }
+    }
+
     fn finish(mut self) -> Emitted {
+        self.rare();
         let a = &mut self.out.asm;
         let n = self.out.cold.len();
         // Every exit says which it is and goes to the end, in groups so that short jumps are enough.

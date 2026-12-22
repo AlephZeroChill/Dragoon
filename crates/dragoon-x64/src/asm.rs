@@ -10,6 +10,9 @@ pub(crate) const RSP: u8 = 4;
 pub(crate) const RBP: u8 = 5;
 pub(crate) const RSI: u8 = 6;
 pub(crate) const RDI: u8 = 7;
+pub(crate) const R8: u8 = 8;
+pub(crate) const R9: u8 = 9;
+pub(crate) const R10: u8 = 10;
 pub(crate) const R11: u8 = 11;
 pub(crate) const R12: u8 = 12;
 pub(crate) const R13: u8 = 13;
@@ -225,14 +228,6 @@ impl Asm {
         self.op(NONE, wide, NONE, 0x8b, to, M(from), false);
     }
 
-    /// Loads 64 bits from `base + 8 * index + disp`.
-    pub fn load_entry(&mut self, to: u8, base: u8, index: u8, disp: i32) {
-        debug_assert!(index != RSP);
-        self.b(0x48 | (to >> 3) << 2 | (index >> 3) << 1 | base >> 3);
-        self.code.extend([0x8b, 0x84 | (to & 7) << 3, 0xc0 | (index & 7) << 3 | (base & 7)]);
-        self.d(disp);
-    }
-
     /// Loads 1 or 2 bytes, extended; or 4, sign-extended to 64 bits.
     pub fn load_extend(&mut self, bytes: u8, signed: bool, wide: bool, to: u8, from: Rm) {
         match (bytes, signed) {
@@ -394,6 +389,40 @@ impl Asm {
         self.b(n);
     }
 
+    /// Reverses the bytes.
+    pub fn bswap(&mut self, wide: bool, a: u8) {
+        let rex = u8::from(wide) << 3 | a >> 3;
+        if rex != 0 {
+            self.b(0x40 | rex);
+        }
+        self.code.extend([0x0f, 0xc8 | (a & 7)]);
+    }
+
+    /// Exchanges the lowest two bytes and keeps the rest.
+    pub fn swap_low(&mut self, a: u8) {
+        self.op(0x66, false, NONE, 0xc1, Shift::Ror as u8, R(a), false);
+        self.b(8);
+    }
+
+    /// Clears one bit of 64.
+    pub fn clear_bit(&mut self, a: u8, bit: u8) {
+        self.op(NONE, true, M0F, 0xba, 6, R(a), false);
+        self.b(bit);
+    }
+
+    /// Changes one bit of 64 to the other value.
+    pub fn flip_bit(&mut self, a: u8, bit: u8) {
+        self.op(NONE, true, M0F, 0xba, 7, R(a), false);
+        self.b(bit);
+    }
+
+    /// Writes `new` if memory has what is in rax, which gets what was there. All at once for other threads.
+    pub fn exchange(&mut self, bytes: u8, to: Mem, new: u8) {
+        self.b(0xf0);
+        let prefix = if bytes == 2 { 0x66 } else { NONE };
+        self.op(prefix, bytes == 8, M0F, 0xb0 | u8::from(bytes > 1), new, M(to), bytes == 1);
+    }
+
     pub fn lzcnt(&mut self, wide: bool, to: u8, a: u8) {
         self.op(0xf3, wide, M0F, 0xbd, to, R(a), false);
     }
@@ -417,8 +446,13 @@ impl Asm {
     }
 
     /// `to = a * to + c`, or minus `c`.
-    pub fn fma(&mut self, sub: bool, double: bool, to: u8, a: u8, c: u8) {
-        self.vex(0x66, M0F38, double, if sub { 0xab } else { 0xa9 }, to, a, R(c));
+    pub fn fma(&mut self, sub: bool, double: bool, to: u8, a: u8, c: Rm) {
+        self.vex(0x66, M0F38, double, if sub { 0xab } else { 0xa9 }, to, a, c);
+    }
+
+    /// Reads or writes the register that says how to round, and what has happened since it was written.
+    pub fn mxcsr(&mut self, store: bool, m: Mem) {
+        self.op(NONE, false, M0F, 0xae, if store { 3 } else { 2 }, M(m), false);
     }
 
     /// Rounds to a whole number: 0 to nearest, 1 down, 2 up, 3 towards zero.
@@ -514,6 +548,12 @@ impl Asm {
 
     pub fn call_rm(&mut self, to: Rm) {
         self.op(NONE, false, NONE, 0xff, 2, to, false);
+    }
+
+    pub fn call(&mut self) -> usize {
+        self.b(0xe8);
+        self.d(0);
+        self.here() - 4
     }
 
     /// Jumps to a place further on. Gives where its 32-bit distance is.
@@ -682,6 +722,10 @@ mod tests {
             for a in 0..16 {
                 let x = g(wide, a);
                 assert_eq!(text(|s| s.neg(wide, a)), format!("neg {x}"));
+                assert_eq!(text(|s| s.bswap(wide, a)), format!("bswap {x}"));
+                assert_eq!(text(|s| s.swap_low(a)), format!("ror {},0x8", W[a as usize]));
+                assert_eq!(text(|s| s.clear_bit(a, 51)), format!("btr {},0x33", Q[a as usize]));
+                assert_eq!(text(|s| s.flip_bit(a, 63)), format!("btc {},0x3f", Q[a as usize]));
                 assert_eq!(text(|s| s.imul_high(wide, a)), format!("imul {x}"));
                 assert_eq!(text(|s| s.div(wide, false, a)), format!("div {x}"));
                 assert_eq!(text(|s| s.div(wide, true, a)), format!("idiv {x}"));
@@ -712,13 +756,10 @@ mod tests {
             let [q, d, w, b] = [Q, D, W, B].map(|n| n[r as usize]);
             assert_eq!(text(|s| s.load(true, r, m)), format!("mov {q},{at}"));
             assert_eq!(text(|s| s.load(false, r, m)), format!("mov {d},{at}"));
-            if let Some(i) = m.index {
-                let entry = text(|s| s.load_entry(r, m.base, i, 0x1234));
-                assert_eq!(entry, format!("mov {q},[{}+{}*8+0x1234]", Q[m.base as usize], Q[i as usize]));
-            }
             for (bytes, name) in [(8, q), (4, d), (2, w), (1, b)] {
                 assert_eq!(text(|s| s.store(bytes, m, r)), format!("mov {at},{name}"));
                 assert_eq!(text(|s| s.store_imm(bytes, m, 0x12)), format!("mov {at},0x12"));
+                assert_eq!(text(|s| s.exchange(bytes, m, r)), format!("lock cmpxchg {at},{name}"));
                 if bytes > 1 {
                     assert_eq!(text(|s| s.movbe(bytes, false, r, m)), format!("movbe {name},{at}"));
                     assert_eq!(text(|s| s.movbe(bytes, true, r, m)), format!("movbe {at},{name}"));
@@ -741,6 +782,9 @@ mod tests {
             assert_eq!(text(|s| s.fload(true, r, m)), format!("vmovsd xmm{r},{at}"));
             assert_eq!(text(|s| s.fstore(false, m, r)), format!("vmovss {at},xmm{r}"));
             assert_eq!(text(|s| s.fstore(true, m, r)), format!("vmovsd {at},xmm{r}"));
+            assert_eq!(text(|s| s.fma(false, true, r, 3, M(m))), format!("vfmadd213sd xmm{r},xmm3,{at}"));
+            assert_eq!(text(|s| s.mxcsr(true, m)), format!("stmxcsr {at}"));
+            assert_eq!(text(|s| s.mxcsr(false, m)), format!("ldmxcsr {at}"));
         });
     }
 
@@ -754,8 +798,8 @@ mod tests {
                 assert_eq!(text(|s| s.fp(op, false, a, 9, b)), format!("{name}s xmm{a},xmm9,xmm{b}"));
                 assert_eq!(text(|s| s.fp(op, true, 9, a, b)), format!("{name}d xmm9,xmm{a},xmm{b}"));
             }
-            assert_eq!(text(|s| s.fma(false, false, a, 9, b)), format!("vfmadd213ss xmm{a},xmm9,xmm{b}"));
-            assert_eq!(text(|s| s.fma(true, true, a, b, 9)), format!("vfmsub213sd xmm{a},xmm{b},xmm9"));
+            assert_eq!(text(|s| s.fma(false, false, a, 9, R(b))), format!("vfmadd213ss xmm{a},xmm9,xmm{b}"));
+            assert_eq!(text(|s| s.fma(true, true, a, b, R(9))), format!("vfmsub213sd xmm{a},xmm{b},xmm9"));
             assert_eq!(text(|s| s.round(3, false, a, b)), format!("vroundss xmm{a},xmm{b},xmm{b},0xb"));
             assert_eq!(text(|s| s.round(0, true, a, b)), format!("vroundsd xmm{a},xmm{b},xmm{b},0x8"));
             assert_eq!(text(|s| s.ucomis(false, a, b)), format!("vucomiss xmm{a},xmm{b}"));
