@@ -1,22 +1,85 @@
 # Memory ordering for guests with several cores
 
-*Planned, not built.* Version 0 of the [IR](ir.md) has one guest core. This note says what several cores need, what we can
-take from published work, and the one rule that applies already.
+*Planned, not built.* Version 0 of the [IR](ir.md) has one guest core. This note says how several cores could run, whether
+that can work with rollback, what we can take from published work, and the one rule that applies already.
 
-## When it matters
+## Three ways to run several cores
 
-A guest with several cores can run in two ways:
+| | Repeatable, so rollback works | Uses several host threads | Needs memory ordering |
+| --- | --- | --- | --- |
+| **Taking turns:** one host thread runs each core for a while | yes | no | no |
+| **Rounds:** cores run apart, then exchange their writes in a fixed order | yes | yes | only at `sync` and atomics |
+| **Free-running:** each core has a host thread and shares memory directly | no | yes | everywhere |
 
-- **All cores on one host thread, taking turns.** Memory order takes care of itself, and results can be repeated exactly.
-  Rollback needs this. Cemu-Poyo forces it for rollback play.
-- **Each core on its own host thread.** This is faster, but the order in which cores see each other's writes now depends
-  on the host CPU and on what the compiler did. Results cannot be repeated exactly, so rollback is not possible.
+Cemu-Poyo takes turns for rollback play. Rounds look like the best target for Dragoon, and the next section covers them.
+The rest of this note is about free-running cores. There, "timing never changes results" cannot hold, and the promise
+becomes: **a guest never sees an outcome its own hardware would not allow.**
 
-Memory ordering is for the second way only. "Timing never changes results" cannot hold there. The promise becomes: **a
-guest never sees an outcome its own hardware would not allow.**
+All of this has value for the Wii U, Switch and other machines with several equal cores. Greedent64, GameCube, Wii and PS2
+gain nothing from it.
 
-It has value for the Wii U, Switch and other machines with several equal cores. Greedent64, GameCube, Wii and PS2 gain
-nothing from it.
+## Rounds: parallel cores with rollback
+
+1. Every core starts the round with the same memory and runs for a fixed number of guest cycles on its own host thread.
+   Its writes are visible only to itself.
+2. A core stops early at a `sync`, an atomic operation or a call into the emulated operating system.
+3. When all cores have stopped, their writes are applied in core order. Then the atomic operations and system calls run,
+   one core at a time. The next round starts.
+
+**This is repeatable** because no core can see another during a round, and everything between rounds has a fixed order. Host
+timing and the number of host threads cannot affect the result.
+
+**It is also correct**, and weak memory order is the reason. Each core behaves as if its writes waited in a store buffer
+until the round ended, which real x86 CPUs also allow. PowerPC and Arm allow more than that, so their programs already
+cope with it. [CoreDet](https://homes.cs.washington.edu/~luisceze/publications/asplos103-bergan2.pdf) (2010) and
+[RCDC](https://ready.cs.washington.edu/~luisceze/publications/devietti.rcdc.asplos.2011.pdf) (2011) used the same idea for
+ordinary programs. In software it was slow, because every load had to search the store buffer.
+
+**An emulator can avoid that cost.** Each core gets its own view of guest memory, so loads stay plain loads. Stores already
+mark dirty memory for rollback, and the same marks show what to exchange.
+[DThreads](https://people.cs.umass.edu/~emery/pubs/dthreads-sosp11.pdf) (2011) used separate views in a similar way.
+
+### What it means for Dragoon
+
+- **The end of a round is a deadline.** `poll` and exact cycle counts already stop every compile level at the same guest
+  instruction.
+- **No fences are needed on any host**, and guest dependencies stop mattering, because memory cannot change under a core.
+- **The optimizer gets its freedom back.** Between two polls a core is alone, so repeated loads can be merged.
+- **The memory base and the dirty table must be per core.** The IR has to allow this before the API freezes.
+
+### What it could gain
+
+**At most 1.6 to 1.8 times.** In a recorded Wii U battle, the three cores took 1.05, 2.61 and 1.13 ms per frame. Taking
+turns costs their sum, 4.78 ms, and perfect parallelism costs the longest, 2.61 ms. Replaying frames for rollback skips
+most rendering, so the limit there may be lower. It has not been measured.
+
+**The exchange eats into that.** `tools/rounds` models it with the same split of work. Speedup over taking turns, best of
+three runs, where 1.84 would be perfect:
+
+| Rounds per frame | 0.25 MiB written per frame | 1 MiB | 4 MiB | 16 MiB |
+| --- | --- | --- | --- | --- |
+| 100 | 1.60 | 1.45 | 1.09 | 0.86 |
+| 400 | 1.56 | 1.34 | 0.94 | 0.62 |
+| 1,600 | 1.37 | 1.15 | 0.81 | 0.52 |
+
+Every parallel run ended in the same state as the same rounds on one thread. The model is kind to the idea: work is
+invented, every round has the same balance, and all three threads share one L3 cache.
+
+So the amount written decides it. Smash 4 dirties about 3.9 MiB per frame, counted in whole 4 KiB pages. Copying all of
+that would leave almost no gain. Most of it is probably used by one core only, such as its stack, and would not need
+copying, but that is a guess.
+
+### Measure before building
+
+In Cemu-Poyo, while it replays Smash 4 frames for rollback:
+
+1. **Time per core.** Go on if perfect parallelism would give at least 1.5 times.
+2. **Stops per frame:** `sync`, atomics and system calls. A few hundred is fine, many thousands is not.
+3. **Memory another core touches**, out of everything written in a round. Go on if it is under about 1 MiB per frame.
+
+Most of the work would be in the emulator, not in Dragoon. Cemu's operating system functions, thread switching and
+graphics queue would all have to run between rounds. Every player must also use the same round length, since it affects the
+result.
 
 ## Existing recompilers skip it
 
@@ -61,15 +124,16 @@ and does not show what ordering is worth.
 ## Plan
 
 **Now, one rule:** no pass may reorder, merge, split or drop guest memory accesses. Merging address *checks* is fine. This
-costs little, and keeps the first optimizations from depending on there being one core.
+costs little, and keeps the first optimizations from depending on how cores are run. With rounds it could be relaxed.
 
 **With the PowerPC slice (step 6):**
 
 - Add a `fence` with four flags: read-read, read-write, write-read and write-write.
 - Add acquire and release forms of `load` and `store`, for Arm guests, and atomic operations.
-- Let the emulator say whether cores run in parallel. If they take turns, all of this compiles to nothing.
+- Let the emulator say how cores run. If they take turns, all of this compiles to nothing. In rounds, `sync` and atomics
+  end the round for their core, and the rest compiles to nothing.
 
-Expected fences on each host, all still to be checked:
+Expected fences on each host for free-running cores, all still to be checked:
 
 | Guest | x86-64 | AArch64 |
 | --- | --- | --- |
@@ -79,7 +143,7 @@ Expected fences on each host, all still to be checked:
 | PowerPC `eieio`, ordinary memory | none | `dmb ishst` |
 | Arm `ldar`, `stlr` | full fence after `stlr` | the same instruction |
 
-**Testing, cheapest first:**
+**Testing free-running cores, cheapest first:**
 
 1. Small two-to-four-core programs (litmus tests). List every outcome the guest allows with
    [herd7](https://github.com/herd/herdtools7), which is an outside source of truth, and check that compiled code never

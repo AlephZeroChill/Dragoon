@@ -2,8 +2,10 @@
 
 ## Open
 
-- **How to keep guest memory order on AArch64** when guest cores run in parallel. See
-  [memory-ordering.md](memory-ordering.md).
+- **How to run several guest cores.** Running them in rounds would allow parallel cores and rollback together. Three
+  measurements in Cemu-Poyo decide whether it is worth building. See
+  [memory-ordering.md](memory-ordering.md#rounds-parallel-cores-with-rollback).
+- **How to keep guest memory order on AArch64** if cores run freely instead.
 - **Tail calls or host return prediction.** See [below](#one-entry-convention).
 
 ## Made
