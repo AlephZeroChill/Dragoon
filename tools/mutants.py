@@ -521,6 +521,39 @@ BUGS = [
     ("x64: blend of small lanes", "x64/shuffle", "from[2 * i] >= 16 && from[2 * i + 1] >= 16", "from[2 * i] >= 16 && i != 5"),
     ("x64: one lane inserted elsewhere", "x64/shuffle", "(i as u8) << 4 | zeros", "(i as u8 & 1) << 4 | zeros"),
     ("x64: two vectors change places", "x64/shuffle", "(None, Some(how)) => (true, how)", "(None, Some(how)) => (false, how)"),
+    ("arm64: flags stale at a poll after a return", "arm64/lift", "self.settle(back.pc);", ""),
+    ("arm64: flags stale at a poll", "arm64/lift", "self.settle(to.pc);\n            self.b.poll();", "self.b.poll();"),
+    ("arm64: flags stale before an interpreted instruction", "arm64/lift", "l.settle(l.at.pc);\n                    l.b.leave(Leave::Stop(INTERPRET));", "l.b.leave(Leave::Stop(INTERPRET));"),
+    ("arm64: flags forgotten at a computed jump", "arm64/lift", "break !link && !returns,", "break false,"),
+    ("arm64: nobody needs the flags for a selection", "arm64/lift", "Some(Insn::Select { cond: ..14, .. } | Insn::Compare", "Some(Insn::Compare"),
+    ("arm64: carry of a subtraction", "arm64/lift", "1 => b.cmp(Cmp::ULe, y, x),", "1 => b.cmp(Cmp::ULt, y, x),"),
+    ("arm64: adding the lowest number is a subtraction", "arm64/lift", "y << (64 - ty(wide).bits()) << 1 != 0", "y != 0"),
+    ("arm64: adding nothing is a subtraction", "arm64/lift", "y << (64 - ty(wide).bits()) << 1 != 0", "y != 1 << (ty(wide).bits() - 1)"),
+    ("arm64: unordered numbers are less", "arm64/lift", "4 => {\n                    let not = b.cmp(Cmp::FLe, x, y);\n                    b.opposite(not)", "4 => {\n                    b.cmp(Cmp::FLt, y, x)"),
+    ("arm64: other flags if a condition does not hold", "arm64/lift", "return if holds(other, cond) {", "return if holds(other, cond & !1) {"),
+    ("arm64: return address may be another one", "arm64/lift", "_ => Next { plain: after, relinks: writes_link(insn), ..Next::default() },", "_ => Next { plain: after, ..Next::default() },"),
+    ("arm64: any register returns", "arm64/decode", "returns: n == 30", "returns: true"),
+    ("arm64: exclusive store compares more than its size", "arm64/lift", "if bytes < 4 {", "if false {"),
+    ("arm64: exclusive store without a load", "arm64/lift", "let same = self.b.cmp(Cmp::Eq, expected, at);", "let same = self.b.cmp(Cmp::Eq, at, at); let _ = expected;"),
+    ("arm64: base changes before the access", "arm64/lift", "if at == Address::Before(n, by) { by } else { 0 }", "by"),
+    ("arm64: index not extended", "arm64/lift", "if x.signed { Cast::SExt } else { Cast::ZExt }", "Cast::ZExt"),
+    ("arm64: bitfield keeps too much", "arm64/lift", "!(ones << to)", "!ones"),
+    ("arm64: signed field one bit off", "arm64/lift", "(bits - count - to).into()", "(bits - count).into()"),
+    ("arm64: stack pointer reads as zero", "arm64/decode", "Insn::Add { wide, sub: w.bit(30), flags, d, n: w.sp(5), b: Operand::Imm(imm) }", "Insn::Add { wide, sub: w.bit(30), flags, d, n: w.zr(5), b: Operand::Imm(imm) }"),
+    ("arm64: negative zero is the larger one", "arm64/vector", "if max { self.and(one, two) } else { self.or(one, two) }", "one"),
+    ("arm64: signaling NaN counts as missing", "arm64/vector", "let missing = self.and(number, quiet);", "let missing = self.and(number, number); let _ = quiet;"),
+    ("arm64: zero times infinity in a step", "arm64/vector", "self.unless_invalid(l, v, two, a, b)\n            }\n            Same::RootStep", "v\n            }\n            Same::RootStep"),
+    ("arm64: step too large for its sum", "arm64/vector", "let v = self.choose(infinite, other, v);", "let _ = (infinite, other);"),
+    ("arm64: rounding shift loses a carry", "arm64/vector", "self.b.vshift(VShift::ShrU, l, v, bits as u8 - 1);\n        self.lanes(VBin::Add, l, shifted, half)", "self.b.vshift(VShift::ShrU, l, v, bits as u8 - 1);\n        self.or(shifted, half)"),
+    ("arm64: half of a register keeps the rest", "arm64/vector", "Size::Half => self.b.extract(Lane::L64, 0, v),", "Size::Half => v,"),
+    ("arm64: table goes round", "arm64/vector", "self.lanes(VBin::Sub, Lane::L8, index, before)", "{ let low = self.all(Lane::L8, 63); let v = self.lanes(VBin::Sub, Lane::L8, index, before); self.and(v, low) }"),
+    ("arm64: large unsigned number", "arm64/vector", "b.select(c, large, small)", "{ let _ = (c, large); small }"),
+    ("arm64: rounding of a large unsigned number", "arm64/vector", "let half = b.bin(Bin::Or, half, odd);", "let _ = odd;"),
+    ("arm64: lanes of three registers mixed up", "arm64/vector", "((i * n + lane) % count, (i * n + lane) / count)", "((i * n + lane) / n, (i * n + lane) % n)"),
+    ("arm64: polynomial of the checksum", "arm64/interpreter", "0x82f6_3b78", "0x82f6_3b79"),
+    ("arm64: estimate one step off", "arm64/float", "let a = scaled * 2 + 1;", "let a = scaled * 2 + 3;"),
+    ("arm64: half precision rounds down", "arm64/float", "power - last, ROUND[0])", "power - last, ROUND[3])"),
+    ("arm64: unknown instruction taken for another", "arm64/decode", "if shift > 4 || w.bits(22, 2) != 0 {", "if shift > 4 {"),
     ("merged checks longer than memory", "ir/checks", "span.min(s.piece().unwrap() as i64)", "span"),
 ]
 
@@ -533,7 +566,7 @@ def attempt(copy, bug):
     if old and old not in text:
         return "OUT OF DATE: text to replace not found"
     # The MIPS programs test the backends too: the toy guest has no delay slots.
-    crates = {"cranelift": [crate, "mips", "ppc"], "x64": [crate, "mips", "ppc"], "runtime": ["cranelift", "x64", "mips", "ppc"], "ir": ["ir", "x64"], "engine": ["ppc"]}.get(crate, [crate])
+    crates = {"cranelift": [crate, "mips", "ppc"], "x64": [crate, "mips", "ppc", "arm64"], "runtime": ["cranelift", "x64", "mips", "ppc"], "ir": ["ir", "x64", "arm64"], "engine": ["ppc"]}.get(crate, [crate])
     if file in ("builder", "checks", "polls", "shape", "signed"):
         crates += ["mips", "ppc"]
     test = {"engine": "engine", "capi": "header"}.get(crate, "random")
@@ -542,6 +575,8 @@ def attempt(copy, bug):
         cargo += ["--test", "checks", "--test", "rules"]
     if "x64" in crates:
         cargo += ["--test", "vectors"]
+    if "arm64" in crates:
+        cargo += ["--test", "known"]
     if "claims a place" in name or "pieces of" in name:
         cargo += ["--test", "engine"]
     if "whole table" in name or "x64: margin" in name or "(no bug in x64)" == name:

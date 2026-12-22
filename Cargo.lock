@@ -162,6 +162,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "315f24e933b8b99fc75f1955f2a4ec958408b5e92d8df596d199790ca69c5404"
 
 [[package]]
+name = "dragoon-arm64"
+version = "0.0.0"
+dependencies = [
+ "dragoon-engine",
+ "dragoon-ir",
+ "dragoon-runtime",
+ "dragoon-testing",
+ "dragoon-x64",
+ "libc",
+]
+
+[[package]]
 name = "dragoon-capi"
 version = "0.0.0"
 dependencies = [

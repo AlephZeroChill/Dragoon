@@ -11,7 +11,7 @@ Read `docs/ir.md` before changing `crates/dragoon-ir`, and change both together.
 - **Show that a new test can fail.** Add a deliberate bug to `tools/mutants.py` with each new behavior.
 - **Measure before claiming.** Performance claims need several alternating runs, and the range next to the mean. Count
   cycles, and sample many code and data layouts: they alone change speed by up to 2x (`docs/x64.md`).
-- **Copy no code** from Greedent64, Poyo or Emissary. Dragoon is MIT and they are not.
+- **Copy no code** from Greedent64, Poyo, Emissary or OpenSmash. Dragoon is MIT and they are not.
 - **Leave guest memory accesses alone.** No pass may reorder, merge, split or drop them (`docs/memory-ordering.md`).
 - ROMs, savestates and results stay under `build/`, which git ignores. No personal details or home paths in the repository.
 

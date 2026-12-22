@@ -1,0 +1,62 @@
+# A 64-bit Arm guest
+
+`crates/dragoon-arm64` decodes AArch64 code as the Cortex-A57 runs it, version 8.0 of the architecture. That is the
+processor of the Switch. It is the first guest with 64-bit registers, 64-bit addresses and vectors, and it comes with an
+interpreter that shares nothing with the decoder.
+
+## What the IR lacked
+
+| AArch64 | Now |
+| --- | --- |
+| 32 registers of 128 bits | [Vectors](ir.md#vectors): one type of 128 bits. Every operation says what its lanes are |
+| Another rule for which NaN a result is | The guest chooses between [two rules](ir.md#floating-point) |
+| 64-bit addresses, which are the host's own | [Flat memory](ir.md#flat-memory) without a base |
+| Barriers | [Fences](ir.md#fences) |
+
+Everything else was there: exchanges for the exclusives, regions, returns, polls, assumptions. The other two guests did
+not have to change.
+
+## Flags
+
+Almost every AArch64 compare is followed by one branch that uses it. So the decoder writes no flags. It remembers what was
+compared, and a branch, selection or addition with carry makes the condition it needs from that.
+
+The flags are only written where somebody may read them later. The decoder looks up to 32 instructions ahead to find out.
+**They count as lost at calls and returns,** which is what the calling convention says and all compilers rely on. Code
+written by hand may not. `exact` turns this off, and then the flags are right wherever a region ends.
+
+## What is left to the emulator
+
+Everything that the decoder does not know ends the region, and the emulator runs that one instruction, for example with
+`dragoon_arm64::step`:
+
+- System calls, breakpoints, instructions for the caches, and the clock.
+- Moves of the flags from and to a register, and exclusive pairs.
+- Saturating multiplications and absolute values, shifts of vectors by a vector, and multiplication of polynomials. The
+  interpreter has these.
+- AES, SHA, `fcvtxn`, `frecpx`, `urecpe` and `ursqrte`. The interpreter does not have these either.
+
+Three more things are simpler than the hardware. Rounding is always to nearest, exceptions do not show up in FPSR, and an
+exclusive store succeeds if memory still has the value that the load found, even if it changed in between.
+
+## How it was tested
+
+- **The interpreter against another emulator.** [Unicorn](https://www.unicorn-engine.org) ran 400,000 random instructions
+  with random and unusual numbers on its Cortex-A57, and every register, flag and byte of memory was the same.
+  `tools/arm64/judge.py` does that. This matters because an interpreter that was only read from the manual, by the author
+  of the decoder, can be wrong in the same way.
+- **Random programs** run in the evaluator, compiled and in the interpreter: 20,000 in every test run, and 12 million
+  once. They call, return, loop, jump to computed addresses, and are stopped at any point.
+- **Numbers from elsewhere** for what the decoder and the interpreter share: checksums, half precision and estimates.
+- **33 deliberate bugs,** which the tests all find.
+
+What they found, besides plain mistakes:
+
+- **`ret x22` in a function that was compiled into its caller** went back to the caller. Only a return through `x30` does.
+  Random programs did not find that until they jumped to addresses on purpose.
+- **A multiply-add with two NaN factors** gave the sign of the wrong one.
+
+## Limits
+
+- **No game yet,** and no measurements.
+- **Memory order between threads** is only right on a host that keeps the order of stores and of loads, such as x86-64.

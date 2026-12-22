@@ -1,0 +1,20 @@
+[package]
+name = "dragoon-arm64"
+description = "Decodes 64-bit Arm code to Dragoon IR, and interprets it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dragoon-ir = { path = "../dragoon-ir" }
+
+[dev-dependencies]
+dragoon-engine = { path = "../dragoon-engine" }
+dragoon-runtime = { path = "../dragoon-runtime" }
+dragoon-testing = { path = "../dragoon-testing" }
+dragoon-x64 = { path = "../dragoon-x64" }
+libc = "0.2"
+
+[lints]
+workspace = true
