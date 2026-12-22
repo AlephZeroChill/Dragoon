@@ -82,6 +82,8 @@ s1: pc=0x80001008, cycles+1, r4=v7, others=clean
 - **An entry's block reads its registers from the guest state,** so other blocks must `sync` before they go there.
 - **`shape.rs` chooses the entries:** the code after a call or after an instruction that the emulator runs, loops, and
   blocks where paths join. A real game showed that they are [necessary](registers.md#several-entries).
+- **If a function is too large, a region has the part right behind its entry,** with both sides of the branches there. That
+  keeps regions of one function from having the same code ([why](registers.md#how-large-should-regions-be)).
 - **`Function::code` lists the region's guest instructions,** without delay slots, so an emulator knows which code is compiled already.
 
 ### An exchange and a computing helper

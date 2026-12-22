@@ -566,6 +566,8 @@ BUGS = [
     ("x64: writing a condition loses the way to the next region", "x64/emit", "a.fload(false, FTEMP, slot(from));\n                    a.v_imm(v::EXTRACT[0], FTEMP, 0, Rm::M(to), 0);", "a.load(false, TEMP, slot(from));\n                    a.store(1, to, TEMP);"),
     ("engine: code belongs to the region before it, among others", "engine/regions", "(code - start < bytes).then_some(pc)", "{ let _ = (start, bytes); Some(pc) }"),
     ("engine: code belongs to the first region, among others", "engine/regions", "self.code.range(..=code).next_back()?", "self.code.range(..=code).next()?"),
+    ("region: one side of each branch in a large function", "ir/shape", "Reverse((o.site(at).wrapping_sub(entry.pc), at))", "Reverse((u64::MAX - ((o.inside.len() as u64) << 40) - at.pc, at))"),
+    ("region: a function in its caller comes after all else", "ir/shape", "|i| self.calls[i as usize].site)", "|_| at.pc)"),
     ("merged checks longer than memory", "ir/checks", "span.min(s.piece().unwrap() as i64)", "span"),
 ]
 
@@ -583,6 +585,8 @@ def attempt(copy, bug):
         crates += ["mips", "ppc"]
     test = {"engine": "engine", "capi": "header"}.get(crate, "random")
     cargo = ["cargo", "test", "-q", "-j2", "--offline", *(f"-pdragoon-{c}" for c in crates), "--test", test]
+    if file == "shape":
+        cargo += ["--lib"]
     if "ir" in crates:
         cargo += ["--test", "checks", "--test", "rules"]
     if "x64" in crates:

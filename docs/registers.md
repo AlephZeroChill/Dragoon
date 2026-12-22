@@ -52,6 +52,20 @@ Smash Remix, warm, by the most guest instructions a region may have:
 A low limit cuts functions into pieces that overlap, so it compiles more code than no limit at all. 1,024 instructions fit
 nearly every function, and keep one region from taking many milliseconds to compile.
 
+**A piece of a larger function is the code right behind its start,** with both sides of every branch. Regions used to follow
+one side of each branch until they were full. Every other side then became a region too, with mostly the same thousand
+instructions. Small games have few functions that large. Super Smash Bros. Ultimate has some with tens of thousands of
+instructions and a branch every nine. From the start of the game to the end of one fight:
+
+| | One side first | In order |
+| --- | --- | --- |
+| Instructions compiled | 53.7 million | 21.3 million |
+| Machine code | 976 MB | 294 MB |
+| Time spent compiling, all threads | 72 s | 38 s |
+
+That is one run of each. For functions below the limit nothing changes: the programs of the benchmark take the same time.
+LLVM's library, compiled whole, has few functions that large, and gets 3.5% more instructions and 5% more compile time.
+
 ## Calls
 
 A function of at most 32 instructions is compiled into its callers, up to four deep. That makes game code 3 to 6% faster

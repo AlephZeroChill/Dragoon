@@ -83,10 +83,10 @@ drops it and compiles it again. If that happens four times at one instruction, t
 
 | Threads | Time | Regions | Machine code | Tables | Longest region |
 |---|---|---|---|---|---|
-| 12 | 2.4-2.5 s | 86,200 | 194 MB | 106 MB | 6 ms |
-| 1 | 21 s | 85,477 | | | 5 ms |
+| 12 | 2.6-2.7 s | 87,400 | 202 MB | 108 MB | 10-29 ms |
+| 1 | 24-25 s | 86,738 | 201 MB | 108 MB | 5 ms |
 
-The process had 955 MB at the end, 140 of it the library. What the engine keeps about regions, entries and jumps takes more
+The process had 970 MB at the end, 140 of it the library. What the engine keeps about regions, entries and jumps takes more
 than the code itself. That has not been worked on.
 
 ## Looking at the code

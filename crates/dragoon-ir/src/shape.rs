@@ -2,7 +2,8 @@
 
 use crate::hash::{Map, Set};
 use crate::{Builder, ir::Block};
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap};
 
 /// How a decoder chooses a region.
 #[derive(Clone, Copy, Debug)]
@@ -84,6 +85,8 @@ pub struct Next {
 struct Call {
     entry: u64,
     back: Place,
+    /// Where the region's own code calls it, or the function that it is in.
+    site: u64,
     depth: usize,
     /// Whether something in it writes the return address, or the call's delay slot does.
     relinked: bool,
@@ -133,9 +136,13 @@ impl Outline {
             loops: vec![],
         };
         let several = shape.entries && shape.follow && shape.live != Live::Everywhere;
-        let (mut heads, mut ways, mut plain, mut todo) = (BTreeSet::new(), vec![], vec![], vec![entry]);
+        let (mut heads, mut ways, mut plain) = (BTreeSet::new(), vec![], vec![]);
         let mut small = Map::default();
-        while let Some(at) = todo.pop() {
+        // The nearest code behind the entry comes first. So a piece of a large function has both sides of its branches. If it
+        // had one side of many, each other side would become a region with mostly the same code.
+        let mut todo = BinaryHeap::from([Reverse((0, entry))]);
+        while let Some(Reverse((_, at))) = todo.pop() {
+            let from_entry = |o: &Self, at: Place| Reverse((o.site(at).wrapping_sub(entry.pc), at));
             if o.inside.len() >= shape.size || o.inside.contains(&at) {
                 continue;
             }
@@ -148,7 +155,7 @@ impl Outline {
                     heads.insert(there(to));
                 }
                 plain.push(Way { to: there(to), from: at, last: at.pc });
-                todo.push(there(to));
+                todo.push(from_entry(&o, there(to)));
             }
             let mut to: Vec<Place> = n.jumps.into_iter().flatten().map(there).collect();
             if let Some(call) = at.copy.checked_sub(1).map(|i| &mut o.calls[i as usize]) {
@@ -161,7 +168,8 @@ impl Outline {
             if let (Some(entry), Some(back)) = (n.call, n.back) {
                 if o.inlines(at, entry) && *small.entry(entry).or_insert_with(|| is_small(shape.inline, entry, next)) {
                     let depth = o.depth(at) + 1;
-                    o.calls.push(Call { entry, back: there(back), depth, relinked: n.relinks });
+                    let site = o.site(at);
+                    o.calls.push(Call { entry, back: there(back), site, depth, relinked: n.relinks });
                     let copy = o.calls.len() as u32;
                     o.copies.insert(at, copy);
                     to.push(Place { copy, pc: entry });
@@ -180,14 +188,14 @@ impl Outline {
                 if next(back.pc).is_some() {
                     o.add_entry(back.pc);
                     heads.insert(back);
-                    todo.push(back);
+                    todo.push(from_entry(&o, back));
                 }
             }
             for to in to {
                 heads.insert(to);
                 ways.push(Way { to, from: at, last: n.slot.unwrap_or(at.pc) });
                 if shape.follow {
-                    todo.push(to);
+                    todo.push(from_entry(&o, to));
                 }
             }
         }
@@ -224,6 +232,11 @@ impl Outline {
         if self.entries.len() < ENTRIES && !self.entries.contains(&pc) {
             self.entries.push(pc);
         }
+    }
+
+    /// Where in the region's own code this is: for a function in its caller, the call.
+    fn site(&self, at: Place) -> u64 {
+        at.copy.checked_sub(1).map_or(at.pc, |i| self.calls[i as usize].site)
     }
 
     fn depth(&self, at: Place) -> usize {
@@ -403,7 +416,7 @@ fn is_small(most: usize, entry: u64, next: &dyn Fn(u64) -> Option<Next>) -> bool
 
 fn innermost(mut all: Vec<(u32, u64, u64)>) -> Vec<(u32, u64, u64)> {
     // By start, the longest first. A loop is an innermost one if the next with another start is not inside it.
-    all.sort_unstable_by_key(|l| (l.0, l.1, std::cmp::Reverse(l.2)));
+    all.sort_unstable_by_key(|l| (l.0, l.1, Reverse(l.2)));
     all.dedup_by_key(|l| (l.0, l.1));
     let mut loops: Vec<(u32, u64, u64)> = vec![];
     for l in all.into_iter().rev() {
@@ -419,4 +432,65 @@ fn only_innermost_loops_count() {
     let back = [(10, 90), (20, 30), (20, 40), (50, 60), (55, 70), (80, 80)];
     let loops = innermost(back.iter().map(|&(from, to)| (0, from, to)).chain([(1, 0, 99)]).collect());
     assert_eq!(loops, [(1, 0, 99), (0, 80, 80), (0, 55, 70), (0, 50, 60), (0, 20, 40)]);
+}
+
+/// A game has functions of tens of thousands of instructions, with a branch every few of them. However they are cut into
+/// regions, the time to compile all of them must grow in step with their size.
+#[test]
+fn large_functions_are_not_compiled_again_and_again() {
+    const SIZE: u64 = 20_000;
+    // Every eight instructions: if the third one jumps, the seventh and eighth run, otherwise the fourth to sixth.
+    let code = |pc: u64| match (pc / 4 % 8, pc / 4) {
+        (_, SIZE..) => Next { returns: true, ..Next::default() },
+        (2, _) => Next { jumps: [Some(pc + 4), Some(pc + 16)], ..Next::default() },
+        (5, _) => Next { jumps: [Some(pc + 12), None], ..Next::default() },
+        _ => Next { plain: Some(pc + 4), ..Next::default() },
+    };
+    for jumps_first in [false, true] {
+        // Like an engine: a region ends where another one starts, and there is one wherever another one goes. The guest gets
+        // to them in order.
+        let (mut known, mut todo, mut compiled) = (Set::default(), BTreeSet::from([0]), 0);
+        while let Some(pc) = todo.pop_first() {
+            if known.contains(&pc) {
+                continue;
+            }
+            let next = |at: u64| {
+                let mut n = code(at);
+                if jumps_first {
+                    n.jumps.reverse();
+                }
+                (at == pc || !known.contains(&at)).then_some(n)
+            };
+            let o = Outline::new(Shape::BEST, pc, &next);
+            compiled += o.inside.len() as u64;
+            assert!(o.inside.len() <= Shape::BEST.size);
+            for at in o.instructions().filter_map(|at| next(at.pc)) {
+                todo.extend(
+                    at.plain
+                        .into_iter()
+                        .chain(at.jumps.into_iter().flatten())
+                        .filter(|&pc| !o.contains(Place { copy: 0, pc })),
+                );
+            }
+            known.extend(o.entries);
+        }
+        assert!((SIZE..SIZE * 5 / 4).contains(&compiled), "{compiled} instructions compiled for {SIZE}");
+    }
+}
+
+#[test]
+fn a_function_in_its_caller_is_whole() {
+    // Endless code that may call a small function each 100 instructions. That one is in front of it.
+    let code = |pc: u64| match pc {
+        0..12 => Next { plain: Some(pc + 4), ..Next::default() },
+        12 => Next { returns: true, ..Next::default() },
+        _ if pc.is_multiple_of(400) => Next { call: Some(0), back: Some(pc + 4), relinks: true, ..Next::default() },
+        _ if pc % 400 == 396 => Next { jumps: [Some(pc + 4), Some(pc + 8)], ..Next::default() },
+        _ => Next { plain: Some(pc + 4), ..Next::default() },
+    };
+    let o = Outline::new(Shape::BEST, 4000, &|pc| Some(code(pc)));
+    assert_eq!(o.inside.len(), 1024);
+    for copy in 1..=9 {
+        assert!((0..4).all(|i| o.contains(Place { copy, pc: i * 4 })), "call {copy}");
+    }
 }
