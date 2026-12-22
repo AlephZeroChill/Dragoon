@@ -6,6 +6,7 @@
 
 use crate::guest::{Guest, HelperId, Reg};
 use crate::ir::*;
+use crate::sem;
 
 /// Rounds of redundant-parameter removal. Two settle almost every region; stopping early only leaves extra parameters.
 const PARAM_ROUNDS: usize = 8;
@@ -199,22 +200,32 @@ impl<'g> Builder<'g> {
         if let (Cmp::Eq | Cmp::Ne, Op::Cast(Cast::ZExt, c), Op::Const(0)) = (op, self.f.inst(a).op, self.f.inst(b).op)
             && self.ty(c) == Type::I1
         {
-            return match (op, self.f.inst(c).op) {
-                (Cmp::Ne, _) => c,
-                (_, Op::Cmp(Cmp::Eq, x, y)) => self.cmp(Cmp::Ne, x, y),
-                (_, Op::Cmp(Cmp::Ne, x, y)) => self.cmp(Cmp::Eq, x, y),
-                (_, Op::Cmp(Cmp::SLt, x, y)) => self.cmp(Cmp::SLe, y, x),
-                (_, Op::Cmp(Cmp::SLe, x, y)) => self.cmp(Cmp::SLt, y, x),
-                (_, Op::Cmp(Cmp::ULt, x, y)) => self.cmp(Cmp::ULe, y, x),
-                (_, Op::Cmp(Cmp::ULe, x, y)) => self.cmp(Cmp::ULt, y, x),
-                // Not less is not the same as greater or equal if a number is NaN.
-                _ => {
-                    let no = self.iconst(Type::I1, 0);
-                    self.push(Op::Cmp(Cmp::Eq, c, no), Some(Type::I1))
-                }
-            };
+            return if op == Cmp::Ne { c } else { self.opposite(c) };
         }
         self.push(Op::Cmp(op, a, b), Some(Type::I1))
+    }
+
+    /// The opposite of a condition.
+    pub fn opposite(&mut self, c: Value) -> Value {
+        match self.f.inst(c).op {
+            Op::Cmp(Cmp::Eq, x, y) => self.cmp(Cmp::Ne, x, y),
+            Op::Cmp(Cmp::Ne, x, y) => self.cmp(Cmp::Eq, x, y),
+            Op::Cmp(Cmp::SLt, x, y) => self.cmp(Cmp::SLe, y, x),
+            Op::Cmp(Cmp::SLe, x, y) => self.cmp(Cmp::SLt, y, x),
+            Op::Cmp(Cmp::ULt, x, y) => self.cmp(Cmp::ULe, y, x),
+            Op::Cmp(Cmp::ULe, x, y) => self.cmp(Cmp::ULt, y, x),
+            // Not less is not the same as greater or equal if a number is NaN.
+            _ => {
+                let no = self.iconst(Type::I1, 0);
+                self.push(Op::Cmp(Cmp::Eq, c, no), Some(Type::I1))
+            }
+        }
+    }
+
+    /// `a * b + c`, or `a * b - c` if `sub`, rounded once.
+    pub fn fma(&mut self, sub: bool, a: Value, b: Value, c: Value) -> Value {
+        let ty = self.ty(a);
+        self.push(Op::Fma { sub, a, b, c }, Some(ty))
     }
 
     /// `a` if `cond`, else `b`.
@@ -226,13 +237,13 @@ impl<'g> Builder<'g> {
     /// Reads guest memory. The exit is the state as it is now, before the guest instruction has any effect.
     pub fn load(&mut self, acc: Access, ty: Type, base: Value, offset: i32) -> Value {
         let exit = self.exit();
-        self.push(Op::Load { acc, base, offset, exit }, Some(ty))
+        self.push(Op::Load { acc, base, offset, known: Known::Nothing, exit }, Some(ty))
     }
 
     /// Writes guest memory. The exit is the state as it is now, before the guest instruction has any effect.
     pub fn store(&mut self, acc: Access, base: Value, offset: i32, value: Value) {
         let exit = self.exit();
-        self.push(Op::Store { acc, base, offset, value, exit }, None);
+        self.push(Op::Store { acc, base, offset, value, known: Known::Nothing, exit }, None);
     }
 
     /// Leaves the region here unless `cond` holds.
@@ -304,6 +315,7 @@ impl<'g> Builder<'g> {
 
     fn push(&mut self, op: Op, ty: Option<Type>) -> Value {
         assert!(self.blocks[self.cur].term.is_none(), "block {} already ended", self.cur);
+        let op = sem::fold(&self.f, op, ty).map_or(op, Op::Const);
         let v = self.make(op, ty);
         self.blocks[self.cur].insts.push(v);
         v

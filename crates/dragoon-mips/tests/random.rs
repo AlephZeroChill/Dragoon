@@ -5,28 +5,20 @@
 mod r4300;
 
 use dragoon_cranelift::Tuning;
-use dragoon_mips::Shape;
+use dragoon_ir::{Live, Shape};
 use dragoon_runtime::NO_NEXT;
+use dragoon_testing::{How, Mode, Rng};
 use r4300::*;
 
 const CODE: u64 = 0x1000;
 
-struct Rng(u64);
+trait Random {
+    fn reg(&mut self) -> u32;
+    fn target(&mut self) -> u32;
+    fn value(&mut self) -> u64;
+}
 
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ z >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ z >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ z >> 31
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-    fn pick(&mut self, from: &[u32]) -> u32 {
-        from[self.below(from.len() as u64) as usize]
-    }
+impl Random for Rng {
     /// Mostly the first registers, so that instructions depend on each other. 8 to 11 and 30 hold addresses, 24 and 25
     /// modes: only read.
     fn reg(&mut self) -> u32 {
@@ -50,10 +42,10 @@ impl Rng {
         match self.below(6) {
             0 => self.below(9).wrapping_sub(4),
             1 => u64::MAX,
-            2 => self.next() as i32 as u64,
+            2 => self.any() as i32 as u64,
             3 => (i32::MIN as u64).wrapping_sub(self.below(2)),
             4 => (i64::MIN as u64).wrapping_sub(self.below(2)),
-            _ => self.next(),
+            _ => self.any(),
         }
     }
 }
@@ -62,7 +54,7 @@ impl Rng {
 fn float(rng: &mut Rng) -> u64 {
     let small = |rng: &mut Rng| (rng.below(4000) as f32 - 2000.0) / [1.0, 2.0, 16.0, 100.0][rng.below(4) as usize];
     match rng.below(8) {
-        0 => rng.next(),
+        0 => rng.any(),
         1 => rng.pick(&[0x7fc0_0001, 0x7f80_0001, 0xff80_0000, 0x7f80_0000, 0x8000_0000]).into(),
         2 | 3 => f64::from(small(rng)).to_bits(),
         _ => u64::from(small(rng).to_bits()) << 32 | u64::from(small(rng).to_bits()),
@@ -159,14 +151,14 @@ fn program(rng: &mut Rng) -> Vec<u32> {
 
 fn programs(how: How, seeds: std::ops::Range<u64>) {
     let (mut start, mut want, mut got) = (Emu::new(), Emu::new(), Emu::new());
-    let (mut entered, mut stepped) = (0, 0);
+    let (mut entered, mut stepped, mut failed) = (0, 0, 0);
     for seed in seeds {
         let mut rng = Rng(seed);
         let code = program(&mut rng);
         let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_be_bytes()).collect();
         let all = CODE..CODE + bytes.len() as u64;
         start.put(CODE, &bytes);
-        let data: Vec<u8> = (0..0x4000).map(|_| rng.next() as u8).collect();
+        let data: Vec<u8> = (0..0x4000).map(|_| rng.any() as u8).collect();
         start.put(0x4000, &data);
         start.s.regs = std::array::from_fn(|_| rng.value());
         start.s.regs[0] = 0;
@@ -182,17 +174,21 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
         (start.s.pc, start.s.next, start.s.cycles, start.s.odd) = (KSEG0 + CODE, NO_NEXT, 0, 0);
         start.s.protect[5] = rng.below(2) as u8;
         let some = 1 + rng.below(12) as usize;
-        for (size, follow, sync, linked) in [
-            (1, true, false, false),
-            (some, true, false, false),
-            (some, true, true, true),
-            (99, false, false, true),
-            (99, true, false, true),
-            (99, true, true, false),
+        for (size, follow, live, merge, linked) in [
+            (1, true, Live::Everywhere, false, false),
+            (some, true, Live::Everywhere, true, false),
+            (some, true, Live::Nowhere, false, true),
+            (some, true, Live::Loops, true, true),
+            (99, false, Live::Nowhere, true, true),
+            (99, true, Live::Everywhere, true, true),
+            (99, true, Live::Nowhere, true, false),
+            (99, true, Live::Loops, false, true),
         ] {
             want.restore(&start, 0..8);
             got.restore(&start, 0..8);
-            let mut jit = Jit::new(Shape { size, follow, sync }, how, linked, KSEG0 + all.start..KSEG0 + all.end);
+            let code = KSEG0 + all.start..KSEG0 + all.end;
+            let mode = Mode { shape: Shape { size, follow, live }, merge, linked, how };
+            let mut jit = Jit::new(mode, code, seed % 2 == 1);
             let mut rng = Rng(seed ^ 77);
             for stop in 0..10 {
                 let deadline = want.s.cycles + rng.below(200);
@@ -208,14 +204,17 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
                 got.compare(
                     &want,
                     &format_args!(
-                        "seed {seed}, stop {stop}, size {size}, follow {follow}, sync {sync}, linked {linked}"
+                        "seed {seed}, stop {stop}, size {size}, follow {follow}, live {live:?}, merge {merge}, \
+                         linked {linked}"
                     ),
                 );
             }
-            (entered, stepped) = (entered + jit.entered, stepped + jit.stepped);
+            let t = &jit.totals;
+            (entered, stepped, failed) = (entered + t.entered, stepped + t.stepped, failed + t.failed);
         }
     }
-    println!("{entered} regions entered, {stepped} instructions interpreted");
+    println!("{entered} regions entered, {stepped} instructions interpreted, {failed} merged checks failed");
+    assert!(failed > 100);
 }
 
 #[test]

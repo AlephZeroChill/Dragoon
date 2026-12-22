@@ -1,0 +1,439 @@
+//! Instruction words to instructions, with similar ones brought together.
+
+use crate::{CTR, LR};
+use dragoon_ir::ir::{Bin, Un};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Operand {
+    Reg(u8),
+    Imm(u32),
+}
+use Operand::*;
+
+/// What a sum starts with.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Carry {
+    Zero,
+    One,
+    /// The carry bit.
+    Flag,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum FloatOp {
+    /// `a op b`, or `a * c`.
+    Bin(Bin),
+    /// `a * c + b`, or minus it, maybe negated.
+    Fused {
+        sub: bool,
+        negate: bool,
+    },
+    /// The rest have one operand, `b`, except for the selection.
+    Round,
+    ToInt {
+        nearest: bool,
+    },
+    Move,
+    Neg,
+    Abs,
+    NegAbs,
+    /// `c` if `a` is at least 0, else `b`.
+    Select,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Width {
+    Single,
+    Double,
+    /// The lower half as it is.
+    Word,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum To {
+    Pc(u32),
+    Link,
+    Count,
+}
+
+/// `record` means that field 0 of the condition register says how the result compares with 0.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Insn {
+    /// Left to the emulator.
+    Unknown,
+    /// Only matters to caches or other processors.
+    Nop,
+    /// `d = a + y + carry`, with all bits of `a` inverted first if `invert`. `out`: sets the carry bit.
+    Sum {
+        d: u8,
+        a: Operand,
+        invert: bool,
+        y: Operand,
+        carry: Carry,
+        out: bool,
+        record: bool,
+    },
+    Mul {
+        d: u8,
+        a: u8,
+        y: Operand,
+        op: Bin,
+        record: bool,
+    },
+    Div {
+        d: u8,
+        a: u8,
+        b: u8,
+        signed: bool,
+        record: bool,
+    },
+    /// `a = s op y`, with `y` inverted first or the result afterwards.
+    Logic {
+        a: u8,
+        s: u8,
+        y: Operand,
+        op: Bin,
+        not_y: bool,
+        not: bool,
+        record: bool,
+    },
+    /// Amounts of 32 and more shift everything out. To the right with a sign, it sets the carry bit.
+    Shift {
+        a: u8,
+        s: u8,
+        y: Operand,
+        op: Bin,
+        record: bool,
+    },
+    /// To the left, then only the bits in the mask. The others are 0, or stay if `insert`.
+    Rotate {
+        a: u8,
+        s: u8,
+        by: Operand,
+        mask: u32,
+        insert: bool,
+        record: bool,
+    },
+    Unary {
+        a: u8,
+        s: u8,
+        op: Un,
+        record: bool,
+    },
+    Compare {
+        field: u8,
+        a: u8,
+        y: Operand,
+        signed: bool,
+    },
+    /// Bits of the condition register.
+    CrLogic {
+        d: u8,
+        a: u8,
+        b: u8,
+        op: Bin,
+        not_b: bool,
+        not: bool,
+    },
+    CrMove {
+        d: u8,
+        s: u8,
+    },
+    FromCr {
+        d: u8,
+    },
+    ToCr {
+        s: u8,
+        fields: u8,
+    },
+    /// `special` is the register's index in the guest.
+    FromSpecial {
+        d: u8,
+        special: u16,
+    },
+    ToSpecial {
+        s: u8,
+        special: u16,
+    },
+    /// Memory accesses are at `a + y`. `update`: that is `a` afterwards.
+    Load {
+        d: u8,
+        a: Operand,
+        y: Operand,
+        bytes: u8,
+        signed: bool,
+        big: bool,
+        update: bool,
+    },
+    Store {
+        s: u8,
+        a: Operand,
+        y: Operand,
+        bytes: u8,
+        big: bool,
+        update: bool,
+    },
+    /// All registers from this one on.
+    LoadAll {
+        d: u8,
+        a: Operand,
+        y: Operand,
+    },
+    StoreAll {
+        s: u8,
+        a: Operand,
+        y: Operand,
+    },
+    LoadFloat {
+        d: u8,
+        a: Operand,
+        y: Operand,
+        width: Width,
+        update: bool,
+    },
+    StoreFloat {
+        s: u8,
+        a: Operand,
+        y: Operand,
+        width: Width,
+        update: bool,
+    },
+    /// Clears the 32 bytes that the address is in.
+    Clear {
+        a: Operand,
+        y: Operand,
+    },
+    Float {
+        d: u8,
+        a: u8,
+        b: u8,
+        c: u8,
+        op: FloatOp,
+        single: bool,
+    },
+    FloatCompare {
+        field: u8,
+        a: u8,
+        b: u8,
+    },
+    /// `how` and `bit` are the instruction's BO and BI.
+    Branch {
+        to: To,
+        link: bool,
+        how: u8,
+        bit: u8,
+    },
+}
+
+/// The bits from `first` to `last`, counted from the highest. They may go round.
+fn mask(first: u32, last: u32) -> u32 {
+    let (from, to) = (u32::MAX >> first, u32::MAX << (31 - last));
+    if first <= last { from & to } else { from | to }
+}
+
+/// The instruction `w` at `pc`.
+pub(crate) fn decode(w: u32, pc: u32) -> Insn {
+    use Insn::*;
+    let field = |shift: u32| (w >> shift & 31) as u8;
+    let (d, a, b, c, record) = (field(21), field(16), field(11), field(6), w & 1 != 0);
+    let (signed, unsigned) = (Imm(w as i16 as u32), Imm(w & 0xffff));
+    let high = Imm(w << 16);
+    // Register 0 as a base means the number 0.
+    let base = if a == 0 { Imm(0) } else { Reg(a) };
+    let sum = |a, y| Sum { d, a, invert: false, y, carry: Carry::Zero, out: false, record: false };
+    let logic = |op, y, record| Logic { a, s: d, y, op, not_y: false, not: false, record };
+    let branch = |to| Branch { to, link: w & 1 != 0, how: d, bit: a };
+    let near = |offset: i32| To::Pc(if w & 2 != 0 { offset as u32 } else { pc.wrapping_add(offset as u32) });
+    match w >> 26 {
+        7 => Mul { d, a, y: signed, op: Bin::Mul, record: false },
+        8 => Sum { d, a: Reg(a), invert: true, y: signed, carry: Carry::One, out: true, record: false },
+        // The lowest bit would ask for 64-bit operands.
+        10 | 11 if d & 1 == 0 => {
+            let with_sign = w >> 26 == 11;
+            Compare { field: d >> 2, a, y: if with_sign { signed } else { unsigned }, signed: with_sign }
+        }
+        op @ (12 | 13) => {
+            Sum { d, a: Reg(a), invert: false, y: signed, carry: Carry::Zero, out: true, record: op == 13 }
+        }
+        14 => sum(base, signed),
+        15 => sum(base, high),
+        16 => branch(near(i32::from(w as i16) & !3)),
+        18 => Branch { to: near((w << 6) as i32 >> 6 & !3), link: w & 1 != 0, how: 20, bit: 0 },
+        19 => special(w, branch),
+        20 | 21 => {
+            Rotate { a, s: d, by: Imm(b.into()), mask: mask(c.into(), w >> 1 & 31), insert: w >> 26 == 20, record }
+        }
+        23 => Rotate { a, s: d, by: Reg(b), mask: mask(c.into(), w >> 1 & 31), insert: false, record },
+        24 => logic(Bin::Or, unsigned, false),
+        25 => logic(Bin::Or, high, false),
+        26 => logic(Bin::Xor, unsigned, false),
+        27 => logic(Bin::Xor, high, false),
+        28 => logic(Bin::And, unsigned, true),
+        29 => logic(Bin::And, high, true),
+        31 => registers(w),
+        // Loads and stores: every second one updates its base register.
+        op @ 32..=45 => access(d, a, signed, (op - 32) >> 1, op & 1 != 0),
+        46 if a == 0 || a < d => LoadAll { d, a: base, y: signed },
+        47 => StoreAll { s: d, a: base, y: signed },
+        op @ 48..=55 => float_access(d, a, signed, (op - 48) >> 1, op & 1 != 0),
+        op @ (59 | 63) if !record => arithmetic(w, op == 59),
+        _ => Unknown,
+    }
+}
+
+/// Branches to registers, and the condition register's own arithmetic.
+fn special(w: u32, branch: impl Fn(To) -> Insn) -> Insn {
+    use Insn::*;
+    let field = |shift: u32| (w >> shift & 31) as u8;
+    let (d, a, b) = (field(21), field(16), field(11));
+    let logic = |op, not_b, not| CrLogic { d, a, b, op, not_b, not };
+    match w >> 1 & 0x3ff {
+        0 => CrMove { d: d >> 2, s: a >> 2 },
+        16 => branch(To::Link),
+        33 => logic(Bin::Or, false, true),
+        129 => logic(Bin::And, true, false),
+        150 => Nop,
+        193 => logic(Bin::Xor, false, false),
+        225 => logic(Bin::And, false, true),
+        257 => logic(Bin::And, false, false),
+        289 => logic(Bin::Xor, false, true),
+        417 => logic(Bin::Or, true, false),
+        449 => logic(Bin::Or, false, false),
+        // Counting down the register it goes to is not allowed.
+        528 if d & 4 != 0 => branch(To::Count),
+        _ => Unknown,
+    }
+}
+
+/// Opcode 31. A set overflow bit makes a different number, so those are unknown.
+fn registers(w: u32) -> Insn {
+    use Insn::*;
+    let field = |shift: u32| (w >> shift & 31) as u8;
+    let (d, a, b, record) = (field(21), field(16), field(11), w & 1 != 0);
+    let base = if a == 0 { Imm(0) } else { Reg(a) };
+    let sum = |invert, y, carry, out| Sum { d, a: Reg(a), invert, y, carry, out, record };
+    let mul = |op| Mul { d, a, y: Reg(b), op, record };
+    let logic = |op, not_y, not| Logic { a, s: d, y: Reg(b), op, not_y, not, record };
+    let shift = |op, y| Shift { a, s: d, y, op, record };
+    let unary = |op| Unary { a, s: d, op, record };
+    let compare = |signed| if d & 1 == 0 { Compare { field: d >> 2, a, y: Reg(b), signed } } else { Unknown };
+    let which = match u16::from(a) | u16::from(b) << 5 {
+        8 => Some(LR),
+        9 => Some(CTR),
+        _ => None,
+    };
+    let reversed_load = |bytes| Load { d, a: base, y: Reg(b), bytes, signed: false, big: false, update: false };
+    let reversed_store = |bytes| Store { s: d, a: base, y: Reg(b), bytes, big: false, update: false };
+    let (flag, zero, ones) = (Carry::Flag, Imm(0), Imm(u32::MAX));
+    match w >> 1 & 0x3ff {
+        0 => compare(true),
+        32 => compare(false),
+        266 => sum(false, Reg(b), Carry::Zero, false),
+        10 => sum(false, Reg(b), Carry::Zero, true),
+        138 => sum(false, Reg(b), flag, true),
+        202 => sum(false, zero, flag, true),
+        234 => sum(false, ones, flag, true),
+        40 => sum(true, Reg(b), Carry::One, false),
+        8 => sum(true, Reg(b), Carry::One, true),
+        136 => sum(true, Reg(b), flag, true),
+        200 => sum(true, zero, flag, true),
+        232 => sum(true, ones, flag, true),
+        104 => sum(true, zero, Carry::One, false),
+        235 => mul(Bin::Mul),
+        75 => mul(Bin::MulHiS),
+        11 => mul(Bin::MulHiU),
+        491 => Div { d, a, b, signed: true, record },
+        459 => Div { d, a, b, signed: false, record },
+        28 => logic(Bin::And, false, false),
+        60 => logic(Bin::And, true, false),
+        476 => logic(Bin::And, false, true),
+        444 => logic(Bin::Or, false, false),
+        412 => logic(Bin::Or, true, false),
+        124 => logic(Bin::Or, false, true),
+        316 => logic(Bin::Xor, false, false),
+        284 => logic(Bin::Xor, false, true),
+        24 => shift(Bin::Shl, Reg(b)),
+        536 => shift(Bin::ShrU, Reg(b)),
+        792 => shift(Bin::ShrS, Reg(b)),
+        824 => shift(Bin::ShrS, Imm(b.into())),
+        26 => unary(Un::Clz),
+        922 => unary(Un::SExt16),
+        954 => unary(Un::SExt8),
+        19 => FromCr { d },
+        144 => ToCr { s: d, fields: (w >> 12) as u8 },
+        339 => which.map_or(Unknown, |special| FromSpecial { d, special }),
+        467 => which.map_or(Unknown, |special| ToSpecial { s: d, special }),
+        // dcbst, dcbf, dcbtst, dcbt, dcbi, sync, eieio, icbi. Changed code is noticed when it is stored.
+        54 | 86 | 246 | 278 | 470 | 598 | 854 | 982 => Nop,
+        1014 => Clear { a: base, y: Reg(b) },
+        // The same as the instructions with an offset, in the same order.
+        x @ (23 | 55 | 87 | 119 | 151 | 183 | 215 | 247 | 279 | 311 | 343 | 375 | 407 | 439) => {
+            access(d, a, Reg(b), x >> 6, x & 32 != 0)
+        }
+        x @ (535 | 567 | 599 | 631 | 663 | 695 | 727 | 759) => float_access(d, a, Reg(b), (x - 512) >> 6, x & 32 != 0),
+        983 => StoreFloat { s: d, a: base, y: Reg(b), width: Width::Word, update: false },
+        534 => reversed_load(4),
+        790 => reversed_load(2),
+        662 => reversed_store(4),
+        918 => reversed_store(2),
+        _ => Unknown,
+    }
+}
+
+/// A load or store, by the order in which the opcodes have them.
+fn access(d: u8, a: u8, y: Operand, which: u32, update: bool) -> Insn {
+    let base = if a == 0 { Imm(0) } else { Reg(a) };
+    let load = |bytes, signed| Insn::Load { d, a: base, y, bytes, signed, big: true, update };
+    let store = |bytes| Insn::Store { s: d, a: base, y, bytes, big: true, update };
+    match which {
+        _ if update && a == 0 => Insn::Unknown,
+        // Both results would go to the same register.
+        0 | 1 | 4 | 5 if update && a == d => Insn::Unknown,
+        0 => load(4, false),
+        1 => load(1, false),
+        2 => store(4),
+        3 => store(1),
+        4 => load(2, false),
+        5 => load(2, true),
+        _ => store(2),
+    }
+}
+
+/// The same for floating-point registers.
+fn float_access(d: u8, a: u8, y: Operand, which: u32, update: bool) -> Insn {
+    let base = if a == 0 { Imm(0) } else { Reg(a) };
+    let width = if which & 1 == 0 { Width::Single } else { Width::Double };
+    match which {
+        _ if update && a == 0 => Insn::Unknown,
+        0 | 1 => Insn::LoadFloat { d, a: base, y, width, update },
+        _ => Insn::StoreFloat { s: d, a: base, y, width, update },
+    }
+}
+
+fn arithmetic(w: u32, single: bool) -> Insn {
+    let field = |shift: u32| (w >> shift & 31) as u8;
+    let (d, a, b, c) = (field(21), field(16), field(11), field(6));
+    let float = |op| Insn::Float { d, a, b, c, op, single };
+    let fused = |sub, negate| float(FloatOp::Fused { sub, negate });
+    match (w >> 1 & 31, w >> 1 & 0x3ff) {
+        (18, _) => float(FloatOp::Bin(Bin::FDiv)),
+        (20, _) => float(FloatOp::Bin(Bin::FSub)),
+        (21, _) => float(FloatOp::Bin(Bin::FAdd)),
+        (25, _) => float(FloatOp::Bin(Bin::FMul)),
+        (28, _) => fused(true, false),
+        (29, _) => fused(false, false),
+        (30, _) => fused(true, true),
+        (31, _) => fused(false, true),
+        _ if single => Insn::Unknown,
+        (23, _) => float(FloatOp::Select),
+        (_, 0 | 32) => Insn::FloatCompare { field: d >> 2, a, b },
+        (_, 12) => Insn::Float { d, a, b, c, op: FloatOp::Round, single: true },
+        (_, 14) => float(FloatOp::ToInt { nearest: true }),
+        (_, 15) => float(FloatOp::ToInt { nearest: false }),
+        (_, 40) => float(FloatOp::Neg),
+        (_, 72) => float(FloatOp::Move),
+        (_, 136) => float(FloatOp::NegAbs),
+        (_, 264) => float(FloatOp::Abs),
+        _ => Insn::Unknown,
+    }
+}

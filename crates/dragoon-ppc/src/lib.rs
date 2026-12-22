@@ -1,0 +1,97 @@
+//! Step 6's first decoder: 32-bit PowerPC code, as Gekko, Broadway and Espresso run it, to Dragoon IR.
+//!
+//! It knows integer code, branches, and ordinary floating point. Everything else, paired singles included, ends a region
+//! with [`INTERPRET`]: the emulator runs one instruction itself and carries on.
+//!
+//! It is simpler than the hardware in these ways, which an emulator's interpreter has to copy:
+//! - XER's summary overflow bit is taken to be 0. Instructions that may set it are left to the emulator.
+//! - Rounding is always to nearest, very small numbers stay as they are, and FPSCR is not kept.
+//! - Single-precision arithmetic rounds a double-precision result. For a fused multiply-add that is not always the same.
+//! - A NaN follows the IR's rule, and one that a single load or store converts becomes quiet.
+//!
+//! An instruction that accesses memory several times starts again from the beginning if one of its accesses leaves the
+//! region. Stores to plain memory then happen twice, with the same values.
+
+mod decode;
+mod lift;
+
+use dragoon_ir::Guest;
+use dragoon_ir::guest::*;
+use dragoon_ir::ir::Type;
+pub use lift::lift;
+
+/// The reason in `Leave::Stop` when the emulator must run the next instruction.
+pub const INTERPRET: u32 = 0;
+/// The key of the assumption that floating-point instructions work, which MSR.FP says. Its value is 1.
+pub const FLOATS: u64 = 0;
+
+/// Index of the first half of floating-point register 0. The general-purpose registers are 0 to 31.
+pub const PS0: u16 = 32;
+/// Index of the second half of floating-point register 0. Single-precision results go to both halves.
+pub const PS1: u16 = 64;
+/// Index of the condition register's field 0. See [`field`].
+pub const CR: u16 = 96;
+/// Index of the link register.
+pub const LR: u16 = 104;
+/// Index of the count register.
+pub const CTR: u16 = 105;
+/// Index of XER's carry bit, 0 or 1.
+pub const CA: u16 = 106;
+/// The memory space.
+pub const MEMORY: SpaceId = SpaceId(0);
+
+/// Where the emulator's state structure has what the guest needs, as byte offsets.
+#[derive(Clone, Copy, Debug)]
+pub struct Offsets {
+    /// 32 general-purpose registers of 32 bits.
+    pub gpr: u32,
+    /// 32 floating-point registers of two doubles.
+    pub fpr: u32,
+    /// The condition register's 8 fields, 64 bits each.
+    pub cr: u32,
+    /// The link register, 32 bits.
+    pub lr: u32,
+    /// The count register, 32 bits.
+    pub ctr: u32,
+    /// XER's carry bit, 32 bits.
+    pub ca: u32,
+}
+
+/// The guest, for a state structure with these offsets and this memory. Its addresses must have 32 bits.
+pub fn guest(at: Offsets, memory: Space) -> Guest {
+    assert_eq!(memory.addr, Type::I32);
+    let reg = |i: u32| match i as u16 {
+        LR => ("lr".into(), Type::I32, at.lr),
+        CTR => ("ctr".into(), Type::I32, at.ctr),
+        CA => ("ca".into(), Type::I32, at.ca),
+        CR.. => (format!("cr{}", i - 96), Type::I64, at.cr + (i - 96) * 8),
+        PS1.. => (format!("f{}b", i - 64), Type::I64, at.fpr + (i - 64) * 16 + 8),
+        PS0.. => (format!("f{}", i - 32), Type::I64, at.fpr + (i - 32) * 16),
+        _ => (format!("r{i}"), Type::I32, at.gpr + i * 4),
+    };
+    Guest {
+        regs: (0..107).map(reg).map(|(name, ty, offset)| RegDesc { name, ty, offset }).collect(),
+        spaces: vec![memory],
+        helpers: vec![],
+    }
+}
+
+/// A field of the condition register as four bits: less, greater, equal, and summary overflow or unordered.
+///
+/// In the state a field has 64 bits, so that comparing two numbers is one subtraction: it is less if bit 62 is set, greater
+/// if the whole is more than 0 with a sign, and equal if the lower 32 bits are 0. Bit 59 without bit 60 is the last one.
+pub fn field(x: u64) -> u32 {
+    let bit = |b| u32::from(b);
+    bit(x >> 62 & 1 != 0) << 3 | bit(x as i64 > 0) << 2 | bit(x as u32 == 0) << 1 | bit(x >> 59 & 3 == 1)
+}
+
+/// The opposite of [`field`].
+pub fn from_field(bits: u32) -> u64 {
+    let bit = |i: u32| u64::from(bits >> i & 1);
+    (bit(2) ^ 1) << 63 | bit(3) << 62 | bit(0) << 59 | 1 << 32 | (bit(1) ^ 1)
+}
+
+#[test]
+fn fields_survive() {
+    (0..16).for_each(|x| assert_eq!(field(from_field(x)), x));
+}

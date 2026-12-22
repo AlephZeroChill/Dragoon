@@ -1,7 +1,7 @@
 //! What arithmetic means. The evaluator and the constant folder share these, so folding cannot disagree with running.
 //! Values are held zero-extended in a `u64`.
 
-use crate::ir::{Bin, Cast, Cmp, Type, Un};
+use crate::ir::{Bin, Cast, Cmp, Function, Op, Type, Un, Value};
 
 /// `a op b` in type `ty`.
 pub fn bin(op: Bin, ty: Type, a: u64, b: u64) -> u64 {
@@ -31,7 +31,7 @@ pub fn bin(op: Bin, ty: Type, a: u64, b: u64) -> u64 {
                 r.to_bits()
             }
         };
-        return fix_nan(ty, a, b, r);
+        return fix_nan(ty, &[a, b], r);
     }
     ty.cut(match op {
         Bin::Add => a.wrapping_add(b),
@@ -57,6 +57,36 @@ pub fn bin(op: Bin, ty: Type, a: u64, b: u64) -> u64 {
     })
 }
 
+/// `a * b + c`, or `a * b - c` if `sub`, in type `ty`, rounded once.
+pub fn fma(sub: bool, ty: Type, a: u64, b: u64, c: u64) -> u64 {
+    let r = match ty {
+        Type::I32 => {
+            let [a, b, c] = [a, b, c].map(|x| f32::from_bits(x as u32));
+            a.mul_add(b, if sub { -c } else { c }).to_bits().into()
+        }
+        _ => {
+            let [a, b, c] = [a, b, c].map(f64::from_bits);
+            a.mul_add(b, if sub { -c } else { c }).to_bits()
+        }
+    };
+    fix_nan(ty, &[a, b, c], r)
+}
+
+/// The result of `op`, of type `ty`, if all its operands are constants.
+pub fn fold(f: &Function, op: Op, ty: Option<Type>) -> Option<u64> {
+    let x = |v: Value| if let Op::Const(x) = f.inst(v).op { Some(x) } else { None };
+    let of = |v: Value| f.inst(v).ty.unwrap();
+    Some(match op {
+        Op::Bin(op, a, b) => bin(op, of(a), x(a)?, x(b)?),
+        Op::Un(op, a) => un(op, of(a), x(a)?),
+        Op::Cast(op, a) => cast(op, of(a), ty?, x(a)?),
+        Op::Cmp(op, a, b) => cmp(op, of(a), x(a)?, x(b)?).into(),
+        Op::Fma { sub, a, b, c } => fma(sub, of(a), x(a)?, x(b)?, x(c)?),
+        Op::Select(c, a, b) => x(if x(c)? == 1 { a } else { b })?,
+        _ => return None,
+    })
+}
+
 /// Exponent bits and the quiet bit of a floating-point format.
 fn format(ty: Type) -> (u64, u64) {
     if ty == Type::I32 { (0x7f80_0000, 1 << 22) } else { (0x7ff0 << 48, 1 << 51) }
@@ -66,14 +96,13 @@ fn is_nan(ty: Type, x: u64) -> bool {
     x & (ty.cut(u64::MAX) >> 1) > format(ty).0
 }
 
-/// `r`, computed from `a` and `b`, unless it is NaN: Rust does not promise which NaN an operation gives.
-fn fix_nan(ty: Type, a: u64, b: u64, r: u64) -> u64 {
+/// `r`, computed from `from`, unless it is NaN: Rust does not promise which NaN an operation gives.
+fn fix_nan(ty: Type, from: &[u64], r: u64) -> u64 {
     let (exponent, quiet) = format(ty);
-    match () {
-        () if is_nan(ty, a) => a | quiet,
-        () if is_nan(ty, b) => b | quiet,
-        () if is_nan(ty, r) => 1 << (ty.bits() - 1) | exponent | quiet,
-        () => r,
+    match from.iter().find(|&&x| is_nan(ty, x)) {
+        Some(x) => x | quiet,
+        None if is_nan(ty, r) => 1 << (ty.bits() - 1) | exponent | quiet,
+        None => r,
     }
 }
 
@@ -89,7 +118,7 @@ pub fn un(op: Un, ty: Type, a: u64) -> u64 {
             Un::FCeil => x.ceil(),
             _ => x.floor(),
         };
-        return fix_nan(ty, a, a, if ty == Type::I32 { (r as f32).to_bits().into() } else { r.to_bits() });
+        return fix_nan(ty, &[a], if ty == Type::I32 { (r as f32).to_bits().into() } else { r.to_bits() });
     }
     ty.cut(match op {
         Un::Clz => u64::from(a.leading_zeros() - (64 - ty.bits())),

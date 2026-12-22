@@ -1,4 +1,4 @@
-// Integer work of the kinds games do, for the benchmark. Built for the R4300 with Clang. Each kernel gives a checksum.
+// Work of the kinds games do, for the benchmarks. Built for the guest with Clang. Each kernel gives a checksum.
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -264,4 +264,102 @@ static u32 script(void) {
     return sum;
 }
 
-ENTRY u32 (*const kernels[])(void) = {crc, copy, lz, sort, matrix, list, display, script, 0};
+#ifdef FLOATS
+
+static float unit(void) { return (i32)(rnd() >> 8) * (1.0f / (1 << 23)) - 1; }
+
+// Vertices moved by two bones each: multiplications whose results are added up.
+typedef struct { float m[3][4]; } Bone;
+typedef struct { float x, y, z, weight; u8 bones[4]; } Vertex;
+static float moved[1000][3];
+CALL static void move(float (*to)[3], const Vertex *v, const Bone *bones, u32 n) {
+    for (u32 i = 0; i < n; i++, v++) {
+        const Bone *a = &bones[v->bones[0]], *b = &bones[v->bones[1]];
+        for (int k = 0; k < 3; k++) {
+            float p = a->m[k][0] * v->x + a->m[k][1] * v->y + a->m[k][2] * v->z + a->m[k][3];
+            float q = b->m[k][0] * v->x + b->m[k][1] * v->y + b->m[k][2] * v->z + b->m[k][3];
+            to[i][k] = p * v->weight + q * (1 - v->weight);
+        }
+    }
+}
+static u32 skin(void) {
+    static Vertex vertices[1000];
+    static Bone bones[16];
+    state = 8;
+    for (int i = 0; i < 1000; i++)
+        vertices[i] = (Vertex){unit() * 90, unit() * 90, unit() * 90, (unit() + 1) / 2, {rnd() & 15, rnd() & 15}};
+    for (int i = 0; i < 16; i++)
+        for (int k = 0; k < 12; k++) bones[i].m[k / 4][k % 4] = unit();
+    u32 sum = 0;
+    for (int k = 0; k < 20; k++) {
+        bones[k & 15].m[k % 3][3] += 1;
+        move(moved, vertices, bones, 1000);
+        for (int i = 0; i < 1000; i += 9) sum = sum * 31 + (i32)(moved[i][k % 3] * 256);
+    }
+    return sum;
+}
+
+// Balls that fall, bounce and push each other away: comparisons and branches between few operations.
+typedef struct { float x, y, z, dx, dy, dz, size; i32 hits; } Ball;
+static Ball balls[48];
+CALL static float root(float x) {
+    union { float f; i32 i; } u = {x};
+    u.i = 0x5f375a86 - (u.i >> 1);
+    for (int k = 0; k < 3; k++) u.f *= 1.5f - 0.5f * x * u.f * u.f;
+    return u.f * x;
+}
+CALL static void touch(Ball *a, Ball *b) {
+    float x = b->x - a->x, y = b->y - a->y, z = b->z - a->z, near = a->size + b->size, d = x * x + y * y + z * z;
+    if (d >= near * near || d < 0.0001f) return;
+    d = root(d);
+    float push = (near - d) / d * 0.5f;
+    a->x -= x * push, a->y -= y * push, a->z -= z * push;
+    b->x += x * push, b->y += y * push, b->z += z * push;
+    a->hits++, b->hits++;
+}
+static u32 bounce(void) {
+    state = 9;
+    for (int i = 0; i < 48; i++)
+        balls[i] = (Ball){unit() * 20, unit() * 20 + 20, unit() * 20, unit(), unit(), unit(), unit() + 2.5f, 0};
+    u32 sum = 0;
+    for (int k = 0; k < 40; k++) {
+        for (Ball *b = balls; b < balls + 48; b++) {
+            b->dy -= 0.05f;
+            b->x += b->dx, b->y += b->dy, b->z += b->dz;
+            if (b->y < b->size) b->y = b->size, b->dy *= -0.8f;
+            if (b->x < -20 || b->x > 20) b->dx = -b->dx;
+            if (b->z < -20 || b->z > 20) b->dz = -b->dz;
+        }
+        for (int i = 0; i < 48; i++)
+            for (int j = i + 1; j < 48; j++) touch(&balls[i], &balls[j]);
+    }
+    for (int i = 0; i < 48; i++) sum = sum * 31 + (i32)(balls[i].x * 256) + balls[i].hits;
+    return sum;
+}
+
+// Sound: integers to numbers, a filter over them, and back again within limits.
+static short sound[8192];
+static u32 mix(void) {
+    static double taps[16];
+    state = 10;
+    for (int i = 0; i < 8192; i++) sound[i] = (i32)rnd() >> 17;
+    for (int i = 0; i < 16; i++) taps[i] = unit() * 0.25f;
+    u32 sum = 0;
+    for (int k = 0; k < 4; k++) {
+        for (int i = 0; i + 16 <= 8192; i++) {
+            double x = 0;
+            for (int j = 0; j < 16; j++) x += taps[j] * sound[i + j];
+            i32 y = (i32)x;
+            y = y > 32767 ? 32767 : y < -32768 ? -32768 : y;
+            sum = sum * 33 + y;
+            if (!(i & 7)) sound[i] = y;
+        }
+    }
+    return sum;
+}
+#define MORE skin, bounce, mix,
+#else
+#define MORE
+#endif
+
+ENTRY u32 (*const kernels[])(void) = {crc, copy, lz, sort, matrix, list, display, script, MORE 0};

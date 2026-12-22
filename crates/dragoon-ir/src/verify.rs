@@ -1,12 +1,13 @@
 //! The rules every region obeys (`docs/ir.md`, "Rules"). Run after building and after every pass.
 
+use crate::cfg::Cfg;
 use crate::guest::{Guest, Reg};
 use crate::ir::*;
 
 /// Checks `f`, returning the first broken rule.
 pub fn verify(g: &Guest, f: &Function) -> Result<(), String> {
     let v = Verifier::new(g, f)?;
-    for &b in &v.order {
+    for &b in &v.cfg.order {
         v.block(b).map_err(|e| format!("b{b}: {e}"))?;
     }
     v.dirty()?;
@@ -16,12 +17,7 @@ pub fn verify(g: &Guest, f: &Function) -> Result<(), String> {
 struct Verifier<'a> {
     g: &'a Guest,
     f: &'a Function,
-    /// Reverse postorder.
-    order: Vec<usize>,
-    /// Immediate dominators, by block.
-    idom: Vec<usize>,
-    /// Position of each block in `order`.
-    rank: Vec<usize>,
+    cfg: Cfg,
     /// Where each value is defined: block, and position in it (parameters are at 0).
     def: Vec<Option<(usize, usize)>>,
 }
@@ -34,58 +30,7 @@ impl<'a> Verifier<'a> {
     fn new(g: &'a Guest, f: &'a Function) -> Result<Self, String> {
         let n = f.blocks.len();
         check!(n > 0 && f.blocks[0].params.is_empty(), "the entry block is missing or has parameters");
-        let mut preds = vec![vec![]; n];
-        for (i, b) in f.blocks.iter().enumerate() {
-            for e in b.term.edges() {
-                check!((1..n).contains(&(e.to.0 as usize)), "b{i}: edge to b{}", e.to.0);
-                preds[e.to.0 as usize].push(i);
-            }
-        }
-
-        // Depth-first postorder, reversed.
-        let (mut order, mut seen, mut stack) = (vec![], vec![false; n], vec![(0, 0)]);
-        seen[0] = true;
-        while let Some((b, i)) = stack.pop() {
-            if let Some(e) = f.blocks[b].term.edges().nth(i) {
-                stack.push((b, i + 1));
-                let to = e.to.0 as usize;
-                if !std::mem::replace(&mut seen[to], true) {
-                    stack.push((to, 0));
-                }
-            } else {
-                order.push(b);
-            }
-        }
-        order.reverse();
-        check!(order.len() == n, "b{} is unreachable", seen.iter().position(|s| !s).unwrap());
-        let mut rank = vec![0; n];
-        order.iter().enumerate().for_each(|(i, &b)| rank[b] = i);
-
-        // Dominators (Cooper, Harvey and Kennedy).
-        let mut idom = vec![usize::MAX; n];
-        idom[0] = 0;
-        let mut changed = true;
-        while std::mem::take(&mut changed) {
-            for &b in &order[1..] {
-                let mut d = usize::MAX;
-                for &p in preds[b].iter().filter(|&&p| idom[p] != usize::MAX) {
-                    let mut p = p;
-                    if d == usize::MAX {
-                        d = p;
-                    }
-                    while p != d {
-                        while rank[p] > rank[d] {
-                            p = idom[p];
-                        }
-                        while rank[d] > rank[p] {
-                            d = idom[d];
-                        }
-                    }
-                }
-                changed |= std::mem::replace(&mut idom[b], d) != d;
-            }
-        }
-
+        let cfg = Cfg::new(f)?;
         let mut def = vec![None; f.insts.len()];
         for (i, b) in f.blocks.iter().enumerate() {
             let params = b.params.iter().map(|v| (v, 0));
@@ -95,17 +40,13 @@ impl<'a> Verifier<'a> {
                 check!((f.inst(*v).op == Op::Param) == (at == 0), "v{} is misplaced", v.0);
             }
         }
-        Ok(Self { g, f, order, idom, rank, def })
+        Ok(Self { g, f, cfg, def })
     }
 
     /// The type of `v`, which must be defined before position `at` of block `b`.
     fn usable(&self, v: Value, b: usize, at: usize) -> Result<Type, String> {
         let Some(&Some((d, k))) = self.def.get(v.0 as usize) else { return Err(format!("v{} is not defined", v.0)) };
-        let mut x = b;
-        while self.rank[x] > self.rank[d] {
-            x = self.idom[x];
-        }
-        check!(x == d && (d != b || k < at), "v{} is used where it may not be defined", v.0);
+        check!(self.cfg.dominates(d, b) && (d != b || k < at), "v{} is used where it may not be defined", v.0);
         self.f.inst(v).ty.ok_or_else(|| format!("v{} has no result", v.0))
     }
 
@@ -188,6 +129,10 @@ impl<'a> Verifier<'a> {
                 check!(ty(x)? != Type::I1 || matches!(op, Cmp::Eq | Cmp::Ne), "conditions have no order");
                 Some(Type::I1)
             }
+            Op::Fma { a, b, c, .. } => {
+                check!(ty(a)? != Type::I1 && ty(a)? == ty(b)? && ty(a)? == ty(c)?, "operand types differ");
+                Some(ty(a)?)
+            }
             Op::Select(c, x, y) => {
                 check!(ty(c)? == Type::I1 && ty(x)? == ty(y)?, "bad select operands");
                 Some(ty(x)?)
@@ -202,6 +147,20 @@ impl<'a> Verifier<'a> {
             }
             Op::Store { acc, base, value, .. } => {
                 self.access(acc, ty(base)?, Some(ty(value)?))?;
+                None
+            }
+            Op::Check { space, base, lo, hi, align, tables, .. } => {
+                let s = self.g.spaces.get(space.0 as usize).ok_or("no such memory space")?;
+                check!(ty(base)? == s.addr, "wrong address type for {}", s.name);
+                let size = match (s.piece(), s.protect) {
+                    (Some(size), _) => size,
+                    // The emulator only promises that its last entry is protected.
+                    (None, Some(t)) if s.open() && tables => 1 << t.shift,
+                    _ => return Err(format!("{} cannot have this check", s.name)),
+                };
+                let n = i64::from(hi) - i64::from(lo);
+                check!((1..=size as i64).contains(&n) && matches!(align, 1 | 2 | 4 | 8), "bad range");
+                check!(!tables || s.protect.is_some() || s.dirty.is_some(), "{} has no tables", s.name);
                 None
             }
             Op::Guard { cond, .. } => {
@@ -234,7 +193,7 @@ impl<'a> Verifier<'a> {
     /// it too, and nothing may read it back from the state.
     fn dirty(&self) -> Result<(), String> {
         let mut entry: Vec<Vec<Reg>> = vec![vec![]; self.f.blocks.len()];
-        let mut work = self.order.clone();
+        let mut work = self.cfg.order.clone();
         work.reverse();
         while let Some(b) = work.pop() {
             let mut now = entry[b].clone();

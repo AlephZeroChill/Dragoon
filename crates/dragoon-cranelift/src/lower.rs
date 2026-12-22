@@ -5,9 +5,11 @@ use cranelift_codegen::ir::{self as clif, AbiParam, InstBuilder, MemFlagsData, S
 use cranelift_codegen::isa::{CallConv, TargetIsa};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use dragoon_ir::Guest;
-use dragoon_ir::guest::{Reg, Space, Storage};
-use dragoon_ir::ir::{Access, Bin, Block, Cast, Cmp, Edge, Function, Leave, Op, Pc, Snap, Term, Type, Un, Value};
-use dragoon_runtime::{Exit, Handlers, Layout, Setup};
+use dragoon_ir::guest::{Base, ByteMap, Reg, Space, Storage};
+use dragoon_ir::ir::{
+    Access, Bin, Block, Cast, Cmp, Edge, Function, Known, Leave, Op, Pc, Snap, Term, Type, Un, Value,
+};
+use dragoon_runtime::{Direct, Exit, Handlers, Hashed, Layout, Links, Setup};
 
 struct Lower<'a, 'b> {
     fb: FunctionBuilder<'b>,
@@ -79,9 +81,15 @@ pub(crate) fn lower(
 
     let mut used = vec![false; g.spaces.len()];
     for i in f.blocks.iter().flat_map(|b| &b.insts) {
-        if let Op::Load { acc, .. } | Op::Store { acc, .. } = f.inst(*i).op {
-            used[acc.space.0 as usize] = true;
+        if let Op::Load { acc: Access { space, .. }, .. }
+        | Op::Store { acc: Access { space, .. }, .. }
+        | Op::Check { space, .. } = f.inst(*i).op
+        {
+            used[space.0 as usize] = true;
         }
+    }
+    if let Some(Links::Direct(_)) = layout.links {
+        used[0] = true;
     }
     let bases =
         used.iter().zip(&layout.bases).map(|(&used, &at)| used.then(|| fb.ins().load(types::I64, TRUSTED, state, at)));
@@ -247,8 +255,26 @@ impl Lower<'_, '_> {
     fn link(&mut self, s: Snap) {
         let (snap, _) = self.f.snap(s);
         let (Some(links), None) = (self.layout.links, snap.next) else { return };
+        let (hit, code) = match links {
+            Links::Hashed(links) => self.hashed(links, snap.pc),
+            Links::Direct(links) => match self.direct(links, snap.pc) {
+                Some(found) => found,
+                None => return,
+            },
+        };
+        let (go, cold) = self.unless(hit);
+        self.fb.switch_to_block(go);
+        self.registers(s);
+        self.tick(snap.cycles);
+        self.save_cycles();
+        self.fb.ins().return_call_indirect(self.region, code, &[self.state]);
+        self.fb.switch_to_block(cold);
+    }
+
+    /// Whether the table has a region for the pc, and where it is.
+    fn hashed(&mut self, links: Hashed, pc: Pc) -> (clif::Value, clif::Value) {
         // Without a computed pc the place in the table is known now.
-        let (pc, at) = match snap.pc {
+        let (pc, at) = match pc {
             Pc::Const(pc) => (self.imm64(pc), Err(links.index(pc) as i32 * 16)),
             Pc::Value(v) => {
                 let pc = self.wide(v);
@@ -263,15 +289,32 @@ impl Lower<'_, '_> {
             Err(offset) => (table, offset),
         };
         let found = self.fb.ins().load(types::I64, TRUSTED, entry, offset);
-        let hit = self.fb.ins().icmp(IntCC::Equal, found, pc);
-        let (go, cold) = self.unless(hit);
-        self.fb.switch_to_block(go);
-        self.registers(s);
-        self.tick(snap.cycles);
-        self.save_cycles();
         let code = self.fb.ins().load(types::I64, TRUSTED, entry, offset + 8);
-        self.fb.ins().return_call_indirect(self.region, code, &[self.state]);
-        self.fb.switch_to_block(cold);
+        (self.fb.ins().icmp(IntCC::Equal, found, pc), code)
+    }
+
+    /// The same for a table with one entry for each pc. None if this one has no entry.
+    fn direct(&mut self, links: Direct, pc: Pc) -> Option<(clif::Value, clif::Value)> {
+        let (at, inside) = match pc {
+            Pc::Const(pc) => (self.imm64(links.index(pc)? as u64 * 8), None),
+            Pc::Value(v) => {
+                let pc = self.wide(v);
+                let start = self.imm64(links.start);
+                let i = self.fb.ins().isub(pc, start);
+                let i = self.fb.ins().rotr_imm_u(i, i64::from(links.shift));
+                let inside = self.fb.ins().icmp_imm_u(IntCC::UnsignedLessThan, i, i64::from(links.count));
+                // Without a jump, a pc outside the table has to look somewhere else.
+                let none = self.imm64(0);
+                let i = self.fb.ins().select(inside, i, none);
+                (self.fb.ins().ishl_imm_u(i, 3), Some(inside))
+            }
+        };
+        let entry = self.fb.ins().iadd(self.bases[0].unwrap(), at);
+        // It is read only once: another thread may change it.
+        let code = self.fb.ins().load(types::I64, TRUSTED, entry, links.offset);
+        let some = self.fb.ins().icmp_imm_u(IntCC::NotEqual, code, 0);
+        let hit = inside.map_or(some, |inside| self.fb.ins().band(inside, some));
+        Some((hit, code))
     }
 
     fn exit(&mut self, s: Snap) -> clif::Value {
@@ -325,15 +368,19 @@ impl Lower<'_, '_> {
     }
 
     /// The address, whether it is plain memory, and its offset in the space.
-    fn address(&mut self, acc: Access, base: Value, offset: i32) -> (clif::Value, Option<clif::Value>, clif::Value) {
+    fn address(
+        &mut self,
+        acc: Access,
+        (base, offset, known): (Value, i32, Known),
+    ) -> (clif::Value, Option<clif::Value>, clif::Value) {
         let s: &Space = &self.g.spaces[acc.space.0 as usize];
         let t = s.addr;
         let base = self.v(base);
         let addr = if offset == 0 { base } else { self.fb.ins().iadd_imm_s(base, i64::from(offset)) };
         // The alignment and range checks are one comparison.
-        let low = u64::from(acc.bytes) - 1;
+        let low = u64::from(s.align(acc.bytes)) - 1;
         let (mask, value) = (t.cut(s.check_mask | low), s.check_value & !low);
-        let plain = (mask != 0).then(|| {
+        let plain = (mask != 0 && known == Known::Nothing).then(|| {
             let mask = self.iconst(t, mask);
             let value = self.iconst(t, value);
             let bits = self.fb.ins().band(addr, mask);
@@ -359,6 +406,18 @@ impl Lower<'_, '_> {
         (self.fb.ins().iadd(self.bases[space].unwrap(), at), swap)
     }
 
+    fn flags(&self, acc: Access) -> MemFlagsData {
+        if self.g.spaces[acc.space.0 as usize].unaligned { MemFlagsData::new().with_notrap() } else { TRUSTED }
+    }
+
+    /// What the table's offset counts from.
+    fn root(&self, t: ByteMap, space: usize) -> clif::Value {
+        match t.base {
+            Base::State => self.state,
+            Base::Memory => self.bases[space].unwrap(),
+        }
+    }
+
     /// Words of a doubleword in [`Storage::HostWords`] are in guest order.
     fn halves(&self, acc: Access) -> bool {
         acc.bytes == 8 && self.g.spaces[acc.space.0 as usize].storage == Storage::HostWords
@@ -378,6 +437,7 @@ impl Lower<'_, '_> {
                     _ => self.fb.ins().fdiv(a, b),
                 }
             }
+            Op::Fma { sub, a, b, c } => self.fma(sub, [a, b, c], result.unwrap()),
             Op::Bin(op, a, b) => {
                 let (t, a, b) = (self.ty(a), self.v(a), self.v(b));
                 self.bin(op, t, a, b)
@@ -461,9 +521,13 @@ impl Lower<'_, '_> {
                 let d = &self.g.regs[r.0 as usize];
                 self.fb.ins().load(ty(d.ty), TRUSTED, self.state, d.offset as i32)
             }
-            Op::Load { acc, base, offset, exit } => self.load(acc, base, offset, exit, result.unwrap()),
-            Op::Store { acc, base, offset, value, exit } => {
-                self.store(acc, base, offset, value, exit);
+            Op::Load { acc, base, offset, known, exit } => self.load(acc, (base, offset, known), exit, result.unwrap()),
+            Op::Store { acc, base, offset, value, known, exit } => {
+                self.store(acc, (base, offset, known), value, exit);
+                return None;
+            }
+            Op::Check { .. } => {
+                self.check(op);
                 return None;
             }
             Op::Guard { cond, exit } => {
@@ -484,7 +548,13 @@ impl Lower<'_, '_> {
                     n => self.fb.ins().iadd_imm_s(c, i64::from(n)),
                 };
                 let deadline = self.fb.ins().load(types::I64, TRUSTED, self.state, self.layout.deadline);
-                let ok = self.fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, c, deadline);
+                let mut ok = self.fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, c, deadline);
+                if let Some(stop) = self.layout.stop {
+                    // Another thread writes it.
+                    let stop = self.fb.ins().load(types::I8, MemFlagsData::new(), self.state, stop);
+                    let on = self.fb.ins().icmp_imm_u(IntCC::Equal, stop, 0);
+                    ok = self.fb.ins().band(ok, on);
+                }
                 let (go, _) = self.unless(ok);
                 self.leave(exit);
                 self.fb.switch_to_block(go);
@@ -513,8 +583,8 @@ impl Lower<'_, '_> {
         })
     }
 
-    fn load(&mut self, acc: Access, base: Value, offset: i32, exit: Snap, to: Type) -> clif::Value {
-        let (addr, plain, at) = self.address(acc, base, offset);
+    fn load(&mut self, acc: Access, target: (Value, i32, Known), exit: Snap, to: Type) -> clif::Value {
+        let (addr, plain, at) = self.address(acc, target);
         let done = self.fb.create_block();
         let result = self.fb.append_block_param(done, ty(to));
         if let Some(plain) = plain {
@@ -528,7 +598,8 @@ impl Lower<'_, '_> {
             self.fb.switch_to_block(go);
         }
         let (host, swap) = self.host(acc, at);
-        let raw = self.fb.ins().load(sized(acc.bytes), TRUSTED, host, 0);
+        let flags = self.flags(acc);
+        let raw = self.fb.ins().load(sized(acc.bytes), flags, host, 0);
         let raw = if self.halves(acc) { self.fb.ins().rotl_imm_u(raw, 32) } else { raw };
         let raw = if swap { self.fb.ins().bswap(raw) } else { raw };
         let v = self.extend(acc, raw, to);
@@ -545,17 +616,29 @@ impl Lower<'_, '_> {
         }
     }
 
-    fn store(&mut self, acc: Access, base: Value, offset: i32, value: Value, exit: Snap) {
-        let (addr, plain, at) = self.address(acc, base, offset);
+    fn store(&mut self, acc: Access, target: (Value, i32, Known), value: Value, exit: Snap) {
+        let (addr, plain, at) = self.address(acc, target);
         let space = &self.g.spaces[acc.space.0 as usize];
-        let entry = |l: &mut Self, shift: u8| {
-            let i = l.fb.ins().ushr_imm_u(at, i64::from(shift));
-            l.fb.ins().iadd(l.state, i)
+        let [protect, dirty] = [space.protect, space.dirty].map(|t| t.filter(|_| target.2 != Known::Fast));
+        // The entries for the first byte and, if that may be another one, the last.
+        let entries = |l: &mut Self, t: ByteMap| {
+            let last = if space.unaligned && acc.bytes > 1 { Some(i64::from(acc.bytes) - 1) } else { None };
+            let root = l.root(t, acc.space.0 as usize);
+            [Some(0), last]
+                .into_iter()
+                .flatten()
+                .map(|byte| {
+                    let i = l.fb.ins().iadd_imm_s(at, byte);
+                    let i = l.fb.ins().ushr_imm_u(i, i64::from(t.shift));
+                    l.fb.ins().iadd(root, i)
+                })
+                .collect::<Vec<_>>()
         };
-        let protect = space.protect.map(|p| {
-            let e = entry(self, p.shift);
-            let p = self.fb.ins().load(types::I8, TRUSTED, e, p.offset as i32);
-            self.fb.ins().icmp_imm_u(IntCC::Equal, p, 0)
+        let protect = protect.map(|p| {
+            let found = entries(self, p).into_iter().map(|e| self.fb.ins().load(types::I8, TRUSTED, e, p.offset));
+            let found: Vec<_> = found.collect();
+            let any = found.into_iter().reduce(|a, b| self.fb.ins().bor(a, b)).unwrap();
+            self.fb.ins().icmp_imm_u(IntCC::Equal, any, 0)
         });
         let ok = match (plain, protect) {
             (Some(a), Some(b)) => Some(self.fb.ins().band(a, b)),
@@ -580,14 +663,91 @@ impl Lower<'_, '_> {
         let (host, swap) = self.host(acc, at);
         let raw = if swap { self.fb.ins().bswap(raw) } else { raw };
         let raw = if self.halves(acc) { self.fb.ins().rotl_imm_u(raw, 32) } else { raw };
-        self.fb.ins().store(TRUSTED, raw, host, 0);
-        if let Some(d) = space.dirty {
-            let e = entry(self, d.shift);
+        let flags = self.flags(acc);
+        self.fb.ins().store(flags, raw, host, 0);
+        if let Some(d) = dirty {
             let one = self.fb.ins().iconst(types::I8, 1);
-            self.fb.ins().store(TRUSTED, one, e, d.offset as i32);
+            for e in entries(self, d) {
+                self.fb.ins().store(TRUSTED, one, e, d.offset);
+            }
         }
         self.fb.ins().jump(done, &[]);
         self.fb.switch_to_block(done);
+    }
+
+    /// One check for several accesses.
+    fn check(&mut self, op: Op) {
+        let Op::Check { space, base, lo, hi, align, tables, exit } = op else { unreachable!() };
+        let s = &self.g.spaces[space.0 as usize];
+        let base = self.v(base);
+        // How far something is into plain memory.
+        let at = |l: &mut Self, offset: i32| {
+            let start = l.iconst(s.addr, s.check_value.wrapping_sub(offset as u64));
+            l.fb.ins().isub(base, start)
+        };
+        let fail_unless = |l: &mut Self, ok| {
+            let (go, _) = l.unless(ok);
+            l.leave(exit);
+            l.fb.switch_to_block(go);
+        };
+        if !tables {
+            let start = at(self, lo);
+            let last = self.iconst(s.addr, s.piece().unwrap() - (i64::from(hi) - i64::from(lo)) as u64);
+            let inside = self.fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, start, last);
+            let low = self.iconst(s.addr, u64::from(align) - 1);
+            let low = self.fb.ins().band(start, low);
+            let aligned = self.fb.ins().icmp_imm_u(IntCC::Equal, low, 0);
+            let ok = self.fb.ins().band(inside, aligned);
+            return fail_unless(self, ok);
+        }
+        let entries = |l: &mut Self, t: ByteMap| {
+            let root = l.root(t, space.0 as usize);
+            let points = t.points(lo, hi, align).map(|offset| {
+                let mut start = at(l, offset);
+                if s.open() {
+                    let mask = l.iconst(s.addr, s.offset_mask);
+                    start = l.fb.ins().band(start, mask);
+                }
+                let start = if s.addr == Type::I64 { start } else { l.fb.ins().uextend(types::I64, start) };
+                let i = l.fb.ins().ushr_imm_u(start, i64::from(t.shift));
+                let i = l.fb.ins().iadd_imm_s(i, ((s.check_value & s.offset_mask) >> t.shift) as i64);
+                l.fb.ins().iadd(root, i)
+            });
+            points.collect::<Vec<_>>()
+        };
+        if let Some(t) = s.protect {
+            for e in entries(self, t) {
+                let p = self.fb.ins().load(types::I8, TRUSTED, e, t.offset);
+                let ok = self.fb.ins().icmp_imm_u(IntCC::Equal, p, 0);
+                fail_unless(self, ok);
+            }
+        }
+        if let Some(t) = s.dirty {
+            for e in entries(self, t) {
+                let one = self.fb.ins().iconst(types::I8, 1);
+                self.fb.ins().store(TRUSTED, one, e, t.offset);
+            }
+        }
+    }
+
+    /// Cranelift leaves open which NaN comes out, so this chooses it.
+    fn fma(&mut self, sub: bool, from: [Value; 3], t: Type) -> clif::Value {
+        let [a, b, c] = from.map(|x| self.f(x));
+        let term = if sub { self.fb.ins().fneg(c) } else { c };
+        let r = self.fb.ins().fma(a, b, term);
+        let bits = |l: &mut Self, x| l.fb.ins().bitcast(ty(t), MemFlagsData::new(), x);
+        let (default, quiet) = if t == Type::I32 { (0xffc0_0000, 1 << 22) } else { (0xfff8 << 48, 1u64 << 51) };
+        let mut nan = self.iconst(t, default);
+        for x in [c, b, a] {
+            let is = self.fb.ins().fcmp(FloatCC::Unordered, x, x);
+            let x = bits(self, x);
+            let quiet = self.iconst(t, quiet);
+            let x = self.fb.ins().bor(x, quiet);
+            nan = self.fb.ins().select(is, x, nan);
+        }
+        let is = self.fb.ins().fcmp(FloatCC::Unordered, r, r);
+        let r = bits(self, r);
+        self.fb.ins().select(is, nan, r)
     }
 
     fn bin(&mut self, op: Bin, t: Type, a: clif::Value, b: clif::Value) -> clif::Value {

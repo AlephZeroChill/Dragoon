@@ -39,6 +39,14 @@ impl Text<'_> {
         format!("{name}.{sign}{}{order} {space}[v{}{offset}]", a.bytes * 8, base.0)
     }
 
+    fn known(&self, known: Known) -> &'static str {
+        match known {
+            Known::Nothing => "",
+            Known::Address => "  known address",
+            Known::Fast => "  known fast",
+        }
+    }
+
     fn inst(&self, op: Op) -> String {
         let Text(f, g) = self;
         let reg = |r: crate::guest::Reg| &g.regs[r.0 as usize].name;
@@ -54,11 +62,18 @@ impl Text<'_> {
             Op::Un(o, a) => format!("{} v{}", lower(o), a.0),
             Op::Cast(o, a) => format!("{} v{}", lower(o), a.0),
             Op::Cmp(o, a, b) => format!("cmp.{} v{}, v{}", lower(o), a.0, b.0),
+            Op::Fma { sub, a, b, c } => {
+                format!("{} v{}, v{}, v{}", if sub { "fms" } else { "fma" }, a.0, b.0, c.0)
+            }
             Op::Select(c, a, b) => format!("select v{}, v{}, v{}", c.0, a.0, b.0),
             Op::Get(r) => format!("get {}", reg(r)),
-            Op::Load { acc, base, offset, .. } => self.access("load", acc, base, offset),
-            Op::Store { acc, base, offset, value, .. } => {
-                format!("{}, v{}", self.access("store", acc, base, offset), value.0)
+            Op::Load { acc, base, offset, known, .. } => self.access("load", acc, base, offset) + self.known(known),
+            Op::Store { acc, base, offset, value, known, .. } => {
+                format!("{}, v{}{}", self.access("store", acc, base, offset), value.0, self.known(known))
+            }
+            Op::Check { base, lo, hi, align, tables, .. } => {
+                let what = if tables { "tables" } else { "address" };
+                format!("check.{what} [v{} + {lo}..{hi}] align {align}", base.0)
             }
             Op::Guard { cond, .. } => format!("guard v{}", cond.0),
             Op::Tick(n) => format!("tick {n}"),

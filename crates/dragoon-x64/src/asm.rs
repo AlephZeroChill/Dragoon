@@ -225,6 +225,14 @@ impl Asm {
         self.op(NONE, wide, NONE, 0x8b, to, M(from), false);
     }
 
+    /// Loads 64 bits from `base + 8 * index + disp`.
+    pub fn load_entry(&mut self, to: u8, base: u8, index: u8, disp: i32) {
+        debug_assert!(index != RSP);
+        self.b(0x48 | (to >> 3) << 2 | (index >> 3) << 1 | base >> 3);
+        self.code.extend([0x8b, 0x84 | (to & 7) << 3, 0xc0 | (index & 7) << 3 | (base & 7)]);
+        self.d(disp);
+    }
+
     /// Loads 1 or 2 bytes, extended; or 4, sign-extended to 64 bits.
     pub fn load_extend(&mut self, bytes: u8, signed: bool, wide: bool, to: u8, from: Rm) {
         match (bytes, signed) {
@@ -409,6 +417,11 @@ impl Asm {
     }
 
     /// Rounds to a whole number: 0 to nearest, 1 down, 2 up, 3 towards zero.
+    /// `to = a * to + c`, or minus `c`.
+    pub fn fma(&mut self, sub: bool, double: bool, to: u8, a: u8, c: u8) {
+        self.vex(0x66, M0F38, double, if sub { 0xab } else { 0xa9 }, to, a, R(c));
+    }
+
     pub fn round(&mut self, mode: u8, double: bool, to: u8, a: u8) {
         self.vex(0x66, M0F3A, false, 0x0a | u8::from(double), to, a, R(a));
         self.b(8 | mode);
@@ -690,6 +703,10 @@ mod tests {
             let [q, d, w, b] = [Q, D, W, B].map(|n| n[r as usize]);
             assert_eq!(text(|s| s.load(true, r, m)), format!("mov {q},{at}"));
             assert_eq!(text(|s| s.load(false, r, m)), format!("mov {d},{at}"));
+            if let Some(i) = m.index {
+                let entry = text(|s| s.load_entry(r, m.base, i, 0x1234));
+                assert_eq!(entry, format!("mov {q},[{}+{}*8+0x1234]", Q[m.base as usize], Q[i as usize]));
+            }
             for (bytes, name) in [(8, q), (4, d), (2, w), (1, b)] {
                 assert_eq!(text(|s| s.store(bytes, m, r)), format!("mov {at},{name}"));
                 assert_eq!(text(|s| s.store_imm(bytes, m, 0x12)), format!("mov {at},0x12"));
@@ -728,6 +745,8 @@ mod tests {
                 assert_eq!(text(|s| s.fp(op, false, a, 9, b)), format!("{name}s xmm{a},xmm9,xmm{b}"));
                 assert_eq!(text(|s| s.fp(op, true, 9, a, b)), format!("{name}d xmm9,xmm{a},xmm{b}"));
             }
+            assert_eq!(text(|s| s.fma(false, false, a, 9, b)), format!("vfmadd213ss xmm{a},xmm9,xmm{b}"));
+            assert_eq!(text(|s| s.fma(true, true, a, b, 9)), format!("vfmsub213sd xmm{a},xmm{b},xmm9"));
             assert_eq!(text(|s| s.round(3, false, a, b)), format!("vroundss xmm{a},xmm{b},xmm{b},0xb"));
             assert_eq!(text(|s| s.round(0, true, a, b)), format!("vroundsd xmm{a},xmm{b},xmm{b},0x8"));
             assert_eq!(text(|s| s.ucomis(false, a, b)), format!("vucomiss xmm{a},xmm{b}"));

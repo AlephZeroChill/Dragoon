@@ -1,0 +1,19 @@
+[package]
+name = "dragoon-ppc"
+description = "Decodes 32-bit PowerPC code to Dragoon IR"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dragoon-ir = { path = "../dragoon-ir" }
+
+[dev-dependencies]
+dragoon-cranelift = { path = "../dragoon-cranelift" }
+dragoon-runtime = { path = "../dragoon-runtime" }
+dragoon-testing = { path = "../dragoon-testing" }
+dragoon-x64 = { path = "../dragoon-x64" }
+
+[lints]
+workspace = true

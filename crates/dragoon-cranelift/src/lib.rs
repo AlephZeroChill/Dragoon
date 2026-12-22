@@ -115,6 +115,7 @@ fn exit_table(f: &Function) -> Box<[Exit]> {
                 exits[s.0 as usize].why = match op {
                     Op::Load { acc, .. } | Op::Store { acc, .. } => Why::Slow(acc),
                     Op::Guard { .. } => Why::Guard,
+                    Op::Check { .. } => Why::Check,
                     Op::Call { .. } => Why::Call,
                     _ => Why::Deadline,
                 };

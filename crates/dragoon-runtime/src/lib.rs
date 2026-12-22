@@ -29,16 +29,25 @@ pub struct Layout {
     pub next: i32,
     /// For each memory space, a pointer to its bytes.
     pub bases: Vec<i32>,
+    /// A byte that another thread may set to make the next poll leave, as if the deadline had passed.
+    pub stop: Option<i32>,
     /// How regions find each other, if they may.
     pub links: Option<Links>,
 }
 
-/// A table of [`Link`]s that regions look the next pc up in. A pc has one place: `(pc >> shift) % 2^bits`.
-///
-/// The emulator fills it. Whatever is in it may run at any time, so an entry must go before its region stops being valid:
-/// when its code changes or one of its assumptions no longer holds.
+/// Where regions look the next pc up. The emulator fills the table. Whatever is in it may run at any time, so an entry
+/// must go before its region stops being valid: when its code changes or one of its assumptions no longer holds.
 #[derive(Clone, Copy, Debug)]
-pub struct Links {
+pub enum Links {
+    /// Small, and good for any pc. Only the thread that runs the regions may change it.
+    Hashed(Hashed),
+    /// One entry for every place where an instruction can start. Several threads may share it.
+    Direct(Direct),
+}
+
+/// A table of [`Link`]s. A pc has one place: `(pc >> shift) % 2^bits`.
+#[derive(Clone, Copy, Debug)]
+pub struct Hashed {
     /// Offset in the state structure of a pointer to the table.
     pub table: i32,
     /// The number of entries, as a power of two.
@@ -47,14 +56,40 @@ pub struct Links {
     pub shift: u8,
 }
 
-impl Links {
+impl Hashed {
     /// Where `pc` belongs.
     pub fn index(&self, pc: u64) -> usize {
         (pc >> self.shift) as usize & ((1 << self.bits) - 1)
     }
 }
 
-/// An entry of the table. A `pc` that never occurs marks it empty.
+/// A table of 64-bit entries, each the address of a region or 0. The first is for `start`, the next one for the pc
+/// `1 << shift` bytes later. A pc without an entry has no link.
+///
+/// It is relative to the first memory space's bytes, like the tables with [`Base::Memory`](dragoon_ir::guest::Base).
+/// Compiled code reads an entry once, so a thread can change it with one atomic store (release) while others run. Another
+/// thread may still go to the old region a moment later, so that one's memory must stay until all of them have left.
+#[derive(Clone, Copy, Debug)]
+pub struct Direct {
+    /// Offset of the first entry.
+    pub offset: i32,
+    /// Its pc.
+    pub start: u64,
+    /// The number of entries, less than 2^31.
+    pub count: u32,
+    /// Low pc bits that are always zero.
+    pub shift: u8,
+}
+
+impl Direct {
+    /// Where the entry for `pc` is in the table, if it has one.
+    pub fn index(&self, pc: u64) -> Option<usize> {
+        let at = pc.wrapping_sub(self.start).rotate_right(self.shift.into());
+        (at < self.count.into()).then_some(at as usize)
+    }
+}
+
+/// An entry of a [`Hashed`] table. A `pc` that never occurs marks it empty.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Link {
@@ -99,6 +134,8 @@ pub enum Why {
     Deadline,
     /// A guard failed.
     Guard,
+    /// A merged check failed. Go on at the same pc, in a region without merged checks.
+    Check,
     /// A memory access took the slow path.
     Slow(Access),
     /// A helper call. The region never leaves here.

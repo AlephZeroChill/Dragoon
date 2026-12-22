@@ -22,6 +22,11 @@ fn thorough() {
 }
 
 #[test]
+fn links() {
+    jit::links(|setup| Box::new(Compiler::new(setup, Tuning { thorough_registers: false })));
+}
+
+#[test]
 fn operations() {
     for thorough_registers in [false, true] {
         jit::operations(|setup| Box::new(Compiler::new(setup, Tuning { thorough_registers })));

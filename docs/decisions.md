@@ -57,7 +57,21 @@ takes 46% fewer cycles ([x64.md](x64.md)). Cranelift stays as a second implement
 ### Registers go back to the state at block boundaries
 
 Keeping them in host registers across a region made game code 15% slower and compiling 2.4 times as long
-([registers.md](registers.md)). The IR still does both, because an AArch64 core may answer differently.
+([registers.md](registers.md)). Doing it only inside innermost loops helps small programs by 3% and no game code. The IR
+still does all three, because an AArch64 core may answer differently.
+
+### The emulator chooses how memory works
+
+One fast path cannot fit every emulator. So a space says whether addresses need a check, whether accesses must be aligned
+and where its tables are, and each choice costs nothing for those that do not make it. This let the
+[PowerPC test emulator](ppc.md) use Cemu-Poyo's memory layout without a change to the core's structure.
+
+### Checks that cover several accesses
+
+One check stands for all accesses near a register, which made game code 19% faster ([x64.md](x64.md#memory-checks)). A
+failed check does not fix anything itself. The emulator goes on in a second region without merged checks, so there is
+only one kind of slow path, and an access that a check covers needs no code for failure at all. Poyo needs no second
+region, but every store in a group still tests whether the group's check passed.
 
 ### One entry convention
 

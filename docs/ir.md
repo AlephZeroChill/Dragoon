@@ -62,6 +62,8 @@ registers, snapshots and memory need nothing new, and moving a value never chang
 - **NaN:** the result is the first operand that is NaN, made quiet. If neither is, it is the negative default NaN. That
   is what x86-64 does, so it costs nothing there. AArch64's own rule differs slightly, so step 6 has to look at this
   again.
+- **Fused multiply-add** rounds once. For NaN, the factors count before the number that is added, and subtracting that
+  number does not change a NaN's sign.
 - **Conversion to an integer** gives the closest one if the number does not fit, and 0 for NaN.
 
 A guest with other rules has to test for the cases that differ and leave them to the emulator, and likewise for other
@@ -97,6 +99,7 @@ the pc.
 | --- | --- |
 | `load`, `store` | the access leaves the fast path and the slow path asks to |
 | `guard` | the condition is 0 |
+| `check` | something is wrong with memory that several accesses share |
 | `poll` | cycles, including those pending in the snapshot, are past the deadline |
 | `leave` | always. It ends a block |
 
@@ -109,7 +112,8 @@ emulator. The first three are hints for prediction. Treating all of them as `jum
 
 An access takes the fast path if it is naturally aligned and `address & check_mask == check_value`. It then touches host
 memory at `address & offset_mask`. A store also needs a zero protection entry, and sets its dirty entry to 1. Byte order
-belongs to the access, so one guest may use both.
+belongs to the access, so one guest may use both. The two tables are in the emulator's state structure or, if several
+cores share the memory, at a fixed distance from it.
 
 Everything else goes to the emulator's **slow path**, which receives the exact state from the snapshot and either:
 
@@ -121,6 +125,45 @@ Guest accesses happen exactly as written: no pass may reorder, merge, split or d
 notice most such changes, but [several cores](memory-ordering.md) would.
 
 Devices see exact cycle counts, because the snapshot's pending cycles are in the counter while they run.
+
+### Open spaces
+
+A space can let accesses start anywhere (`unaligned`). A store then looks at and marks the entries of both its first and
+its last byte. Such an access reads on in host memory, even where the guest's addresses go round to the start. So the
+emulator must have 7 more bytes behind plain memory, and one more entry behind each table.
+
+If in addition no address needs a check, the space is **open**: `address & offset_mask` is always somewhere in its window.
+Devices and unused addresses are then a matter of the tables. Stores to them take the slow path because their entries are
+protected, and loads read whatever the emulator put there.
+
+### Merged checks
+
+Most accesses go through few registers with small offsets, so one `check` can stand for many. `checks.rs` puts them in,
+if the emulator asks for it:
+
+- **`check.address`** says that a range around a register is plain memory and starts at a multiple of the alignment.
+- **`check.tables`** says that such a range is unprotected, and marks it dirty.
+
+An access that a check covers is *known*. It has no check of its own, and no exit either once both are established. The
+accesses themselves stay where they are.
+
+A check goes before the first access of its group and covers those it dominates. **If it fails, nothing has happened
+yet,** and the region leaves with an exact state. The emulator then goes on at the same pc in a region that has not been
+through this pass, or interprets. There every access takes its normal path, so device accesses and faults stay exact.
+
+This needs three promises from the emulator, because a check speaks for later accesses:
+
+- **Plain memory stays plain** while a region runs.
+- **Nothing becomes protected** while a region runs. Protect code before compiling it, outside of any region. With
+  several cores this takes [more care](#what-the-emulator-must-do).
+- **No handler or helper that returns to the region takes back a dirty mark.**
+
+Dirty marks may come a little early, and may cover a little more than was written. That is safe for rollback and for
+finding changed code, which both only need every written page to be marked.
+
+Only a space whose plain memory is one piece without mirrors, of a power-of-two size up to 4 GiB, can have checks. An open
+space needs only `check.tables`. **The last protection entry of an open space must never be 0,** because that is what stops
+a range from going past the window's end.
 
 ## Cycles and polls
 
@@ -134,6 +177,9 @@ the guest in step:
    points. Region boundaries, compile levels and links never add or remove one.
 2. **Events happen at polls.** An interrupt or a transfer by a device waits for the next poll, whichever way the guest
    is running.
+
+**Another thread** can make a region leave at its next poll by setting a byte in the state (`Layout::stop`). The emulator
+clears it and goes on. When that happens depends on timing, so it must not change what the guest sees.
 
 Every loop must contain a poll. The verifier rejects a region without one. Loops through several regions are up to the
 decoder: every guest loop must poll.
@@ -157,8 +203,19 @@ the region at any instruction that could change it.
    path, never resume. The emulator then runs the store itself and continues in fresh code, exactly as an interpreter
    would. Protection entries send such stores to the slow path. Stores that only share a page with code may resume.
    If regions jump to each other, a region must also be unlinked before it stops being valid.
-3. Keep the slow path and helper rules above.
+3. Keep the slow path and helper rules above, and the promises for merged checks if it uses them.
 4. Interpret with the same results, cycle counts and polls.
+
+**If several cores share compiled code,** each on its own thread, there are three more:
+
+5. Before code changes, get every core out of compiled code: ask with the stop byte, then wait. Only then change the code
+   and unlink its regions.
+6. Before reading code to compile it, protect its page, **then wait until every core has been out of compiled code once.**
+   Without that wait, a core may have looked at the page's entry just before it was protected, and store just after the
+   code was read. A merged check makes that gap as long as a region, with slow devices in between. No core may read the
+   page's code until the wait is over, even if it finds the page protected already.
+7. Unlinking alone needs neither. A link is one 64-bit entry that is read once, so it can be cleared while others run. But
+   they may still go to the old region a moment later, so keep its memory until all of them have left.
 
 ## Rules the verifier checks
 
@@ -179,16 +236,16 @@ number of rounds. What is left over is correct, only slower.
 
 ## Not tested yet
 
-Guest code that changes. The harness in step 3 adds that. The toy guest in `tests/toy` covers everything else except
-delay slots, which the MIPS programs in `dragoon-mips` cover.
+The toy guest in `tests/toy` covers everything except delay slots, which the MIPS programs in `dragoon-mips` have, and
+changing code and several cores, which the PowerPC programs in `dragoon-ppc` have. No real game has tested any of this in
+an emulator.
 
 ## Not in version 0
 
-- **Merged address checks.** They come next, because checking loads alone costs [15% of run
-  time](x64.md#what-is-left-to-gain). The plan is Poyo's: one check covers a group of accesses, and has no exit of its
-  own. If it fails, each access takes its normal path, so exits stay exact.
-- **Carry and overflow, other rounding modes and floating-point exceptions.** They need real guests to shape them.
+- **Rounding modes, flushing small numbers to zero, floating-point exceptions and vectors.** See
+  [ppc.md](ppc.md#what-is-still-missing-for-poyo).
+- **Carry and overflow.** Decoders compute them with ordinary operations so far.
 - **Entry and link convention.** Each backend has its own. See [decisions.md](decisions.md#one-entry-convention).
-- **Several guest cores.** See [memory-ordering.md](memory-ordering.md).
+- **Memory order between cores** on hosts weaker than x86-64. See [memory-ordering.md](memory-ordering.md).
 - **Registers carried across links.** An optional experiment.
 - **The C API.** `guest.rs` and the tables hold only plain data, ready for it.

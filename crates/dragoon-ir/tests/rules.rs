@@ -16,6 +16,7 @@ fn guest() -> Guest {
         check_value: 0x8000_0000,
         offset_mask: 0x7f_ffff,
         storage: Storage::Bytes,
+        unaligned: false,
         dirty: None,
         protect: None,
     };

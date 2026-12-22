@@ -33,7 +33,7 @@ pub fn load(path: &str) -> Option<(Emu, u64, usize)> {
 }
 
 /// The same hash the capture makes.
-fn hash(s: &State) -> u64 {
+pub fn hash(s: &State) -> u64 {
     let mix = |h: u64, x: &u64| (h ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
     s.regs.iter().chain(&s.fpr).fold(0, mix)
 }

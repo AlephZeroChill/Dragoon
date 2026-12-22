@@ -3,7 +3,7 @@
 
 usage: mutants.py [WORD...]    only bugs whose name or file contains one of the words
 """
-import concurrent.futures, os, pathlib, queue, shutil, subprocess, sys, time
+import concurrent.futures, os, pathlib, queue, shutil, signal, subprocess, sys, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORK = ROOT / "build/mutants"
@@ -19,22 +19,22 @@ BUGS = [
     ("branch drops cycles", "ir/builder", "no: Block) {\n        self.tick();", "no: Block) {\n        self.pending = 0;"),
     ("different incoming values merged", "ir/builder", "_ => Err(()),", "Some(Ok(b)) => Ok(b),\n _ => Err(()),"),
     ("dirty not carried round loops", "ir/builder", "if grew {", "if grew && false {"),
-    ("a condition's opposite is itself", "ir/builder", "(Cmp::Ne, _) => c,", "_ if true => c,"),
+    ("a condition's opposite is itself", "ir/builder", "if op == Cmp::Ne { c } else { self.opposite(c) }", "c"),
     ("opposite of less with the operands in place", "ir/builder", "self.cmp(Cmp::SLe, y, x)", "self.cmp(Cmp::SLe, x, y)"),
-    ("opposite of a comparison of numbers that may be NaN", "ir/builder", "(_, Op::Cmp(Cmp::ULt, x, y)) => self.cmp(Cmp::ULe, y, x),", "(_, Op::Cmp(Cmp::ULt, x, y)) => self.cmp(Cmp::ULe, y, x),\n (_, Op::Cmp(Cmp::FLt, x, y)) => self.cmp(Cmp::FLe, y, x),"),
+    ("opposite of a comparison of numbers that may be NaN", "ir/builder", "Op::Cmp(Cmp::ULt, x, y) => self.cmp(Cmp::ULe, y, x),", "Op::Cmp(Cmp::ULt, x, y) => self.cmp(Cmp::ULe, y, x),\n Op::Cmp(Cmp::FLt, x, y) => self.cmp(Cmp::FLe, y, x),"),
     ("compiled code and critical edges", "x64/lower", "&& preds[e.to.0 as usize] > 1", "&& preds[e.to.0 as usize] > 2"),
     ("sync leaves registers stale", "ir/eval", "for &(r, x) in f.snap(exit).1 {", "for &(r, x) in &f.snap(exit).1[..0] {"),
     ("entry reads placed last", "ir/builder", "let mut insts = b.gets;\n                insts.extend(b.insts);", "let mut insts = b.insts;\n                insts.extend(b.gets);"),
     ("edge arguments assigned one by one", "ir/eval", "zip(args) {\n            v[p.0 as usize] = a;", "zip(&edge.args) {\n            let _ = &args;\n            v[p.0 as usize] = v[a.0 as usize];"),
     ("poll off by one", "ir/eval", "cycles) > m.deadline", "cycles) >= m.deadline"),
     ("poll ignores pending cycles", "ir/eval", "m.cycles + u64::from(f.snap(exit).0.cycles) > m.deadline", "m.cycles > m.deadline"),
-    ("dirty table not set", "ir/eval", "space.dirty[at >> d.shift] = 1;", "let _ = d;"),
+    ("dirty table not set", "ir/eval", "space.dirty[entries(d, at, acc)].fill(1);", "let _ = d;"),
     ("protection ignored", "ir/eval", "(!blocked).then_some(at)", "(!blocked || blocked).then_some(at)"),
-    ("alignment ignored", "ir/eval", "!addr.is_multiple_of(acc.bytes.into()) || ", ""),
+    ("alignment ignored", "ir/eval", "addr.is_multiple_of(s.align(acc.bytes).into()) && ", ""),
     ("load never sign-extends", "ir/eval", "if acc.signed {", "if false {"),
     ("byte order swapped", "ir/eval", "if acc.big { b.fold", "if !acc.big { b.fold"),
     ("resume keeps pending cycles", "ir/eval", "m.cycles -= u64::from(f.snap(exit).0.cycles);\n            Some(x)", "Some(x)"),
-    ("offset not sign-extended", "ir/eval", "wrapping_add(offset as u64)", "wrapping_add(offset as u32 as u64)"),
+    ("offset not sign-extended", "ir/eval", "wrapping_add(offset as u64));\n                    let value", "wrapping_add(offset as u32 as u64));\n                    let value"),
     ("shift not taken modulo the width", "ir/sem", "(b % u64::from(w)) as u32", "(b % 64) as u32"),
     ("signed remainder by zero", "ir/sem", "Bin::RemS if b == 0 => a", "Bin::RemS if b == 0 => 0"),
     ("leading zeros count the upper half", "ir/sem", "a.leading_zeros() - (64 - ty.bits())", "a.leading_zeros()"),
@@ -50,9 +50,9 @@ BUGS = [
     ("link skips the interpreter", "cranelift/lower", "!matches!(how, Leave::Stop(_))", "true"),
     ("computed next pc not written", "cranelift/lower", "(snap.next, self.layout.next)", "(None, self.layout.next)"),
     ("exit applied twice", "cranelift/lower", "as u64 | 1);", "as u64);"),
-    ("compiled code ignores alignment", "cranelift/lower", "let low = u64::from(acc.bytes) - 1;", "let low = 0;"),
+    ("compiled code ignores alignment", "cranelift/lower", "let low = u64::from(s.align(acc.bytes)) - 1;", "let low = 0;"),
     ("compiled code ignores protection", "cranelift/lower", "(Some(a), Some(b)) => Some(self.fb.ins().band(a, b)),", "(Some(a), Some(_)) => Some(a),"),
-    ("compiled store does not mark dirty", "cranelift/lower", "self.fb.ins().store(TRUSTED, one, e, d.offset as i32);", "let _ = (one, e);"),
+    ("compiled store does not mark dirty", "cranelift/lower", "self.fb.ins().store(TRUSTED, one, e, d.offset);", "let _ = (one, e);"),
     ("halves of a doubleword swapped", "cranelift/lower", "acc.bytes == 8 && self.g", "acc.bytes == 9 && self.g"),
     ("slow load not sign-extended", "cranelift/lower", "let v = self.extend(acc, raw, to);\n            self", "let v = self.extend(Access { signed: false, ..acc }, raw, to);\n            self"),
     ("division overflow not guarded", "cranelift/lower", "bad = l.fb.ins().bor(zero, over);", "let _ = over;"),
@@ -63,7 +63,7 @@ BUGS = [
     ("likely slot runs anyway", "mips/lift", "(no, after, !likely)", "(no, after, true)"),
     ("slot that may leave runs before the branch", "mips/lift", "!likely && !slot.exits()", "!likely"),
     ("slot before a likely branch", "mips/lift", "let shared = !likely && ", "let shared = "),
-    ("no poll after a jump", "mips/lift", "self.go_polled(to, if link", "self.go(to, if link"),
+    ("no poll after a jump", "mips/lift", "self.go_polled(pc, to, if link", "self.go(pc, to, if link"),
     ("no poll after a register jump", "mips/lift", "self.b.poll_at(to);", ""),
     ("bgez taken only above zero", "mips/lift", "Test::Gez => (Cmp::SLe, true)", "Test::Gez => (Cmp::SLt, true)"),
     ("link register one instruction early", "mips/lift", "let after = pc.wrapping_add(8);", "let after = pc.wrapping_add(4);"),
@@ -79,7 +79,7 @@ BUGS = [
     ("lwu sign-extends", "mips/lift", "39 => (4, false)", "39 => (4, true)"),
     ("r0 can be written", "mips/lift", "if r != 0 {\n            self.b.write", "if true {\n            self.b.write"),
     ("mthi and mtlo swapped", "mips/lift", "w.funct() == 17 { HI }", "w.funct() == 19 { HI }"),
-    ("which NaN: the second operand", "ir/sem", "() if is_nan(ty, a) => a | quiet,\n        () if is_nan(ty, b) => b | quiet,", "() if is_nan(ty, b) => b | quiet,\n        () if is_nan(ty, a) => a | quiet,"),
+    ("which NaN: the second operand", "ir/sem", "from.iter().find(", "from.iter().rev().find("),
     ("which NaN: the default one is positive", "ir/sem", "1 << (ty.bits() - 1) | exponent | quiet", "exponent | quiet"),
     ("a double's NaN made single drops its payload", "ir/sem", "format(to).1 | payload", "format(to).1 | (payload & 0)"),
     ("nearest rounds halves away from zero", "ir/sem", "x.round_ties_even()", "x.round()"),
@@ -117,14 +117,14 @@ BUGS = [
     ("x64: deeper frame not undone by a link", "x64/emit", "Alu::Add, true, Rm::R(RSP), extra", "Alu::Add, true, Rm::R(RSP), 0"),
     ("x64: link forgets the registers", "x64/emit", "self.write(s, regs);\n        let extra", "let extra"),
     ("x64: link forgets pending cycles", "x64/emit", "self.tick(snap.cycles);", ""),
-    ("x64: link ignores the pc it finds", "x64/emit", "self.cold(Some(Cc::NE));\n        self.exit(s, kind, regs);", "self.cold(Some(Cc::O));\n        self.exit(s, kind, regs);"),
+    ("x64: link ignores the pc it finds", "x64/emit", "self.cold(Some(Cc::NE));\n        Rm::M(Mem { disp: entry.disp + 8", "self.cold(Some(Cc::O));\n        Rm::M(Mem { disp: entry.disp + 8"),
     ("x64: spilled register written as 32 bits", "x64/emit", "a.fload(bytes == 8, FTEMP, slot(from));", "a.fload(false, FTEMP, slot(from));"),
     ("x64: large constant loses its upper half", "x64/emit", "(x >> 32) as i32);\n            }", "0);\n            }"),
     ("x64: address not checked", "x64/emit", "self.big(None, p.wide, p.mask, temp);", "self.big(None, p.wide, 0, temp);"),
-    ("x64: alignment ignored", "x64/lower", "let low = u64::from(acc.bytes) - 1;", "let low = 0;"),
+    ("x64: alignment ignored", "x64/lower", "let low = u64::from(space.align(acc.bytes)) - 1;", "let low = 0;"),
     ("x64: protection ignored", "x64/emit", "self.asm().cmp_byte(at, 0);\n            self.cold(Some(Cc::NE));", "self.asm().cmp_byte(at, 0);\n            self.cold(Some(Cc::O));"),
-    ("x64: store does not mark dirty", "x64/emit", "self.asm().store_imm(1, at, 1);", "let _ = at;"),
-    ("x64: one table index for two sizes", "x64/emit", "index.is_none_or(|i| i.1 != t.shift)", "index.is_none()"),
+    ("x64: store does not mark dirty", "x64/emit", "let at = entry(self, t, byte);\n            self.asm().store_imm(1, at, 1);", "let _ = entry(self, t, byte);"),
+    ("x64: one table index for two sizes", "x64/emit", "if shifted != Some((t.shift, byte)) {", "if shifted.is_none_or(|x: (u8, i32)| x.1 != byte) {"),
     ("x64: halves of a doubleword swapped", "x64/lower", "let halves = acc.bytes == 8", "let halves = acc.bytes == 9"),
     ("x64: bytes within a word in host order", "x64/emit", "if p.flip != 0 {", "if p.flip == 9 {"),
     ("x64: constant store in the wrong byte order", "x64/lower", "let x = if p.swap { x.swap_bytes() } else { x >> unused };", "let x = x >> unused;"),
@@ -145,6 +145,117 @@ BUGS = [
     ("x64: edge with moves left out", "x64/emit", ".all(|(_, Edit::Move { from, to })| from == to)", ".all(|_| true)"),
     ("x64: condition sign-extended as itself", "x64/lower", "Cast::SExt if from == Type::I1 => {\n                let a = self.int(x);\n                self.change(M::Neg(wide), a, &[])", "Cast::SExt if from == Type::I1 => {\n                let a = self.int(x);\n                a"),
     ("x64: 64-bit mask treated as 32 bits", "x64/lower", "op == Bin::And && c >> 32 == 0", "op == Bin::And"),
+    ("checks: a value written back later counts as the old one", "ir/checks", "now[r.0 as usize] = Some(same[x.0 as usize])", "{ now[r.0 as usize].get_or_insert(same[x.0 as usize]); }"),
+    ("checks: what a helper changes stays known", "ir/checks", "now[r.0 as usize] = None);", "drop(r));"),
+    ("checks: what a loop writes stays known", "ir/checks", ".filter(|x| *x.1).for_each(|(a, _)| *a = None);", ".filter(|_| false).for_each(|(a, _)| *a = None);"),
+    ("checks: only one way into a block looked at", "ir/checks", "*a = a.filter(|_| a == b)", "drop((a, b))"),
+    ("checks: difference taken as a sum", "ir/checks", "moved(a, c.checked_neg()?)", "moved(a, c)"),
+    ("checks: cut sums taken as whole ones", "ir/checks", "Some(Origin { cut: true, lo: o.offset, hi: o.offset + 1, ..o })", "Some(Origin { cut: false, lo: o.offset, hi: o.offset + 1, ..o })"),
+    ("checks: value a cut sum depends on left out", "ir/checks", "Some(Origin { cut: true, lo: o.offset, hi: o.offset + 1, ..o })", "Some(Origin { cut: true, ..o })"),
+    ("checks: weaker alignment follows from any", "ir/checks", "(start - g.phase) % new.align.min(g.align) == 0 && ", ""),
+    ("checks: stricter alignment forgotten", "ir/checks", "(g.align, g.phase) = (new.align, new.phase);", ""),
+    ("checks: tables before addresses", "ir/checks", "Reverse((g.block, g.at, g.tables))", "Reverse((g.block, g.at, !g.tables))"),
+    ("checks: tables where the address is not yet known", "ir/checks", "if a.block == g.block { a.at <= g.at } else { p.cfg.dominates(a.block, g.block) }", "a.block == g.block || a.block != g.block"),
+    ("checks: groups cover blocks they do not dominate", "ir/checks", "&& self.cfg.dominates(g.block, new.block)", ""),
+    ("checks: groups of another space", "ir/checks", "(g.space, g.tables) == (new.space, new.tables)", "g.tables == new.tables"),
+    ("checks: table check covers less than its stores", "ir/checks", "(g.lo, g.hi) = (lo, hi);", "(g.lo, g.hi) = (lo, g.hi);"),
+    ("checks: address check dropped under a table check", "ir/checks", "keep[a] |= keep[t];", "let _ = (a, t);"),
+    ("checks: stores need no tables", "ir/checks", "(true, false) => Known::Address,", "(true, false) => Known::Fast,"),
+    ("checks: start not rounded down", "ir/checks", "g.phase + (g.lo - g.phase).div_euclid(align) * align", "g.lo"),
+    ("checks: end moved with the base", "ir/checks", "hi: (g.hi - at) as i32", "hi: g.hi as i32"),
+    ("checks: alignment of a table check too strict", "ir/checks", "1 << off.trailing_zeros().min(self.align.trailing_zeros())", "self.align as u8"),
+    ("checks: constant addresses not checked", "ir/checks", "s.plain(start).filter(|_| ", "Some(start & s.offset_mask).filter(|_| "),
+    ("checks: constant addresses may be misaligned", "ir/checks", ".filter(|_| start.is_multiple_of(align.into()))", ""),
+    ("checks: last byte's entry forgotten", "ir/guest", "chain([end])", "chain([lo])"),
+    ("checks: entries skipped", "ir/guest", "step_by(1 << self.shift)", "step_by(2 << self.shift)"),
+    ("checks: one entry for too long a range", "ir/guest", "hi - lo <= i32::from(align)", "hi - lo <= 8 * i32::from(align)"),
+    ("x64: check ends too late", "x64/emit", "space.piece().unwrap() - (i64::from(r.hi) - i64::from(r.lo)) as u64", "space.piece().unwrap() - (i64::from(r.hi) - i64::from(r.lo)) as u64 + 8"),
+    ("x64: check ends too early", "x64/emit", "space.piece().unwrap() - (i64::from(r.hi) - i64::from(r.lo)) as u64", "space.piece().unwrap() - (i64::from(r.hi) - i64::from(r.lo)) as u64 - 8"),
+    ("x64: check ignores alignment", "x64/emit", "self.asm().rorx(wide, TEMP, Rm::R(TEMP), shift as u8);", "self.asm().shift_imm(Shift::Shr, wide, TEMP, shift as u8);"),
+    ("x64: check forgets its offset", "x64/emit", "self.subtract(wide, base.unwrap(), r.lo,", "self.subtract(wide, base.unwrap(), 0,"),
+    ("x64: check ignores protection", "x64/emit", "self.asm().cmp_byte(at, 0);\n                    self.cold(Some(Cc::NE));", "let _ = at;"),
+    ("x64: check does not mark", "x64/emit", "if mark {\n                    self.asm().store_imm(1, at, 1);", "if mark {\n                    let _ = at;"),
+    ("x64: check keeps the index for another table", "x64/emit", "if shifted != Some(t.shift) {\n                    for", "if shifted.is_none() {\n                    for"),
+    ("x64: check takes the first entry for all", "x64/emit", "(0..others.len() as i32).map(|i| entry(first, i))", "(0..others.len() as i32).map(|_| entry(first, 0))"),
+    ("x64: check of a constant range one entry short", "x64/emit", "let last = at + (r.hi - 1 - r.lo);", "let last = at;"),
+    ("x64: check does not say it needs a register", "x64/lower", "two = |t: ByteMap| t.points(r.lo, r.hi, r.align).nth(1).is_some();", "two = |t: ByteMap| t.points(r.lo, r.hi, r.align).nth(2).is_some();"),
+    ("x64: byte at a constant address", "x64/emit", "unwrap() ^ i32::from(p.flip)", "unwrap()"),
+    ("x64: constant address of a device taken as memory", "x64/lower", "None => Some(Fixed { addr, at: None }),", "None => Some(Fixed { addr, at: Some(0) }),"),
+    ("x64: constant address may be misaligned", "x64/lower", ".filter(|_| addr.is_multiple_of(align.into()))", ""),
+    ("x64: slow path gets the wrong constant address", "x64/emit", "(self.fixed(to.fixed.unwrap().addr), 0)", "(self.fixed(to.fixed.unwrap().addr), to.offset)"),
+    ("x64: checked store ignores protection", "x64/lower", "let looks = store.is_some() && to.known != Known::Fast;", "let looks = store.is_some() && to.known == Known::Nothing;"),
+    ("x64: failed check looks like a guard", "x64/exits", "Kind::Check => Why::Check", "Kind::Check => Why::Guard"),
+    ("compiled check ignores alignment", "cranelift/lower", "let ok = self.fb.ins().band(inside, aligned);", "let ok = { let _ = aligned; inside };"),
+    ("compiled check ends too late", "cranelift/lower", "s.piece().unwrap() - (i64::from(hi)", "s.piece().unwrap() + 8 - (i64::from(hi)"),
+    ("compiled check does not mark", "cranelift/lower", "self.fb.ins().store(TRUSTED, one, e, t.offset);", "let _ = (one, e);"),
+    ("compiled check ignores protection", "cranelift/lower", "fail_unless(self, ok);\n            }", "let _ = ok;\n            }"),
+    ("compiled checked store ignores protection", "cranelift/lower", "target.2 != Known::Fast", "target.2 == Known::Nothing"),
+
+    ("last byte's entry forgotten", "ir/eval", "(at + acc.bytes as usize - 1) >> t.shift", "at >> t.shift"),
+    ("which NaN: the sum's before the factors'", "ir/sem", "fix_nan(ty, &[a, b, c], r)", "fix_nan(ty, &[c, a, b], r)"),
+    ("checks: range of tables longer than one entry", "ir/checks", "s.protect.map_or(SPAN, |t| 1 << t.shift)", "SPAN"),
+    ("loops: registers read again though not written back", "ir/shape", "if inside.is_none() {\n                b.reload", "{\n                b.reload"),
+    ("direct link of a misaligned pc", "runtime/lib", "rotate_right(self.shift.into())", "wrapping_shr(self.shift.into())"),
+
+    ("x64: stop byte ignored", "x64/emit", "self.asm().cmp_byte(state(stop), 0);\n                    self.cold(Some(Cc::NE));", "let _ = stop;"),
+    ("x64: misaligned store marks one entry", "x64/emit", "in dirty.into_iter().flat_map(|t| ends(t)", "in dirty.into_iter().flat_map(|t| ends(t).take(1)"),
+    ("x64: misaligned store looks at one entry", "x64/emit", "in protect.into_iter().flat_map(|t| ends(t)", "in protect.into_iter().flat_map(|t| ends(t).take(1)"),
+    ("x64: ends of a constant access share an entry", "x64/emit", "f.at.unwrap() >> t.shift == (f.at.unwrap() + p.last) >> t.shift", "f.at.unwrap() >= 0"),
+    ("x64: misaligned store without a register for the index", "x64/lower", "&& !(direct && same && last == 0)", "&& !(direct && same) && (index == 0 || last == 0)"),
+    ("x64: computed pc misaligned", "x64/emit", "self.asm().rorx(wide, TEMP, Rm::R(TEMP), links.shift);", "self.asm().shift_imm(Shift::Shr, wide, TEMP, links.shift);"),
+    ("x64: computed pc beyond the links", "x64/emit", "links.count as i32);\n                self.cold(Some(Cc::AE));", "links.count as i32);\n                self.cold(Some(Cc::A));"),
+    ("x64: links start at 0", "x64/emit", "self.subtract_low(TEMP, pc, 0, links.start)", "self.subtract_low(TEMP, pc, 0, 0)"),
+    ("x64: empty link taken", "x64/emit", "self.asm().test(true, TEMP, TEMP);\n        self.cold(Some(Cc::E));", "self.asm().test(true, TEMP, TEMP);\n        self.cold(Some(Cc::O));"),
+    ("x64: tables counted from the shifted pointer", "x64/emit", "i64::from(t.offset) + i64::from(self.unbias(space))", "i64::from(t.offset) + i64::from(self.unbias(space) & i32::from(space))"),
+    ("x64: check of an open space knows no mirrors", "x64/emit", "if space.open() && space.offset_mask != u32::MAX.into() {", "if false {"),
+    ("x64: check does not ask for the space's pointer", "x64/lower", "[r.space != 0 && tables().any(|t| t.base == Base::Memory), ", "[r.space != 0 && tables().all(|t| t.base == Base::State), "),
+    ("x64: NaN of the second factor first", "x64/lower", "let from = [b, a, c].map(", "let from = [a, b, c].map("),
+    ("x64: fused subtraction adds", "x64/emit", "a.fma(sub, double,", "a.fma(sub && !sub, double,"),
+    ("compiled code ignores the stop byte", "cranelift/lower", "ok = self.fb.ins().band(ok, on);", "let _ = on;"),
+    ("compiled misaligned store looks at one entry", "cranelift/lower", "if space.unaligned && acc.bytes > 1 {", "if space.unaligned && acc.bytes > 8 {"),
+    ("compiled computed pc misaligned", "cranelift/lower", "self.fb.ins().rotr_imm_u(i, i64::from(links.shift))", "self.fb.ins().ushr_imm_u(i, i64::from(links.shift))"),
+    ("compiled computed pc beyond the links", "cranelift/lower", "inside.map_or(some, |inside| self.fb.ins().band(inside, some))", "inside.map_or(some, |_| some)"),
+    ("compiled empty link taken", "cranelift/lower", "icmp_imm_u(IntCC::NotEqual, code, 0)", "icmp_imm_u(IntCC::NotEqual, code, 1)"),
+    ("compiled check of an open space knows no mirrors", "cranelift/lower", "if s.open() {", "if false {"),
+    ("compiled tables counted from the wrong space", "cranelift/lower", "Base::Memory => self.bases[space].unwrap()", "Base::Memory => self.bases[space].or(self.bases[0]).filter(|_| space == 0).unwrap_or(self.state)"),
+    ("compiled fused operation gives the last NaN", "cranelift/lower", "for x in [c, b, a] {", "for x in [a, b, c] {"),
+    ("compiled fused subtraction adds", "cranelift/lower", "let term = if sub {", "let term = if !sub {"),
+
+    ("PowerPC: branch to itself does not poll", "ppc/lift", "if to <= pc {\n                    self.b.poll();", "if to < pc {\n                    self.b.poll();"),
+    ("PowerPC: forward branch polls", "ppc/lift", "if to <= pc {\n                    self.b.poll();", "{\n                    self.b.poll();"),
+    ("PowerPC: computed branch does not poll", "ppc/lift", "self.b.poll_at(v);", ""),
+    ("PowerPC: branch counts no cycle", "ppc/lift", "self.b.cycles(1);\n        let no", "let no"),
+    ("PowerPC: count reaching zero mixed up", "ppc/lift", "if how & 2 != 0 { Cmp::Eq } else { Cmp::Ne }", "if how & 2 != 0 { Cmp::Ne } else { Cmp::Eq }"),
+    ("PowerPC: branch on the opposite", "ppc/lift", "if how & 8 != 0 { c }", "if how & 8 == 0 { c }"),
+    ("PowerPC: blrl goes where it links", "ppc/lift", "Some(self.b.bin_imm(Bin::And, v, !3))", "Some(if link { self.b.iconst(Type::I32, after.into()) } else { self.b.bin_imm(Bin::And, v, !3) })"),
+    ("PowerPC: insertion clears the rest", "ppc/lift", "Bin::And, old, (!mask).into()", "Bin::And, old, 0"),
+    ("PowerPC: rotation taken as a shift", "ppc/lift", "if mask & !(u32::MAX << n) == 0 =>", "if mask & !(u32::MAX << n) < 4 =>"),
+    ("PowerPC: sraw carries for positive numbers", "ppc/lift", "self.b.bin(Bin::And, lost, negative)", "self.b.bin(Bin::Or, lost, negative)"),
+    ("PowerPC: carry of a subtraction to zero", "ppc/lift", "self.b.cmp(Cmp::ULe, x, y)", "self.b.cmp(Cmp::ULt, x, y)"),
+    ("PowerPC: carry of an addition of zero", "ppc/lift", "self.b.cmp(Cmp::ULt, v, x)", "self.b.cmp(Cmp::ULe, v, x)"),
+    ("PowerPC: impossible quotient is always zero", "ppc/lift", "self.b.bin_imm(Bin::ShrS, x, 31)", "self.b.bin_imm(Bin::ShrU, x, 31)"),
+    ("PowerPC: less read from the sign", "ppc/lift", "Bin::And, v, 1 << 62", "Bin::And, v, 1 << 63"),
+    ("PowerPC: unordered confused with less", "ppc/lift", "Bin::And, v, 3)", "Bin::And, v, 1)"),
+    ("PowerPC: comparison remembered past mcrf", "ppc/lift", "self.compared[d as usize] = self.compared[s as usize];", ""),
+    ("PowerPC: comparison remembered past mtcrf", "ppc/lift", "self.compared[field as usize] = Compared::Bits(bits);", ""),
+    ("PowerPC: single remembered past a double", "ppc/lift", "self.singles[r as usize] = None;", ""),
+    ("PowerPC: loaded signaling NaN stored again", "ppc/lift", "Single { v, loaded: true }", "Single { v, loaded: false }"),
+    ("PowerPC: base updated before the store", "ppc/lift", "self.b.store(Access { space: MEMORY, bytes, big, signed: false }, base, offset, v);\n                self.update(a, base, offset, update);", "self.update(a, base, offset, update);\n                self.b.store(Access { space: MEMORY, bytes, big, signed: false }, base, offset, v);"),
+    ("PowerPC: dcbz where the address says", "ppc/lift", "self.b.bin_imm(Bin::And, base, !31)", "base"),
+    ("PowerPC: fsel of zero", "ppc/lift", "self.b.cmp(Cmp::FLe, zero, x)", "self.b.cmp(Cmp::FLt, zero, x)"),
+    ("PowerPC: fnmadd changes a NaN's sign", "ppc/lift", "self.b.select(nan, v, other)", "self.b.select(nan, other, other)"),
+    ("PowerPC: NaN to an integer", "ppc/lift", "self.b.select(nan, least, v)", "self.b.select(nan, v, v)"),
+    ("PowerPC: single result in one half", "ppc/lift", "self.b.write(Reg(PS1 + u16::from(r)), wide);", ""),
+    ("PowerPC: floating point without its assumption", "ppc/lift", "b.assume(Type::I32, FLOATS, 1);", ""),
+    ("PowerPC: addis forgets to shift", "ppc/decode", "15 => sum(base, high)", "15 => sum(base, signed)"),
+    ("PowerPC: r0 as a base", "ppc/decode", "let base = if a == 0 { Imm(0) } else { Reg(a) };\n    let sum = |a, y|", "let base = Reg(a);\n    let sum = |a, y|"),
+    ("PowerPC: andi. does not compare", "ppc/decode", "28 => logic(Bin::And, unsigned, true)", "28 => logic(Bin::And, unsigned, false)"),
+    ("PowerPC: mask does not go round", "ppc/decode", "else { from | to }", "else { from & to }"),
+    ("PowerPC: lha without a sign", "ppc/decode", "5 => load(2, true)", "5 => load(2, false)"),
+    ("PowerPC: stfiwx converts", "ppc/decode", "width: Width::Word", "width: Width::Single"),
+    ("PowerPC: fnmsub adds", "ppc/decode", "(30, _) => fused(true, true)", "(30, _) => fused(false, true)"),
+    ("PowerPC: crandc without the c", "ppc/decode", "129 => logic(Bin::And, true, false)", "129 => logic(Bin::And, false, false)"),
+    ("PowerPC: mtcrf from the other end", "ppc/lift", "fields >> (7 - f)", "fields >> f"),
 ]
 
 
@@ -156,18 +267,30 @@ def attempt(copy, bug):
     if old and old not in text:
         return "OUT OF DATE: text to replace not found"
     # The MIPS programs test the backends too: the toy guest has no delay slots.
-    crates = {"cranelift": [crate, "mips"], "x64": [crate, "mips"], "runtime": ["cranelift", "x64", "mips"], "ir": ["ir", "x64"]}.get(crate, [crate])
+    crates = {"cranelift": [crate, "mips", "ppc"], "x64": [crate, "mips", "ppc"], "runtime": ["cranelift", "x64", "mips", "ppc"], "ir": ["ir", "x64"]}.get(crate, [crate])
+    if name.startswith(("checks", "loops")):
+        crates += ["mips", "ppc"]
     cargo = ["cargo", "test", "-q", "-j2", "--offline", *(f"-pdragoon-{c}" for c in crates), "--test", "random"]
+    if "ir" in crates:
+        cargo += ["--test", "checks"]
     # Only the tests that run this backend.
     only = {"cranelift": ["--", "--skip", "x64"], "x64": ["--", "--skip", "cranelift"]}.get(crate, [])
     try:
         src.write_text(text.replace(old, new) if old else text)
         if subprocess.run(cargo + ["--no-run"], cwd=copy, capture_output=True).returncode:
             return "DOES NOT COMPILE"
-        failed = subprocess.run(cargo + only, cwd=copy, capture_output=True, timeout=20).returncode
+        quiet = subprocess.DEVNULL
+        test = subprocess.Popen(cargo + only, cwd=copy, stdout=quiet, stderr=quiet, start_new_session=True)
+        try:
+            failed = test.wait(timeout=90)
+        finally:
+            # Cargo's children too, or a test that never ends would go on after this.
+            if test.poll() is None:
+                os.killpg(test.pid, signal.SIGKILL)
+                test.wait()
         return "caught" if failed else "MISSED" if old else "passes"
     except subprocess.TimeoutExpired:
-        return "caught"  # It never left a region.
+        return "endless"  # It never left a region.
     finally:
         src.write_text(text)
 
@@ -202,6 +325,6 @@ if __name__ == "__main__":
         for f in [pool.submit(worker, n, todo, results) for n in range(pool._max_workers)]:
             f.result()
     # Without a bug the tests must pass; with one they must not.
-    wrong = [b[0] for b in clean if results[b[0]] != "passes"] + [b[0] for b in bugs if results[b[0]] != "caught"]
+    wrong = [b[0] for b in clean if results[b[0]] != "passes"] + [b[0] for b in bugs if results[b[0]] not in ("caught", "endless")]
     print(f"{len(bugs)} bugs, {len(wrong)} wrong", *wrong, sep="\n  ")
     sys.exit(bool(wrong))

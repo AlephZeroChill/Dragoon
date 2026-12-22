@@ -8,8 +8,8 @@
 //! all an exit costs here: `emit` writes their places in a table.
 
 use crate::asm::{Alu, Cc, Fp, RAX, RCX, RDX, Shift};
-use dragoon_ir::guest::{Reg, Storage};
-use dragoon_ir::ir::{Access, Bin, Cast, Cmp, Edge, Function, Leave, Op, Pc, Snap, Term, Type, Un, Value};
+use dragoon_ir::guest::{Base, ByteMap, Reg, SpaceId, Storage};
+use dragoon_ir::ir::{Access, Bin, Cast, Cmp, Edge, Function, Known, Leave, Op, Pc, Snap, Term, Type, Un, Value};
 use dragoon_runtime::Setup;
 use regalloc2::{
     Block, Inst, InstRange, Operand, OperandConstraint, OperandKind, OperandPos, PReg, PRegSet, RegClass, VReg,
@@ -57,6 +57,8 @@ pub(crate) enum M {
     Clz(bool),
     /// d, a, b
     F(Fp, bool),
+    /// d=b, a, c: a * b + c, or minus it
+    Fma { sub: bool, double: bool },
     /// d, a
     FSqrt(bool),
     /// d, a: mode, double
@@ -79,10 +81,13 @@ pub(crate) enum M {
     Get { reg: Reg, float: bool },
     /// d: the pointer to a memory space
     Base(u8),
-    /// d, address, the space's pointer if it has no fixed register, a temporary if the plan says so, the exit's
-    Load { acc: Access, offset: i32, to: Type, float: bool, exit: Snap },
-    /// address, value unless constant, pointer, temporaries, the exit's
-    Store { acc: Access, offset: i32, value: Stored, exit: Snap },
+    /// d, address unless constant, the space's pointer if it has no fixed register, a temporary if the plan says so, the
+    /// exit's
+    Load { to: Target, ty: Type, float: bool, exit: Snap },
+    /// address unless constant, value unless constant, pointer, temporaries, the exit's
+    Store { to: Target, value: Stored, exit: Snap },
+    /// address unless constant, the space's pointer if it `needs` that, a temporary if it `needs` one, the exit's
+    Check(Range, Snap),
     /// the condition's, the exit's
     Guard(Cond, Snap),
     /// none
@@ -99,6 +104,38 @@ pub(crate) enum M {
     Jump,
     /// the condition's
     Branch(Cond),
+}
+
+/// Which memory an access is for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Target {
+    pub acc: Access,
+    pub offset: i32,
+    pub known: Known,
+    /// If the address is constant.
+    pub fixed: Option<Fixed>,
+}
+
+/// A constant address.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fixed {
+    /// With the offset.
+    pub addr: u64,
+    /// Where it is in the space, if the access is aligned and in plain memory. Otherwise it always takes the slow path.
+    pub at: Option<i32>,
+}
+
+/// The memory that a check is for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Range {
+    pub space: u8,
+    pub lo: i32,
+    pub hi: i32,
+    pub align: u8,
+    /// Whether to check the tables, and not the address.
+    pub tables: bool,
+    /// Where `lo` is in the space, if the address is constant.
+    pub at: Option<i32>,
 }
 
 /// What a store writes.
@@ -152,6 +189,12 @@ pub(crate) struct Plan {
     pub direct: bool,
     /// Temporaries a store or a load needs.
     pub temps: usize,
+    /// The tables a store has to look at: the one for protection, and the one for dirty marks.
+    pub tables: [Option<ByteMap>; 2],
+    /// The last of its bytes that may have an entry of its own.
+    pub last: i32,
+    /// Whether it can take the slow path.
+    pub exit: bool,
 }
 
 /// Whether the pointer to the first space, which has a register of its own, is moved so that a guest address can be added
@@ -169,14 +212,34 @@ pub(crate) fn simm(x: u64) -> Option<i32> {
     i32::try_from(x as i64).ok()
 }
 
-pub(crate) fn plan(s: &Setup, acc: Access, store: bool, constant: bool, float: bool) -> Plan {
+/// The space's place for the constant address of an access, or of the start of a check. None if it needs a register.
+pub(crate) fn fixed(s: &Setup, space: SpaceId, addr: u64, align: u8) -> Option<Fixed> {
+    let moved = if space.0 == 0 { bias(s).unwrap_or(0) } else { 0 };
+    let space = &s.guest.spaces[space.0 as usize];
+    let addr = space.addr.cut(addr);
+    match space.plain(addr).filter(|_| addr.is_multiple_of(align.into())) {
+        Some(at) => {
+            let at = i32::try_from(at).ok()?;
+            i32::try_from(i64::from(at) - moved).ok()?;
+            Some(Fixed { addr, at: Some(at) })
+        }
+        None => Some(Fixed { addr, at: None }),
+    }
+}
+
+/// `store` says if it is one of a constant.
+pub(crate) fn plan(s: &Setup, to: &Target, store: Option<bool>, float: bool) -> Plan {
+    let acc = to.acc;
     let index = acc.space.0 as usize;
     let space = &s.guest.spaces[index];
-    let wide = space.addr == Type::I64;
-    let low = u64::from(acc.bytes) - 1;
+    let low = u64::from(space.align(acc.bytes)) - 1;
     // Nothing to check if there is no mask at all.
+    let known = to.known != Known::Nothing || to.fixed.is_some();
     let (mask, value) = (space.addr.cut(space.check_mask | low), space.check_value & !low);
     let free = space.addr.cut(!mask);
+    let mask = if known { 0 } else { mask };
+    // The lower half of an address that needs no check says where in the space it is, if that is no larger.
+    let wide = space.addr == Type::I64 && !(known && free <= u32::MAX.into());
     let cut = (free & !space.offset_mask != 0).then_some(space.offset_mask);
     let (flip, swap) = match space.storage {
         Storage::Bytes => (0, acc.big && acc.bytes > 1),
@@ -188,18 +251,33 @@ pub(crate) fn plan(s: &Setup, acc: Access, store: bool, constant: bool, float: b
     // The first one holds large constants and table indexes, the second one a value on its way to memory.
     let fits = |x: u64| !wide || simm(x).is_some();
     let mut temps = usize::from(!fits(mask) || !fits(value) || cut.is_some_and(|c| c >> 32 != 0));
-    if store {
-        let shifts = [space.protect, space.dirty].map(|t| t.map(|t| t.shift));
-        let same = shifts[0].is_none() || shifts[1].is_none() || shifts[0] == shifts[1];
-        if shifts != [None, None] && !(direct && same) {
-            temps = 1;
-        }
-        if halves && !constant && !float {
-            temps = 2;
-        }
+    let looks = store.is_some() && to.known != Known::Fast;
+    let tables = [space.protect, space.dirty].map(|t| t.filter(|_| looks));
+    let shifts = tables.map(|t| t.map(|t| t.shift));
+    let same = shifts[0].is_none() || shifts[1].is_none() || shifts[0] == shifts[1];
+    let last = if space.unaligned { i32::from(acc.bytes) - 1 } else { 0 };
+    if shifts != [None, None] && !(direct && same && last == 0) {
+        temps = 1;
+    }
+    if halves && store == Some(false) && !float {
+        temps = if shifts == [None, None] { temps + 1 } else { 2 };
     }
     let plus = (value & space.offset_mask) as i32;
-    Plan { wide, mask, value, cut, plus, flip, swap, halves, direct, temps }
+    let exit = mask != 0 || to.fixed.is_some_and(|f| f.at.is_none()) || tables[0].is_some();
+    Plan { wide, mask, value, cut, plus, flip, swap, halves, direct, temps, tables, last, exit }
+}
+
+/// Whether a check needs the space's pointer in a register, and a temporary: for a large constant, or if its ends have
+/// different places in a table.
+pub(crate) fn needs(s: &Setup, r: &Range) -> [bool; 2] {
+    let space = &s.guest.spaces[r.space as usize];
+    if r.tables {
+        let tables = || [space.protect, space.dirty].into_iter().flatten();
+        let two = |t: ByteMap| t.points(r.lo, r.hi, r.align).nth(1).is_some();
+        return [r.space != 0 && tables().any(|t| t.base == Base::Memory), r.at.is_none() && tables().any(two)];
+    }
+    let large = |x| simm(x).is_none();
+    [false, space.addr == Type::I64 && (large(space.check_value) || large(space.piece().unwrap()))]
 }
 
 /// `x`, a value of this many bytes, as it is in host memory; or the other way round.
@@ -425,6 +503,7 @@ impl Lower<'_> {
                     [x, y].into_iter().for_each(|x| self.count_float(x))
                 }
                 Op::Bin(_, x, y) | Op::Cmp(_, x, y) => [x, y].into_iter().for_each(|x| self.count_int(x)),
+                Op::Fma { a, b, c, .. } => [a, b, c].into_iter().for_each(|x| self.count_float(x)),
                 Op::Un(Un::Clz | Un::SExt8 | Un::SExt16, x) => self.count_int(x),
                 Op::Cast(Cast::FToF | Cast::FToS, x) | Op::Un(_, x) => self.count_float(x),
                 Op::Cast(_, x) => self.count_int(x),
@@ -433,7 +512,7 @@ impl Lower<'_> {
                     [x, y].into_iter().for_each(|x| self.count_int(x));
                 }
                 Op::Guard { cond, .. } => self.count_cond(cond),
-                Op::Load { base, .. } => self.count_int(base),
+                Op::Load { base, .. } | Op::Check { base, .. } => self.count_int(base),
                 Op::Store { base, value, .. } => {
                     self.count_int(base);
                     self.uses[value.0 as usize].all += 1;
@@ -562,8 +641,11 @@ impl Lower<'_> {
     fn entry(&mut self) {
         for b in &self.f.blocks {
             for &v in &b.insts {
-                if let Op::Load { acc, .. } | Op::Store { acc, .. } = self.f.inst(v).op {
-                    let i = acc.space.0 as usize;
+                if let Op::Load { acc: Access { space, .. }, .. }
+                | Op::Store { acc: Access { space, .. }, .. }
+                | Op::Check { space, .. } = self.f.inst(v).op
+                {
+                    let i = space.0 as usize;
                     if i != 0 && self.bases[i] == VReg::invalid() {
                         self.bases[i] = self.make(M::Base(i as u8), RegClass::Int, &[]);
                     }
@@ -769,6 +851,14 @@ impl Lower<'_> {
                 };
                 self.make(M::F(op, self.wide(x)), RegClass::Float, &regs)
             }
+            Op::Fma { sub, a, b, c } => {
+                // Of several NaNs the processor takes the first in this form's order, which begins with the second operand.
+                let from = [b, a, c].map(|x| used(self.float(x)));
+                let d = self.fresh(RegClass::Float);
+                let ops = [Operand::reg_reuse_def(d, 1), from[0], from[1], from[2]];
+                self.push(M::Fma { sub, double: i.ty == Some(Type::I64) }, &ops);
+                d
+            }
             Op::Bin(op, x, y) => self.bin(op, x, y),
             Op::Un(op, x) => self.un(op, x),
             Op::Cast(op, x) => match self.cast(op, x, i.ty.unwrap()) {
@@ -793,23 +883,46 @@ impl Lower<'_> {
                 let float = self.floats(v);
                 self.make(M::Get { reg, float }, class(float), &[])
             }
-            Op::Load { acc, base, offset, exit } => {
-                let to = i.ty.unwrap();
-                let plain = u32::from(acc.bytes) * 8 == to.bits() && !plan(self.s, acc, false, false, true).swap;
+            Op::Load { acc, base, offset, known, exit } => {
+                let ty = i.ty.unwrap();
+                let mut ops = vec![];
+                let to = self.target(acc, base, offset, known, &mut ops);
+                let plain = u32::from(acc.bytes) * 8 == ty.bits() && !plan(self.s, &to, None, true).swap;
                 let float = plain && self.floats(v);
-                let plan = plan(self.s, acc, false, false, float);
-                let mut ops = vec![used(self.int(base))];
+                let plan = plan(self.s, &to, None, float);
                 self.memory(acc, &plan, &mut ops);
-                if plan.mask != 0 {
+                if plan.exit {
                     self.exit(exit, &mut ops, false);
                 }
                 let d = self.fresh(class(float));
                 ops.insert(0, made(d));
-                self.push(M::Load { acc, offset, to, float, exit }, &ops);
+                self.push(M::Load { to, ty, float, exit }, &ops);
                 d
             }
-            Op::Store { acc, base, offset, value, exit } => {
-                self.store(acc, base, offset, value, exit);
+            Op::Store { acc, base, offset, value, known, exit } => {
+                let mut ops = vec![];
+                let to = self.target(acc, base, offset, known, &mut ops);
+                self.store(to, value, exit, ops);
+                return;
+            }
+            Op::Check { space, base, lo, hi, align, tables, exit } => {
+                let start = self.constant(base).map(|x| x.wrapping_add(lo as u64));
+                let at = start.filter(|_| tables).and_then(|x| fixed(self.s, space, x, 1)?.at);
+                let range = Range { space: space.0, lo, hi, align, tables, at };
+                let mut ops = vec![];
+                if at.is_none() {
+                    ops.push(used(self.int(base)));
+                }
+                let [pointer, temp] = needs(self.s, &range);
+                if pointer {
+                    ops.push(used(self.bases[space.0 as usize]));
+                }
+                if temp {
+                    let t = self.fresh(RegClass::Int);
+                    ops.push(Operand::reg_temp(t));
+                }
+                self.exit(exit, &mut ops, false);
+                self.push(M::Check(range, exit), &ops);
                 return;
             }
             Op::Guard { cond, exit } => {
@@ -855,6 +968,17 @@ impl Lower<'_> {
         u.float > u.int
     }
 
+    /// Where an access goes. Adds the address to the operands unless it is constant.
+    fn target(&mut self, acc: Access, base: Value, offset: i32, known: Known, ops: &mut Vec<Operand>) -> Target {
+        let addr = self.constant(base).map(|x| x.wrapping_add(offset as u64));
+        let align = self.s.guest.spaces[acc.space.0 as usize].align(acc.bytes);
+        let fixed = addr.and_then(|x| fixed(self.s, acc.space, x, align));
+        if fixed.is_none() {
+            ops.push(used(self.int(base)));
+        }
+        Target { acc, offset, known, fixed }
+    }
+
     /// The operands after the address and the value that an access needs.
     fn memory(&mut self, acc: Access, plan: &Plan, ops: &mut Vec<Operand>) {
         if acc.space.0 != 0 {
@@ -866,9 +990,9 @@ impl Lower<'_> {
         }
     }
 
-    fn store(&mut self, acc: Access, base: Value, offset: i32, value: Value, exit: Snap) {
-        let shape = plan(self.s, acc, true, true, false);
-        let mut ops = vec![used(self.int(base))];
+    fn store(&mut self, to: Target, value: Value, exit: Snap, mut ops: Vec<Operand>) {
+        let acc = to.acc;
+        let shape = plan(self.s, &to, Some(true), false);
         // A constant is turned into what host memory will have.
         let constant = self.constant(value).and_then(|x| {
             let x = host_order(x, acc.bytes, &shape);
@@ -886,10 +1010,12 @@ impl Lower<'_> {
                 Stored::Int
             }
         };
-        let plan = plan(self.s, acc, true, constant.is_some(), matches!(stored, Stored::Float));
+        let plan = plan(self.s, &to, Some(constant.is_some()), matches!(stored, Stored::Float));
         self.memory(acc, &plan, &mut ops);
-        self.exit(exit, &mut ops, false);
-        self.push(M::Store { acc, offset, value: stored, exit }, &ops);
+        if plan.exit {
+            self.exit(exit, &mut ops, false);
+        }
+        self.push(M::Store { to, value: stored, exit }, &ops);
     }
 
     fn bin(&mut self, op: Bin, x: Value, y: Value) -> VReg {

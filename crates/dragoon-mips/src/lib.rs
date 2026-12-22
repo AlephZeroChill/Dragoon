@@ -11,7 +11,7 @@ mod lift;
 use dragoon_ir::Guest;
 use dragoon_ir::guest::*;
 use dragoon_ir::ir::Type;
-pub use lift::{Shape, lift};
+pub use lift::lift;
 
 /// The reason in `Leave::Stop` when the emulator must run the next instruction.
 pub const INTERPRET: u32 = 0;
@@ -62,6 +62,7 @@ pub fn guest(at: Offsets) -> Guest {
         }
         _ => (format!("r{i}"), Type::I64, at.regs + i * 8),
     };
+    let table = |offset: u32| ByteMap { base: Base::State, offset: offset as i32, shift: 12 };
     Guest {
         regs: (0..68).map(reg).map(|(name, ty, offset)| RegDesc { name, ty, offset }).collect(),
         spaces: vec![Space {
@@ -71,8 +72,9 @@ pub fn guest(at: Offsets) -> Guest {
             check_value: 0xffff_ffff_8000_0000,
             offset_mask: RDRAM_SIZE - 1,
             storage: Storage::HostWords,
-            dirty: Some(ByteMap { offset: dirty, shift: 12 }),
-            protect: Some(ByteMap { offset: protect, shift: 12 }),
+            unaligned: false,
+            dirty: Some(table(dirty)),
+            protect: Some(table(protect)),
         }],
         helpers: vec![],
     }

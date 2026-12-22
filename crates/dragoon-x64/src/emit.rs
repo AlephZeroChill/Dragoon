@@ -2,10 +2,10 @@
 
 use crate::asm::*;
 use crate::exits::{COUNT, Cold, FRAME, FTEMP, Kind, Place, RAM, STATE, STATE_BIAS, TEMP};
-use crate::lower::{Code, Cond, M, Plan, Stored, Test, bias, host_order, plan, simm};
-use dragoon_ir::guest::Reg;
+use crate::lower::{Code, Cond, M, Plan, Range, Stored, Target, Test, bias, host_order, needs, plan, simm};
+use dragoon_ir::guest::{Base, ByteMap, Reg};
 use dragoon_ir::ir::{Access, Function, Leave, Op, Pc, Snap, Type, Value};
-use dragoon_runtime::Setup;
+use dragoon_runtime::{Direct, Hashed, Links, Setup};
 use regalloc2::{Allocation, AllocationKind, Block, Edit, Inst, InstOrEdit, Output, ProgPoint, RegClass};
 
 /// What becomes of a region.
@@ -283,8 +283,31 @@ impl Emit<'_> {
             self.cold(None);
             return self.exit(s, kind, regs);
         };
+        let to = match links {
+            Links::Hashed(links) => self.hashed(links, snap.pc, regs),
+            Links::Direct(links) => match self.direct(links, snap.pc, regs) {
+                Some(to) => to,
+                None => {
+                    self.cold(None);
+                    return self.exit(s, kind, regs);
+                }
+            },
+        };
+        self.exit(s, kind, regs);
+        self.write(s, regs);
+        let extra = self.out.extra;
+        self.tick(snap.cycles);
+        if extra > 0 {
+            self.asm().alu_imm(Alu::Add, true, Rm::R(RSP), extra);
+        }
+        self.asm().jmp_rm(to);
+    }
+
+    /// Finds the region for a pc, which is in the first register if it is not constant, or goes to the exit made next.
+    /// Gives where the address is. May use the temporary for that.
+    fn hashed(&mut self, links: Hashed, pc: Pc, regs: &[Allocation]) -> Rm {
         let table = state(links.table);
-        let entry = match snap.pc {
+        let entry = match pc {
             Pc::Const(pc) => {
                 let at = Mem { base: TEMP, index: None, disp: links.index(pc) as i32 * 16 };
                 self.asm().load(true, TEMP, table);
@@ -315,14 +338,38 @@ impl Emit<'_> {
             }
         };
         self.cold(Some(Cc::NE));
-        self.exit(s, kind, regs);
-        self.write(s, regs);
-        let extra = self.out.extra;
-        self.tick(snap.cycles);
-        if extra > 0 {
-            self.asm().alu_imm(Alu::Add, true, Rm::R(RSP), extra);
+        Rm::M(Mem { disp: entry.disp + 8, ..entry })
+    }
+
+    /// The same for a table with one entry for each pc. None if this one has no entry.
+    fn direct(&mut self, links: Direct, pc: Pc, regs: &[Allocation]) -> Option<Rm> {
+        let start = i64::from(links.offset) + i64::from(self.unbias);
+        match pc {
+            Pc::Const(pc) => {
+                let disp = i32::try_from(start + links.index(pc)? as i64 * 8).ok()?;
+                self.asm().load(true, TEMP, Mem { base: RAM, index: None, disp });
+            }
+            Pc::Value(v) => {
+                let (pc, wide) = (int(regs[0]), self.f.inst(v).ty == Some(Type::I64));
+                match i32::try_from((links.start as i64).wrapping_neg()) {
+                    _ if !wide => self.subtract_low(TEMP, pc, 0, links.start),
+                    Ok(disp) => self.asm().lea(true, TEMP, Mem { base: pc, index: None, disp }),
+                    Err(_) => {
+                        self.asm().imm(TEMP, links.start.wrapping_neg());
+                        self.asm().alu(Alu::Add, true, TEMP, pc);
+                    }
+                }
+                // A misaligned pc becomes a very large number.
+                self.asm().rorx(wide, TEMP, Rm::R(TEMP), links.shift);
+                self.asm().alu_imm(Alu::Cmp, wide, Rm::R(TEMP), links.count as i32);
+                self.cold(Some(Cc::AE));
+                let disp = start.try_into().expect("the table of links is too far from the memory");
+                self.asm().load_entry(TEMP, RAM, TEMP, disp);
+            }
         }
-        self.asm().jmp_rm(Rm::M(Mem { disp: entry.disp + 8, ..entry }));
+        self.asm().test(true, TEMP, TEMP);
+        self.cold(Some(Cc::E));
+        Some(Rm::R(TEMP))
     }
 
     fn tick(&mut self, n: u32) {
@@ -350,43 +397,91 @@ impl Emit<'_> {
         }
     }
 
-    /// Checks the address and jumps to the exit if it is not plain memory. Leaves in the temporary the address minus the
-    /// value its upper bits must have, which for plain memory is the byte's offset.
-    fn check(&mut self, p: &Plan, base: u8, offset: i32, temp: Option<u8>) {
-        // The bits that must be zero are the same after a subtraction as after an exclusive or, because `value` has no
-        // others.
-        let whole = i64::from(offset) - p.value as i64;
-        let once = if p.wide { i32::try_from(whole).ok() } else { Some(whole as i32) };
+    /// Sets the temporary to an address minus the value its upper bits must have. For plain memory that is the offset.
+    fn subtract(&mut self, wide: bool, base: u8, offset: i32, value: u64, temp: Option<u8>) {
+        if !wide {
+            return self.subtract_low(TEMP, base, offset, value);
+        }
         let a = &mut self.out.asm;
         let start = |disp| Mem { base, index: None, disp };
-        match once {
-            Some(0) => a.mov(p.wide, TEMP, base),
-            Some(disp) => a.lea(p.wide, TEMP, start(disp)),
-            None => {
+        match i32::try_from(i64::from(offset) - value as i64) {
+            Ok(0) => a.mov(true, TEMP, base),
+            Ok(disp) => a.lea(true, TEMP, start(disp)),
+            Err(_) => {
                 if offset == 0 {
                     a.mov(true, TEMP, base);
                 } else {
                     a.lea(true, TEMP, start(offset));
                 }
-                self.big(Some(Alu::Sub), true, p.value, temp);
+                self.big(Some(Alu::Sub), true, value, temp);
             }
-        }
-        if p.mask != 0 {
-            self.big(None, p.wide, p.mask, temp);
-            self.cold(Some(Cc::NE));
         }
     }
 
-    /// Where the access goes in host memory. Changes the temporary.
-    fn host(&mut self, acc: Access, p: &Plan, base: u8, offset: i32, pointer: u8) -> Mem {
+    /// The lower half of that, in any register.
+    fn subtract_low(&mut self, to: u8, base: u8, offset: i32, value: u64) {
+        match offset.wrapping_sub(value as i32) {
+            0 => self.asm().mov(false, to, base),
+            disp => self.asm().lea(false, to, Mem { base, index: None, disp }),
+        }
+    }
+
+    /// Finds an access in host memory, after checking its address if it needs that. None if it is never in plain memory.
+    /// Leaves the offset in the temporary if the access has to compute that, or if `keep` asks for it.
+    fn locate(&mut self, to: &Target, p: &Plan, base: Option<u8>, temp: Option<u8>, keep: bool) -> bool {
+        let Some(base) = base else { return to.fixed.unwrap().at.is_some() };
+        if p.mask != 0 || !p.direct || keep {
+            self.subtract(p.wide, base, to.offset, p.value, temp);
+        }
+        if p.mask != 0 {
+            // The bits that must be zero are the same after a subtraction as after an exclusive or, because `value` has
+            // no others.
+            self.big(None, p.wide, p.mask, temp);
+            self.cold(Some(Cc::NE));
+        }
+        self.cut(p, temp);
+        true
+    }
+
+    /// How far a space's pointer is from its first byte.
+    fn unbias(&self, space: u8) -> i32 {
+        if space == 0 { self.unbias } else { 0 }
+    }
+
+    /// The table's first entry. `pointer` is the space's.
+    fn table(&self, t: ByteMap, space: u8, pointer: u8) -> Mem {
+        let (base, disp) = match t.base {
+            Base::State => (STATE, t.offset - STATE_BIAS),
+            Base::Memory => {
+                let disp = i64::from(t.offset) + i64::from(self.unbias(space));
+                (pointer, disp.try_into().expect("a table is too far from its memory"))
+            }
+        };
+        Mem { base, index: None, disp }
+    }
+
+    /// Where the access goes in host memory. May change the temporary, which has the offset.
+    fn host(&mut self, to: &Target, p: &Plan, base: Option<u8>, pointer: u8) -> Mem {
+        let unbias = self.unbias(to.acc.space.0);
+        let Some(base) = base else {
+            let at = to.fixed.unwrap().at.unwrap() ^ i32::from(p.flip);
+            return Mem { base: pointer, index: None, disp: at + unbias };
+        };
         if p.direct {
-            return Mem { base: RAM, index: Some(base), disp: offset };
+            return Mem { base: RAM, index: Some(base), disp: to.offset };
         }
         if p.flip != 0 {
             self.asm().alu_imm(Alu::Xor, false, Rm::R(TEMP), p.flip.into());
         }
-        let disp = p.plus + if acc.space.0 == 0 { self.unbias } else { 0 };
-        Mem { base: pointer, index: Some(TEMP), disp }
+        Mem { base: pointer, index: Some(TEMP), disp: p.plus + unbias }
+    }
+
+    /// The address of an access as its exit needs it: what has the base, and what to add.
+    fn address(&mut self, to: &Target, base: Option<u8>) -> (Place, i32) {
+        match base {
+            Some(r) => (Place::int(r), to.offset),
+            None => (self.fixed(to.fixed.unwrap().addr), 0),
+        }
     }
 
     fn cut(&mut self, p: &Plan, temp: Option<u8>) {
@@ -400,22 +495,33 @@ impl Emit<'_> {
     }
 
     fn load(&mut self, m: M, regs: &[Allocation]) {
-        let M::Load { acc, offset, to, float: vector, exit } = m else { unreachable!() };
-        let p = plan(self.s, acc, false, false, vector);
-        let (d, base) = (regs[0], int(regs[1]));
-        let mut rest = &regs[2..];
+        let M::Load { to, ty, float: vector, exit } = m else { unreachable!() };
+        let (p, acc) = (plan(self.s, &to, None, vector), to.acc);
+        let d = regs[0];
+        let mut rest = &regs[1..];
         let mut take = |n: usize| {
             let (now, later) = rest.split_at(n);
             rest = later;
             now.first().map(|&r| int(r))
         };
+        let base = take(usize::from(to.fixed.is_none()));
         let pointer = take(usize::from(acc.space.0 != 0)).unwrap_or(RAM);
         let temp = take(p.temps);
-        self.check(&p, base, offset, temp);
-        self.cut(&p, temp);
-        let from = self.host(acc, &p, base, offset, pointer);
+        if self.locate(&to, &p, base, temp, false) {
+            let from = self.host(&to, &p, base, pointer);
+            self.read(acc, &p, ty, vector, d, from);
+        } else {
+            self.cold(None);
+        }
+        if p.exit {
+            let (base, offset) = self.address(&to, base);
+            self.exit(exit, Kind::Load { acc, to: ty, base, offset, result: place(d) }, rest);
+        }
+    }
+
+    fn read(&mut self, acc: Access, p: &Plan, ty: Type, vector: bool, d: Allocation, from: Mem) {
         let a = &mut self.out.asm;
-        let wide = to == Type::I64;
+        let wide = ty == Type::I64;
         if vector {
             a.fload(acc.bytes == 8, float(d), from);
             if p.halves {
@@ -447,80 +553,169 @@ impl Emit<'_> {
                 }
             }
         }
-        if p.mask != 0 {
-            self.exit(exit, Kind::Load { acc, to, base: Place::int(base), offset, result: place(d) }, rest);
-        }
     }
 
     fn store(&mut self, m: M, regs: &[Allocation]) {
-        let M::Store { acc, offset, value, exit } = m else { unreachable!() };
-        let constant = matches!(value, Stored::Const(_));
-        let p = plan(self.s, acc, true, constant, matches!(value, Stored::Float));
-        let base = int(regs[0]);
-        let mut rest = &regs[1..];
+        let M::Store { to, value, exit } = m else { unreachable!() };
+        let (acc, constant) = (to.acc, matches!(value, Stored::Const(_)));
+        let p = plan(self.s, &to, Some(constant), matches!(value, Stored::Float));
+        let mut rest = regs;
         let mut take = |n: usize| {
             let (now, later) = rest.split_at(n);
             rest = later;
             now
         };
+        let base = take(usize::from(to.fixed.is_none())).first().map(|&r| int(r));
         let from = take(usize::from(!constant)).first().copied();
         let pointer = take(usize::from(acc.space.0 != 0)).first().map_or(RAM, |&r| int(r));
         let temps = take(p.temps);
         let temp = temps.first().map(|&r| int(r));
-        let space = &self.s.guest.spaces[acc.space.0 as usize];
-        let (protect, dirty) = (space.protect, space.dirty);
-
-        self.check(&p, base, offset, temp);
-        self.cut(&p, temp);
-        // An index in the tables stays good if both use the same. It takes the offset's register if nothing else needs that.
-        let mut index: Option<(u8, u8)> = None;
-        let mut entry = |e: &mut Self, t: dragoon_ir::guest::ByteMap| {
-            if index.is_none_or(|i| i.1 != t.shift) {
-                let r = temp.unwrap_or(TEMP);
-                if r != TEMP {
-                    e.asm().mov(true, r, TEMP);
-                }
-                e.asm().shift_imm(Shift::Shr, true, r, t.shift);
-                index = Some((r, t.shift));
-            }
-            let disp = t.offset as i32 - STATE_BIAS + (p.plus as u32 >> t.shift) as i32;
-            Mem { base: STATE, index: Some(index.unwrap().0), disp }
-        };
-        if let Some(t) = protect {
-            let at = entry(self, t);
-            self.asm().cmp_byte(at, 0);
-            self.cold(Some(Cc::NE));
+        if self.locate(&to, &p, base, temp, p.tables != [None, None]) {
+            self.write_memory(&to, &p, (value, from), base, pointer, temps);
+        } else {
+            self.cold(None);
         }
-        let to = self.host(acc, &p, base, offset, pointer);
-        let a = &mut self.out.asm;
-        match (value, from) {
-            (Stored::Const(x), _) => a.store_imm(acc.bytes, to, x),
-            (Stored::Float, Some(r)) if p.halves => {
-                a.fswap(FTEMP, Rm::R(float(r)));
-                a.fstore(true, to, FTEMP);
-            }
-            (Stored::Float, Some(r)) => a.fstore(acc.bytes == 8, to, float(r)),
-            (_, r) => {
-                let mut r = int(r.unwrap());
-                if p.halves {
-                    let t = int(temps[1]);
-                    a.rorx(true, t, Rm::R(r), 32);
-                    r = t;
-                }
-                if p.swap { a.movbe(acc.bytes, true, r, to) } else { a.store(acc.bytes, to, r) }
-            }
-        }
-        if let Some(t) = dirty {
-            let at = entry(self, t);
-            self.asm().store_imm(1, at, 1);
-        }
-        if p.mask != 0 || protect.is_some() {
+        if p.exit {
             let value = match value {
                 // The slow path wants the guest's value again.
                 Stored::Const(x) => self.fixed(host_order(x as i64 as u64, acc.bytes, &p)),
                 _ => place(from.unwrap()),
             };
-            self.exit(exit, Kind::Store { acc, base: Place::int(base), offset, value }, rest);
+            let (base, offset) = self.address(&to, base);
+            self.exit(exit, Kind::Store { acc, base, offset, value }, rest);
+        }
+    }
+
+    /// The part of a store that follows once its address is known to be good.
+    fn write_memory(
+        &mut self,
+        to: &Target,
+        p: &Plan,
+        (value, from): (Stored, Option<Allocation>),
+        base: Option<u8>,
+        pointer: u8,
+        temps: &[Allocation],
+    ) {
+        // An index in the tables stays good if both use the same. It takes the offset's register if nothing else needs that.
+        let keep = temps.first().map_or(TEMP, |&r| int(r));
+        let space = to.acc.space.0;
+        let mut shifted = None;
+        // The entry for one of the access's bytes.
+        let mut entry = |e: &mut Self, t: ByteMap, byte: i32| {
+            let Mem { base, disp, .. } = e.table(t, space, pointer);
+            if let Some(f) = to.fixed {
+                return Mem { base, index: None, disp: disp + ((f.at.unwrap() + byte) >> t.shift) };
+            }
+            if shifted != Some((t.shift, byte)) {
+                match byte {
+                    0 if keep == TEMP => {}
+                    0 => e.asm().mov(true, keep, TEMP),
+                    _ => e.asm().lea(true, keep, Mem { base: TEMP, index: None, disp: byte }),
+                }
+                e.asm().shift_imm(Shift::Shr, true, keep, t.shift);
+                shifted = Some((t.shift, byte));
+            }
+            Mem { base, index: Some(keep), disp: disp + (p.plus as u32 >> t.shift) as i32 }
+        };
+        // Both ends of an access that may be misaligned, unless they are known to share an entry.
+        let ends = |t: ByteMap| {
+            let one = p.last == 0
+                || to.fixed.is_some_and(|f| f.at.unwrap() >> t.shift == (f.at.unwrap() + p.last) >> t.shift);
+            [Some(0), (!one).then_some(p.last)].into_iter().flatten()
+        };
+        let [protect, dirty] = p.tables;
+        for (t, byte) in protect.into_iter().flat_map(|t| ends(t).map(move |b| (t, b))) {
+            let at = entry(self, t, byte);
+            self.asm().cmp_byte(at, 0);
+            self.cold(Some(Cc::NE));
+        }
+        let bytes = to.acc.bytes;
+        let to = self.host(to, p, base, pointer);
+        let a = &mut self.out.asm;
+        match (value, from) {
+            (Stored::Const(x), _) => a.store_imm(bytes, to, x),
+            (Stored::Float, Some(r)) if p.halves => {
+                a.fswap(FTEMP, Rm::R(float(r)));
+                a.fstore(true, to, FTEMP);
+            }
+            (Stored::Float, Some(r)) => a.fstore(bytes == 8, to, float(r)),
+            (_, r) => {
+                let mut r = int(r.unwrap());
+                if p.halves {
+                    let t = int(*temps.last().unwrap());
+                    a.rorx(true, t, Rm::R(r), 32);
+                    r = t;
+                }
+                if p.swap { a.movbe(bytes, true, r, to) } else { a.store(bytes, to, r) }
+            }
+        }
+        for (t, byte) in dirty.into_iter().flat_map(|t| ends(t).map(move |b| (t, b))) {
+            let at = entry(self, t, byte);
+            self.asm().store_imm(1, at, 1);
+        }
+    }
+
+    /// One check for several accesses.
+    fn check(&mut self, r: Range, exit: Snap, regs: &[Allocation]) {
+        let space = &self.s.guest.spaces[r.space as usize];
+        let (base, regs) = regs.split_at(usize::from(r.at.is_none()));
+        let [pointer, temp] = needs(self.s, &r).map(usize::from);
+        let (pointer, regs) = regs.split_at(pointer);
+        let (temp, regs) = regs.split_at(temp);
+        let [base, pointer, temp] = [base, pointer, temp].map(|r| r.first().map(|&r| int(r)));
+        if r.tables {
+            self.check_tables(r, base, pointer.unwrap_or(RAM), temp.unwrap_or(TEMP));
+        } else {
+            let wide = space.addr == Type::I64;
+            self.subtract(wide, base.unwrap(), r.lo, space.check_value, temp);
+            // A misaligned start becomes a very large number.
+            let shift = r.align.trailing_zeros();
+            if shift != 0 {
+                self.asm().rorx(wide, TEMP, Rm::R(TEMP), shift as u8);
+            }
+            let last = space.piece().unwrap() - (i64::from(r.hi) - i64::from(r.lo)) as u64;
+            self.big(Some(Alu::Cmp), wide, last >> shift, temp);
+            self.cold(Some(Cc::A));
+        }
+        self.exit(exit, Kind::Check, regs);
+    }
+
+    /// Checks and marks the entries for a range of plain memory. `first` is for the index of the first entry, if there are
+    /// more. The one of the last goes in the temporary.
+    fn check_tables(&mut self, r: Range, base: Option<u8>, pointer: u8, first: u8) {
+        let space = &self.s.guest.spaces[r.space as usize];
+        let mut shifted = None;
+        // Nothing may be marked before everything is known to be unprotected.
+        for (t, mark) in [(space.protect, false), (space.dirty, true)].into_iter().filter_map(|(t, m)| Some((t?, m))) {
+            let start = self.table(t, r.space, pointer);
+            let entries: Vec<Mem> = if let Some(at) = r.at {
+                let last = at + (r.hi - 1 - r.lo);
+                (at >> t.shift..=last >> t.shift).map(|i| Mem { disp: start.disp + i, ..start }).collect()
+            } else {
+                let points: Vec<i32> = t.points(r.lo, r.hi, r.align).collect();
+                let (&last, others) = points.split_last().unwrap();
+                if shifted != Some(t.shift) {
+                    for (reg, offset) in others.first().map(|&o| (first, o)).into_iter().chain([(TEMP, last)]) {
+                        self.subtract_low(reg, base.unwrap(), offset, space.check_value);
+                        if space.open() && space.offset_mask != u32::MAX.into() {
+                            self.asm().alu_imm(Alu::And, false, Rm::R(reg), space.offset_mask as i32);
+                        }
+                        self.asm().shift_imm(Shift::Shr, false, reg, t.shift);
+                    }
+                    shifted = Some(t.shift);
+                }
+                let plus = ((space.check_value & space.offset_mask) >> t.shift) as i32;
+                let entry = |index, i| Mem { index: Some(index), disp: start.disp + plus + i, ..start };
+                (0..others.len() as i32).map(|i| entry(first, i)).chain([entry(TEMP, 0)]).collect()
+            };
+            for at in entries {
+                if mark {
+                    self.asm().store_imm(1, at, 1);
+                } else {
+                    self.asm().cmp_byte(at, 0);
+                    self.cold(Some(Cc::NE));
+                }
+            }
         }
     }
 
@@ -556,6 +751,7 @@ impl Emit<'_> {
             M::Rotr(wide) => a.ror_cl(wide, r(0)),
             M::Clz(wide) => a.lzcnt(wide, r(0), r(1)),
             M::F(op, double) => a.fp(op, double, x(0), x(1), x(2)),
+            M::Fma { sub, double } => a.fma(sub, double, x(0), x(2), x(3)),
             M::FSqrt(double) => a.fp(Fp::Sqrt, double, x(0), x(1), x(1)),
             M::FRound(mode, double) => a.round(mode, double, x(0), x(1)),
             M::FConvert(double) => a.convert(double, x(0), x(1)),
@@ -604,11 +800,16 @@ impl Emit<'_> {
                 }
                 self.exit(exit, Kind::Guard, &regs[c.regs()..]);
             }
+            M::Check(range, exit) => self.check(range, exit, regs),
             M::Tick(n) => self.tick(n),
             M::Poll(exit) => {
                 let pending: i32 = self.f.snap(exit).0.cycles.try_into().unwrap();
                 self.asm().alu_imm(Alu::Cmp, true, Rm::R(COUNT), -pending);
                 self.cold(Some(Cc::G));
+                if let Some(stop) = self.s.layout.stop {
+                    self.asm().cmp_byte(state(stop), 0);
+                    self.cold(Some(Cc::NE));
+                }
                 self.exit(exit, Kind::Deadline, regs);
             }
             M::Sync(exit) => self.write(exit, regs),

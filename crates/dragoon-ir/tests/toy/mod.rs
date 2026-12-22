@@ -1,4 +1,4 @@
-//! An invented guest for tests, with the awkward parts of real ones: mixed register widths, two memory spaces, devices
+//! An invented guest for tests, with the awkward parts of real ones: mixed register widths, three memory spaces, devices
 //! that see the exact state, faults, traps, a helper that rewrites registers, and a mode that changes what code means.
 //!
 //! [`Emu::step`] is its interpreter and the source of truth. It must not use `dragoon_ir::sem`, or a mistake there would
@@ -20,6 +20,10 @@ const MODE: usize = 15;
 const MODE_KEY: u64 = 0x6d6f_6465;
 const RAM: SpaceId = SpaceId(0);
 const PAD: SpaceId = SpaceId(1);
+const WIN: SpaceId = SpaceId(2);
+/// Bytes of the window, and those behind its end that an access may reach.
+pub const WINDOW: usize = 0x1000;
+pub const SPARE: usize = 8;
 const RAM_BASE: u64 = 0x8000_0000;
 const DEVICE: u64 = 0x9;
 
@@ -108,6 +112,8 @@ pub enum Insn {
     Alu(Bin, u8, u8, u8),
     AddI(u8, u8, i32),
     Un(Un, u8, u8),
+    /// The product of the first two, plus or minus the third.
+    Fma(bool, u8, [u8; 3]),
     Widen(u8, u8, bool),
     Narrow(u8, u8),
     /// To or from floating point, or between its formats.
@@ -146,6 +152,20 @@ pub enum Insn {
         offset: i32,
         bytes: u8,
     },
+    /// Memory that repeats all over the address space and takes any address. Its last part is never plain for stores.
+    LoadWin {
+        d: u8,
+        base: u8,
+        offset: i32,
+        bytes: u8,
+        signed: bool,
+    },
+    StoreWin {
+        s: u8,
+        base: u8,
+        offset: i32,
+        bytes: u8,
+    },
     /// Faults if the registers are equal.
     Trap(u8, u8),
     /// Calls the helper. The result may be dropped.
@@ -171,8 +191,9 @@ pub fn guest() -> Guest {
                 check_value: RAM_BASE,
                 offset_mask: 0xfff,
                 storage: Storage::HostWords,
-                dirty: Some(ByteMap { offset: 0x100, shift: 6 }),
-                protect: Some(ByteMap { offset: 0x200, shift: 8 }),
+                unaligned: false,
+                dirty: Some(ByteMap { base: Base::Memory, offset: 0x1000, shift: 6 }),
+                protect: Some(ByteMap { base: Base::State, offset: 0x100, shift: 8 }),
             },
             Space {
                 name: "pad".into(),
@@ -181,8 +202,20 @@ pub fn guest() -> Guest {
                 check_value: 0,
                 offset_mask: 0xff,
                 storage: Storage::Bytes,
+                unaligned: false,
                 dirty: None,
                 protect: None,
+            },
+            Space {
+                name: "window".into(),
+                addr: Type::I32,
+                check_mask: 0,
+                check_value: 0,
+                offset_mask: WINDOW as u64 - 1,
+                storage: Storage::Bytes,
+                unaligned: true,
+                dirty: Some(ByteMap { base: Base::Memory, offset: 0x1040, shift: 6 }),
+                protect: Some(ByteMap { base: Base::Memory, offset: -0x40, shift: 8 }),
             },
         ],
         helpers: vec![Helper {
@@ -247,7 +280,7 @@ fn insn(rng: &mut Rng, len: u64) -> Insn {
     let offset = (rng.below(256) / aligned * aligned) as i32 - if rng.below(4) == 0 { 128 } else { 0 };
     let base = if rng.below(20) == 0 { n(rng) } else { 6 + u8::from(rng.below(5) == 0) };
     let signed = rng.below(2) == 0;
-    match rng.below(45) {
+    match rng.below(50) {
         0..=6 => Insn::Alu(rng.pick(&BINS), nd(rng), n(rng), n(rng)),
         7..=10 => Insn::Alu(rng.pick(&BINS), w(rng), w(rng), w(rng)),
         11..=13 => {
@@ -283,6 +316,12 @@ fn insn(rng: &mut Rng, len: u64) -> Insn {
         34..=37 => Insn::Br(rng.pick(&CMPS), n(rng), n(rng), to(rng)),
         38 if rng.below(2) == 0 => Insn::Jmp(to(rng)),
         38 => Insn::Call(to(rng)),
+        45 | 46 => Insn::LoadWin { d: reg, base, offset: offset + rng.below(9) as i32 / 8, bytes, signed },
+        47 | 48 => Insn::StoreWin { s: reg, base, offset: offset + rng.below(9) as i32 / 8, bytes },
+        49 if bytes == 8 => Insn::Fma(signed, w(rng), [w(rng), w(rng), w(rng)]),
+        49 => Insn::Fma(signed, nd(rng), [n(rng), n(rng), n(rng)]),
+        // A pointer to a place known in advance.
+        42 if signed => Insn::Const(6, RAM_BASE + rng.below(0x1e0) * 8),
         42..=44 => {
             let d = if signed { nd(rng) } else { w(rng) };
             Insn::Const(d, value(rng, d.into()))
@@ -341,7 +380,13 @@ impl Host for World {
             return Slow::Leave;
         }
         self.look(m, &[addr, value]);
-        if acc.space == RAM && is_ram(addr) {
+        if acc.space == WIN {
+            let at = (addr & 0xfff) as usize;
+            for entry in [at >> 8, (at + acc.bytes as usize - 1) >> 8].into_iter().filter(|&e| e != 15) {
+                m.spaces[2].protect[entry] = 0;
+            }
+            put_window(m, at, acc.bytes, value);
+        } else if acc.space == RAM && is_ram(addr) {
             let at = (addr & 0xfff) as usize;
             m.spaces[0].protect[at >> 8] = 0;
             put_ram(m, at, acc.bytes, value);
@@ -369,6 +414,13 @@ impl Host for World {
 
     fn stored(&mut self, acc: Access, addr: u64, value: u64) {
         self.stores.push((acc.bytes, addr, value));
+    }
+}
+
+fn put_window(m: &mut Machine, at: usize, bytes: u8, value: u64) {
+    for (i, b) in (at..).zip(&value.to_be_bytes()[8 - bytes as usize..]) {
+        m.spaces[2].bytes[i] = *b;
+        m.spaces[2].dirty[i / 64] = 1;
     }
 }
 
@@ -452,6 +504,26 @@ macro_rules! alu {
 alu!(alu32, u32, i32, u64, i64, f32);
 alu!(alu64, u64, i64, u128, i128, f64);
 
+fn fma32(sub: bool, x: [u32; 3]) -> u32 {
+    let [a, b, c] = x.map(f32::from_bits);
+    let r = if sub { a.mul_add(b, -c) } else { a.mul_add(b, c) };
+    match x.into_iter().find(|&x| f32::from_bits(x).is_nan()) {
+        Some(nan) => nan | 0x40_0000,
+        None if r.is_nan() => 0xffc0_0000,
+        None => r.to_bits(),
+    }
+}
+
+fn fma64(sub: bool, x: [u64; 3]) -> u64 {
+    let [a, b, c] = x.map(f64::from_bits);
+    let r = if sub { a.mul_add(b, -c) } else { a.mul_add(b, c) };
+    match x.into_iter().find(|&x| f64::from_bits(x).is_nan()) {
+        Some(nan) => nan | 8 << 48,
+        None if r.is_nan() => 0xfff8 << 48,
+        None => r.to_bits(),
+    }
+}
+
 fn holds(op: Cmp, a: u32, b: u32) -> bool {
     match op {
         Cmp::Eq => a == b,
@@ -528,6 +600,9 @@ pub struct Seen {
     pub left: usize,
     pub loops: usize,
     pub params: usize,
+    /// Accesses that need no check any more, and merged checks that failed.
+    pub known: usize,
+    pub check: usize,
 }
 
 /// How to cut a program into regions.
@@ -537,12 +612,15 @@ pub struct Shape {
     pub size: usize,
     /// Whether every block writes its registers back and the next one reads them again.
     pub sync: bool,
+    /// Whether to merge checks.
+    pub merge: bool,
 }
 
-/// Regions by pc and mode.
-pub type Cache = HashMap<(u64, u64), Function>;
+/// Regions by pc and mode, and whether they had to do without merged checks.
+pub type Key = (u64, u64, bool);
+pub type Cache = HashMap<Key, Function>;
 /// Runs a region. The key identifies it.
-pub type Engine<'a> = dyn FnMut((u64, u64), &Function, &mut Machine, &mut World) -> Exit + 'a;
+pub type Engine<'a> = dyn FnMut(Key, &Function, &mut Machine, &mut World) -> Exit + 'a;
 
 /// A toy machine and its program.
 #[derive(Clone)]
@@ -565,7 +643,12 @@ impl<'a> Emu<'a> {
             protect: (0..16).map(|_| rng.below(3) as u8 / 2).collect(),
         };
         let pad = Memory { bytes: (0..256).map(|_| rng.next() as u8).collect(), ..Default::default() };
-        let m = Machine { regs, spaces: vec![ram, pad], ..Default::default() };
+        let window = Memory {
+            bytes: (0..WINDOW + SPARE).map(|_| rng.next() as u8).collect(),
+            dirty: vec![0; WINDOW / 64 + 1],
+            protect: (0..WINDOW / 256 + 1).map(|i| if i == 15 { 1 } else { rng.below(3) as u8 / 2 }).collect(),
+        };
+        let m = Machine { regs, spaces: vec![ram, pad, window], ..Default::default() };
         Self { code, m, world: World::default() }
     }
 
@@ -600,6 +683,13 @@ impl<'a> Emu<'a> {
                     (Un::SExt16, false) => x as i16 as u64,
                     (_, true) => float32(op, x as u32).into(),
                     (_, false) => float64(op, x),
+                }
+            }
+            Insn::Fma(sub, d, x) => {
+                m.regs[d as usize] = if d < W {
+                    fma32(sub, x.map(|r| n(m, r))).into()
+                } else {
+                    fma64(sub, x.map(|r| m.regs[r as usize]))
                 }
             }
             Insn::Widen(d, a, s) => m.regs[d as usize] = extend(n(m, a).into(), 4, s),
@@ -665,6 +755,22 @@ impl<'a> Emu<'a> {
                     assert_eq!(self.world.store(m, pad(bytes, false), addr, value), Slow::Resume(()));
                 }
             }
+            Insn::LoadWin { d, base, offset, bytes, signed } => {
+                let p = n(m, base).wrapping_add(offset as u32) as usize % WINDOW;
+                let raw = m.spaces[2].bytes[p..p + bytes as usize].iter().fold(0, |x, &b| x << 8 | u64::from(b));
+                m.regs[d as usize] = ty(d.into()).cut(extend(raw, bytes, signed));
+            }
+            Insn::StoreWin { s, base, offset, bytes } => {
+                let addr = u64::from(n(m, base).wrapping_add(offset as u32));
+                let p = addr as usize % WINDOW;
+                let value = m.regs[s as usize] & (u64::MAX >> (64 - 8 * u32::from(bytes)));
+                if (p..p + bytes as usize).all(|i| m.spaces[2].protect[i / 256] == 0) {
+                    put_window(m, p, bytes, value);
+                    self.world.stores.push((bytes, addr, value));
+                } else {
+                    assert_eq!(self.world.store(m, window(bytes, false), addr, value), Slow::Resume(()));
+                }
+            }
             Insn::Trap(a, b) => {
                 if n(m, a) == n(m, b) {
                     self.world.fault(m, 3);
@@ -705,10 +811,14 @@ impl<'a> Emu<'a> {
 
     /// The same through regions, each built on demand and then run by `engine`.
     pub fn regions(&mut self, g: &Guest, shape: Shape, cache: &mut Cache, engine: &mut Engine, seen: &mut Seen) {
+        let mut careful = !shape.merge;
         loop {
-            let key = (self.m.pc, self.world.mode);
+            let key = (self.m.pc, self.world.mode, std::mem::replace(&mut careful, !shape.merge));
             let f = cache.entry(key).or_insert_with(|| {
-                let f = lift(g, self.code, self.m.pc, self.world.mode, shape);
+                let mut f = lift(g, self.code, self.m.pc, self.world.mode, shape);
+                if !key.2 && dragoon_ir::checks::merge(g, &mut f) {
+                    seen.known += f.insts.iter().filter(|i| is_known(i.op)).count();
+                }
                 if let Err(e) = verify(g, &f) {
                     panic!("{e}\n{}", f.display(g));
                 }
@@ -735,6 +845,11 @@ impl<'a> Emu<'a> {
                         return;
                     }
                 }
+                Exit::Check => {
+                    assert!(!key.2, "a region that should have no merged checks failed one");
+                    seen.check += 1;
+                    careful = true;
+                }
                 Exit::Guard => {
                     seen.guard += 1;
                     if self.step() {
@@ -746,8 +861,25 @@ impl<'a> Emu<'a> {
     }
 }
 
+fn is_known(op: Op) -> bool {
+    matches!(op, Op::Load { known: Known::Fast, .. } | Op::Store { known: Known::Fast | Known::Address, .. })
+}
+
+/// Merged checks mark memory dirty a little early, and sometimes more than is written. Checks that nothing is missing from
+/// `got`, then takes the difference out.
+pub fn settle(got: &mut Machine, want: &Machine) {
+    for (a, b) in got.spaces.iter_mut().zip(&want.spaces) {
+        assert!(a.dirty.iter().zip(&b.dirty).all(|(a, b)| a >= b), "a store did not mark its memory");
+        a.dirty.clone_from(&b.dirty);
+    }
+}
+
 fn ram(bytes: u8, signed: bool) -> Access {
     Access { space: RAM, bytes, big: true, signed }
+}
+
+fn window(bytes: u8, signed: bool) -> Access {
+    Access { space: WIN, bytes, big: true, signed }
 }
 
 fn pad(bytes: u8, signed: bool) -> Access {
@@ -827,6 +959,11 @@ pub fn lift(g: &Guest, code: &[Insn], pc: u64, mode: u64, shape: Shape) -> Funct
                     let v = b.un(op, a);
                     b.write(r(d), v);
                 }
+                Insn::Fma(sub, d, x) => {
+                    let [x, y, z] = x.map(|x| b.read(r(x)));
+                    let v = b.fma(sub, x, y, z);
+                    b.write(r(d), v);
+                }
                 Insn::Widen(d, a, signed) => {
                     let a = b.read(r(a));
                     let v = b.cast(if signed { Cast::SExt } else { Cast::ZExt }, Type::I64, a);
@@ -891,6 +1028,15 @@ pub fn lift(g: &Guest, code: &[Insn], pc: u64, mode: u64, shape: Shape) -> Funct
                     let (a, o) = pad_addr(&mut b, r(base), offset, bytes);
                     let v = b.read(r(s));
                     b.store(pad(bytes, false), a, o, v);
+                }
+                Insn::LoadWin { d, base, offset, bytes, signed } => {
+                    let a = b.read(r(base));
+                    let v = b.load(window(bytes, signed), ty(d.into()), a, offset);
+                    b.write(r(d), v);
+                }
+                Insn::StoreWin { s, base, offset, bytes } => {
+                    let (a, v) = (b.read(r(base)), b.read(r(s)));
+                    b.store(window(bytes, false), a, offset, v);
                 }
                 Insn::Trap(x, y) => {
                     let (x, y) = (b.read(r(x)), b.read(r(y)));
@@ -989,6 +1135,12 @@ pub fn check_operations() {
             let x = sem::cmp(op, Type::I32, i32s[i], i32s[j]);
             same(&op, &[i32s[i], i32s[j]], x.into(), holds(op, narrow[i], narrow[j]).into());
         }
+    }
+    for (i, j, sub) in (0..26 * 26).flat_map(|i| (0..52).map(move |j| (i, j / 2, j % 2 == 0))) {
+        let at = [i / 26, i % 26, j];
+        let (x, y) = (at.map(|i| i32s[i]), at.map(|i| wide[i]));
+        same(&"fma", &x, sem::fma(sub, Type::I32, x[0], x[1], x[2]), fma32(sub, at.map(|i| narrow[i])).into());
+        same(&"fma", &y, sem::fma(sub, Type::I64, y[0], y[1], y[2]), fma64(sub, y));
     }
     for op in &UNS[3..] {
         (0..26).for_each(|i| same(op, &[i32s[i]], sem::un(*op, Type::I32, i32s[i]), float32(*op, narrow[i]).into()));

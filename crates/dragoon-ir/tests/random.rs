@@ -50,8 +50,16 @@ fn regions_match_the_interpreter() {
         let code = program(&mut rng);
         let mut want = Emu::new(&code, &mut rng);
         // Neither the size of regions, down to one instruction, nor where registers live may matter.
-        let shapes = [(1, false), (1 + rng.below(12) as usize, false), (64, false), (64, true)];
-        let mut got = shapes.map(|(size, sync)| (Shape { size, sync }, want.clone(), HashMap::new()));
+        let few = 1 + rng.below(12) as usize;
+        let shapes = [
+            (1, false, true),
+            (few, false, false),
+            (64, false, false),
+            (64, false, true),
+            (64, true, false),
+            (64, true, true),
+        ];
+        let mut got = shapes.map(|(size, sync, merge)| (Shape { size, sync, merge }, want.clone(), HashMap::new()));
         for stop in 0..12 {
             let deadline = want.m.cycles + rng.below(400);
             want.m.deadline = deadline;
@@ -59,6 +67,7 @@ fn regions_match_the_interpreter() {
             for (shape, emu, cache) in &mut got {
                 emu.m.deadline = deadline;
                 emu.regions(&g, *shape, cache, &mut |_, f, m, w| run(&g, f, m, w), &mut seen);
+                settle(&mut emu.m, &want.m);
                 let same = emu.m == want.m && emu.world == want.world;
                 assert!(same, "seed {seed}, stop {stop}, {shape:?}: {}", differences(emu, &want));
             }
@@ -66,7 +75,7 @@ fn regions_match_the_interpreter() {
     }
     println!("{seen:?}");
     // The programs must keep reaching everything this test is for.
-    for n in [seen.deadline, seen.guard, seen.slow, seen.left, seen.loops, seen.params] {
+    for n in [seen.deadline, seen.guard, seen.slow, seen.left, seen.loops, seen.params, seen.known, seen.check] {
         assert!(n > 1000, "{seen:?}");
     }
 }

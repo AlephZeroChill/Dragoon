@@ -183,8 +183,19 @@ dependencies = [
  "dragoon-cranelift",
  "dragoon-ir",
  "dragoon-runtime",
+ "dragoon-testing",
  "dragoon-x64",
- "libc",
+]
+
+[[package]]
+name = "dragoon-ppc"
+version = "0.0.0"
+dependencies = [
+ "dragoon-cranelift",
+ "dragoon-ir",
+ "dragoon-runtime",
+ "dragoon-testing",
+ "dragoon-x64",
 ]
 
 [[package]]
@@ -192,6 +203,17 @@ name = "dragoon-runtime"
 version = "0.0.0"
 dependencies = [
  "dragoon-ir",
+ "libc",
+]
+
+[[package]]
+name = "dragoon-testing"
+version = "0.0.0"
+dependencies = [
+ "dragoon-cranelift",
+ "dragoon-ir",
+ "dragoon-runtime",
+ "dragoon-x64",
  "libc",
 ]
 

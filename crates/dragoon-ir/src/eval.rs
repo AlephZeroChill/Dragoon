@@ -1,7 +1,7 @@
 //! The reference evaluator: the meaning of a region, written to be read rather than to be fast. Compiled code, the C
 //! interpreter and every pass are tested against it.
 
-use crate::guest::{Guest, HelperId, SpaceId};
+use crate::guest::{ByteMap, Guest, HelperId, SpaceId};
 use crate::ir::*;
 use crate::sem;
 
@@ -68,6 +68,8 @@ pub enum Exit {
     Guard,
     /// A slow path asked to leave.
     Slow,
+    /// A merged check failed. The same pc has to run without merged checks.
+    Check,
 }
 
 /// Runs `f` from its entry. The guest state is exact when it returns.
@@ -91,10 +93,12 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                 Op::Un(op, a) => sem::un(op, of(a), x(a)),
                 Op::Cast(op, a) => sem::cast(op, of(a), inst.ty.unwrap(), x(a)),
                 Op::Cmp(op, a, b) => sem::cmp(op, of(a), x(a), x(b)).into(),
+                Op::Fma { sub, a, b, c } => sem::fma(sub, of(a), x(a), x(b), x(c)),
                 Op::Select(c, a, b) => x(if x(c) == 1 { a } else { b }),
                 Op::Get(r) => m.regs[r.0 as usize],
-                Op::Load { acc, base, offset, exit } => {
+                Op::Load { acc, base, offset, known, exit } => {
                     let addr = of(base).cut(x(base).wrapping_add(offset as u64));
+                    assert!(known == Known::Nothing || plain(g, acc, addr).is_some(), "v{} is not plain memory", id.0);
                     let raw = match fast(g, m, acc, addr, false) {
                         Some(at) => read(&m.spaces[acc.space.0 as usize].bytes, acc, at),
                         None => match slow(f, &v, m, exit, |m| host.load(m, acc, addr)) {
@@ -106,18 +110,34 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                     let wide = if acc.signed { (((raw << unused) as i64) >> unused) as u64 } else { raw };
                     inst.ty.unwrap().cut(wide)
                 }
-                Op::Store { acc, base, offset, value, exit } => {
+                Op::Store { acc, base, offset, value, known, exit } => {
                     let addr = of(base).cut(x(base).wrapping_add(offset as u64));
                     let value = x(value) & (u64::MAX >> (64 - u32::from(acc.bytes) * 8));
-                    if let Some(at) = fast(g, m, acc, addr, true) {
+                    assert!(known == Known::Nothing || plain(g, acc, addr).is_some(), "v{} is not plain memory", id.0);
+                    let at = fast(g, m, acc, addr, true);
+                    if known == Known::Fast {
+                        let marks = g.spaces[acc.space.0 as usize].dirty;
+                        let at = at.unwrap_or_else(|| panic!("v{} stores to protected memory", id.0));
+                        let dirty = &m.spaces[acc.space.0 as usize].dirty;
+                        let marked = |d: ByteMap| dirty[entries(d, at, acc)].iter().all(|&x| x == 1);
+                        assert!(marks.is_none_or(marked), "v{} stores to memory that is not marked", id.0);
+                    }
+                    if let Some(at) = at {
                         let space = &mut m.spaces[acc.space.0 as usize];
                         write(&mut space.bytes, acc, at, value);
                         if let Some(d) = g.spaces[acc.space.0 as usize].dirty {
-                            space.dirty[at >> d.shift] = 1;
+                            space.dirty[entries(d, at, acc)].fill(1);
                         }
                         host.stored(acc, addr, value);
                     } else if slow(f, &v, m, exit, |m| host.store(m, acc, addr, value)).is_none() {
                         return Exit::Slow;
+                    }
+                    0
+                }
+                Op::Check { space, base, lo, hi, align, tables, exit } => {
+                    if !check(g, m, space, x(base), (lo, hi), align, tables) {
+                        sync(f, &v, m, exit);
+                        return Exit::Check;
                     }
                     0
                 }
@@ -216,16 +236,42 @@ fn slow<T>(f: &Function, v: &[u64], m: &mut Machine, exit: Snap, h: impl FnOnce(
     }
 }
 
-/// Where in the space's bytes an access lands, if it takes the fast path.
+/// Where in the space's bytes an access starts, if its address is good and in plain memory.
+fn plain(g: &Guest, acc: Access, addr: u64) -> Option<usize> {
+    let s = &g.spaces[acc.space.0 as usize];
+    let ok = addr.is_multiple_of(s.align(acc.bytes).into()) && addr & s.check_mask == s.check_value;
+    ok.then_some((addr & s.offset_mask) as usize)
+}
+
+/// The entries of a table for the bytes of an access. An aligned one has a single entry.
+fn entries(t: ByteMap, at: usize, acc: Access) -> std::ops::RangeInclusive<usize> {
+    at >> t.shift..=(at + acc.bytes as usize - 1) >> t.shift
+}
+
+/// The same, if it takes the fast path.
 fn fast(g: &Guest, m: &Machine, acc: Access, addr: u64, store: bool) -> Option<usize> {
     let SpaceId(i) = acc.space;
-    let s = &g.spaces[i as usize];
-    if !addr.is_multiple_of(acc.bytes.into()) || addr & s.check_mask != s.check_value {
-        return None;
-    }
-    let at = (addr & s.offset_mask) as usize;
-    let blocked = store && s.protect.is_some_and(|p| m.spaces[i as usize].protect[at >> p.shift] != 0);
+    let at = plain(g, acc, addr)?;
+    let protected = |t| entries(t, at, acc).any(|e| m.spaces[i as usize].protect[e] != 0);
+    let blocked = store && g.spaces[i as usize].protect.is_some_and(protected);
     (!blocked).then_some(at)
+}
+
+/// Does what [`Op::Check`] says. False if something is wrong.
+fn check(g: &Guest, m: &mut Machine, id: SpaceId, base: u64, (lo, hi): (i32, i32), align: u8, tables: bool) -> bool {
+    let (s, memory) = (&g.spaces[id.0 as usize], &mut m.spaces[id.0 as usize]);
+    let at = |o: i32| s.addr.cut(base.wrapping_add(o as u64));
+    let plain = at(lo).is_multiple_of(align.into()) && (lo..hi).all(|o| at(o) & s.check_mask == s.check_value);
+    if !tables {
+        return plain;
+    }
+    assert!(plain, "a check takes addresses for plain memory that are not");
+    let entry = |t: ByteMap, o| (at(o) & s.offset_mask) as usize >> t.shift;
+    let ok = s.protect.is_none_or(|t| (lo..hi).all(|o| memory.protect[entry(t, o)] == 0));
+    if let (true, Some(t)) = (ok, s.dirty) {
+        (lo..hi).for_each(|o| memory.dirty[entry(t, o)] = 1);
+    }
+    ok
 }
 
 /// The value at `at`, zero-extended.

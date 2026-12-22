@@ -66,6 +66,7 @@ pub(crate) enum Kind {
     Stop(u32),
     Deadline,
     Guard,
+    Check,
     Load {
         acc: Access,
         to: Type,
@@ -179,6 +180,7 @@ unsafe extern "C" fn slow(frame: *mut Frame) -> usize {
         Kind::Stop(n) => Why::Left(Leave::Stop(n)),
         Kind::Deadline => Why::Deadline,
         Kind::Guard => Why::Guard,
+        Kind::Check => Why::Check,
         Kind::Load { acc, .. } | Kind::Store { acc, .. } => Why::Slow(acc),
         Kind::Helper { .. } => Why::Call,
     };

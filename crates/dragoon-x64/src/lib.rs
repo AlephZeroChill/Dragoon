@@ -4,7 +4,7 @@
 //! counter, need no code to begin, and jump straight to each other. Whatever makes a region stop, or needs the emulator's
 //! help, is described in a table instead of compiled: see `exits`.
 //!
-//! It needs a processor of level x86-64-v3, which has AVX2, BMI, LZCNT and MOVBE.
+//! It needs a processor of level x86-64-v3, which has AVX2, BMI, FMA, LZCNT and MOVBE.
 
 // Generated code is called through raw pointers.
 #![allow(unsafe_code)]
@@ -46,6 +46,7 @@ impl Compiler {
         let new = is_x86_feature_detected!("avx2")
             && is_x86_feature_detected!("bmi1")
             && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("fma")
             && is_x86_feature_detected!("lzcnt")
             && is_x86_feature_detected!("movbe");
         assert!(new, "this processor is not x86-64-v3");

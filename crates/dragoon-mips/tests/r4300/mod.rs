@@ -3,14 +3,14 @@
 
 #![allow(dead_code)]
 
-use dragoon_ir::guest::Guest;
+use dragoon_ir::guest::{Base, ByteMap, Guest};
 use dragoon_ir::ir::{Access, Leave};
-use dragoon_mips::{INTERPRET, Offsets, RDRAM_SIZE, Shape, guest, lift};
+use dragoon_mips::{INTERPRET, Offsets, RDRAM_SIZE, guest, lift};
 use dragoon_runtime::*;
+use dragoon_testing::{Mode, Totals};
 use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::LazyLock;
-use std::time::Duration;
 
 /// Returning here ends a run.
 pub const HALT: u64 = 0xffff_ffff_8000_0100;
@@ -38,7 +38,7 @@ pub struct State {
     pub protect: [u8; 2048],
 }
 
-const LINKS: Links = Links { table: offset_of!(State, links) as i32, bits: 14, shift: 2 };
+const LINKS: Hashed = Hashed { table: offset_of!(State, links) as i32, bits: 14, shift: 2 };
 const OFFSETS: Offsets = Offsets {
     regs: offset_of!(State, regs) as u32,
     fpr: offset_of!(State, fpr) as u32,
@@ -55,7 +55,8 @@ static LAYOUT: LazyLock<Layout> = LazyLock::new(|| Layout {
     pc: offset_of!(State, pc) as i32,
     next: offset_of!(State, next) as i32,
     bases: vec![offset_of!(State, ram) as i32],
-    links: Some(LINKS),
+    stop: None,
+    links: Some(Links::Hashed(LINKS)),
 });
 
 impl State {
@@ -491,83 +492,49 @@ fn bytes(exit: *const Exit) -> u64 {
     }
 }
 
-/// Totals over the regions compiled.
-#[derive(Clone, Copy, Default, Debug)]
-pub struct Totals {
-    pub regions: usize,
-    pub lift: Duration,
-    pub ir: usize,
-    pub cost: Cost,
-}
-
-impl Totals {
-    pub fn add(&mut self, o: &Self) {
-        self.regions += o.regions;
-        self.lift += o.lift;
-        self.ir += o.ir;
-        self.cost += o.cost;
-    }
-
-    pub fn time(&self) -> Duration {
-        self.lift + self.cost.lower + self.cost.codegen
-    }
-}
-
-/// A backend and its settings.
-#[derive(Clone, Copy, Debug)]
-pub enum How {
-    Cranelift(dragoon_cranelift::Tuning),
-    X64(dragoon_x64::Tuning),
-}
-
-impl How {
-    fn backend(self) -> Box<dyn Backend> {
-        let handlers = Handlers { load: slow_load, store: slow_store, helpers: vec![] };
-        let setup = Setup { guest: guest(OFFSETS), layout: LAYOUT.clone(), handlers };
-        match self {
-            How::Cranelift(t) => Box::new(dragoon_cranelift::Compiler::new(setup, t)),
-            How::X64(t) => Box::new(dragoon_x64::Compiler::new(setup, t)),
-        }
-    }
-}
-
 /// The compiled code of one emulator.
 pub struct Jit {
     guest: Guest,
-    shape: Shape,
+    mode: Mode,
     compiler: Box<dyn Backend>,
     memory: Memory,
     entry: Entry,
-    regions: HashMap<u64, Box<Region>>,
+    /// By pc, and whether they had to do without merged checks.
+    regions: HashMap<(u64, bool), Box<Region>>,
     /// Recently used regions, and the same for compiled code, which only gets them if it may link.
     recent: Vec<(u64, *const Region)>,
     links: Vec<Link>,
-    linked: bool,
     /// The code that may be compiled.
     code: std::ops::Range<u64>,
+    /// Pages with compiled code. They are protected, as in an emulator that has to notice when code changes.
+    pages: Vec<usize>,
+    /// Whether compiled code marks pages in a table behind RDRAM. The marks then move to the state's after each run.
+    near: bool,
     pub totals: Totals,
-    /// Regions entered, and instructions left to the interpreter.
-    pub entered: u64,
-    pub stepped: u64,
 }
 
 impl Jit {
-    pub fn new(shape: Shape, how: How, linked: bool, code: std::ops::Range<u64>) -> Self {
-        let (mut compiler, mut memory) = (how.backend(), Memory::new(16 << 20));
+    pub fn new(mode: Mode, code: std::ops::Range<u64>, near: bool) -> Self {
+        let handlers = Handlers { load: slow_load, store: slow_store, helpers: vec![] };
+        let mut guest = guest(OFFSETS);
+        if near {
+            guest.spaces[0].dirty = Some(ByteMap { base: Base::Memory, offset: RDRAM_SIZE as i32, shift: 12 });
+        }
+        let setup = Setup { guest: guest.clone(), layout: LAYOUT.clone(), handlers };
+        let (mut compiler, mut memory) = (mode.how.compiler(setup), Memory::new(16 << 20));
         Self {
-            guest: guest(OFFSETS),
-            shape,
+            guest,
+            mode,
             entry: compiler.entry(&mut memory),
             compiler,
             memory,
             regions: HashMap::new(),
             recent: vec![(1, std::ptr::null()); 1 << LINKS.bits],
             links: vec![EMPTY; 1 << LINKS.bits],
-            linked,
             code,
+            pages: vec![],
+            near,
             totals: Totals::default(),
-            entered: 0,
-            stepped: 0,
         }
     }
 
@@ -577,44 +544,75 @@ impl Jit {
     }
 
     #[cold]
-    fn compile(&mut self, s: &State, pc: u64) -> *const Region {
-        if !self.regions.contains_key(&pc) {
+    fn compile(&mut self, s: &mut State, pc: u64, careful: bool) -> *const Region {
+        if !self.regions.contains_key(&(pc, careful)) {
             let start = std::time::Instant::now();
             let code = self.code.clone();
-            let fetch = |pc| if code.contains(&pc) { s.load(pc, 4).map(|w| w as u32) } else { None };
-            let f = lift(&self.guest, &fetch, pc, self.shape);
-            self.totals.lift += start.elapsed();
+            let pages = std::cell::RefCell::new(&mut self.pages);
+            let fetch = |pc: u64| {
+                let word = if code.contains(&pc) { s.load(pc, 4)? as u32 } else { return None };
+                let (page, mut pages) = ((pc & (RDRAM_SIZE - 1)) as usize >> 12, pages.borrow_mut());
+                if !pages.contains(&page) {
+                    pages.push(page);
+                }
+                Some(word)
+            };
+            let mut f = lift(&self.guest, &fetch, pc, self.mode.shape);
+            self.pages.iter().for_each(|&p| s.protect[p] = 1);
+            if self.mode.merge && !careful {
+                dragoon_ir::checks::merge(&self.guest, &mut f);
+            }
+            let lift = start.elapsed();
             let r = self.compiler.compile(&f, &mut self.memory);
-            let t = &mut self.totals;
-            t.regions += 1;
-            t.ir += f.blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>();
-            t.cost += r.cost;
-            self.regions.insert(pc, Box::new(r));
+            self.totals.region(&f, lift, r.cost);
+            self.regions.insert((pc, careful), Box::new(r));
         }
-        let r = &raw const *self.regions[&pc];
+        let r = &raw const *self.regions[&(pc, careful)];
+        if careful {
+            return r;
+        }
         self.recent[LINKS.index(pc)] = (pc, r);
-        if self.linked {
-            self.links[LINKS.index(pc)] = Link { pc, code: self.regions[&pc].address };
+        if self.mode.linked {
+            self.links[LINKS.index(pc)] = Link { pc, code: self.regions[&(pc, careful)].address };
         }
         r
     }
 
     /// Runs until the deadline passes or the pc is [`HALT`].
     pub fn run(&mut self, s: &mut State) {
+        self.execute(s);
+        if self.near {
+            let marks = unsafe { &mut *s.ram.add(RDRAM_SIZE as usize).cast::<[u8; 2048]>() };
+            s.dirty.iter_mut().zip(std::mem::replace(marks, [0; 2048])).for_each(|(a, b)| *a |= b);
+        }
+    }
+
+    fn execute(&mut self, s: &mut State) {
         s.links = self.links.as_ptr();
+        self.pages.iter().for_each(|&p| s.protect[p] = 1);
+        let mut careful = false;
         while s.pc != HALT {
             if s.next == NO_NEXT && self.code.contains(&s.pc) {
                 let (pc, r) = self.recent[LINKS.index(s.pc)];
-                let r = if pc == s.pc { r } else { self.compile(s, s.pc) };
-                self.entered += 1;
+                let r = if pc == s.pc && !careful { r } else { self.compile(s, s.pc, careful) };
+                self.totals.entered += 1;
                 match unsafe { self.entry.run(&*r, (&raw mut *s).cast(), &LAYOUT) } {
                     Why::Deadline => return,
                     Why::Left(Leave::Stop(INTERPRET)) | Why::Guard | Why::Slow(_) => {}
-                    Why::Left(_) => continue,
+                    Why::Left(_) => {
+                        careful = false;
+                        continue;
+                    }
+                    Why::Check => {
+                        self.totals.failed += 1;
+                        careful = true;
+                        continue;
+                    }
                     Why::Call => unreachable!(),
                 }
             }
-            self.stepped += 1;
+            careful = false;
+            self.totals.stepped += 1;
             if s.step() {
                 return;
             }
@@ -632,7 +630,7 @@ pub struct Emu {
 
 impl Emu {
     pub fn new() -> Self {
-        let mut ram = vec![0u64; RDRAM_SIZE as usize / 8];
+        let mut ram = vec![0u64; (RDRAM_SIZE as usize + 2048) / 8];
         let s = State {
             regs: [0; 34],
             fpr: [0; 32],
@@ -680,7 +678,8 @@ impl Emu {
         assert!(a.cop0 == b.cop0, "{what}: coprocessor 0 differs");
         let rest = |s: &State| (s.pc, s.next, s.cycles, s.deadline, s.odd, s.fcr31);
         assert!(rest(a) == rest(b), "{what}: {:x?} and {:x?}", rest(a), rest(b));
-        assert!(a.dirty == b.dirty, "{what}: dirty pages differ");
+        // Merged checks may mark a little more.
+        assert!(a.dirty.iter().zip(&b.dirty).all(|(a, b)| a >= b), "{what}: a store did not mark its page");
         assert!(self.ram == other.ram, "{what}: memory differs");
     }
 

@@ -27,6 +27,11 @@ fn mixed() {
 }
 
 #[test]
+fn links() {
+    jit::links(|setup| Box::new(Compiler::new(setup, Tuning { optimize: false, thorough_registers: true })));
+}
+
+#[test]
 fn operations() {
     jit::operations(|setup| Box::new(Compiler::new(setup, Tuning { optimize: false, thorough_registers: true })));
 }

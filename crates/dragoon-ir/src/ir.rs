@@ -147,6 +147,18 @@ pub struct Access {
     pub signed: bool,
 }
 
+/// What an earlier [`Op::Check`] has established about an access.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Known {
+    /// Nothing.
+    #[default]
+    Nothing,
+    /// The address is aligned and in plain memory. A store may still find its memory protected.
+    Address,
+    /// It takes the fast path, so it has no exit. The dirty marks of a store are made.
+    Fast,
+}
+
 /// An instruction. At most one result, whose type is in [`Inst::ty`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Op {
@@ -164,6 +176,18 @@ pub enum Op {
     Cast(Cast, Value),
     /// Comparison.
     Cmp(Cmp, Value, Value),
+    /// The first two operands multiplied, plus the third, or minus it if `sub`. Rounded only once. A NaN result follows the
+    /// rule of [`Bin`]; subtracting does not change the sign of a NaN.
+    Fma {
+        /** Whether to subtract. */
+        sub: bool,
+        /** A factor. */
+        a: Value,
+        /** The other one. */
+        b: Value,
+        /** What is added or subtracted. */
+        c: Value,
+    },
     /// The second operand if the first is 1, else the third.
     Select(Value, Value, Value),
     /// Reads a guest register from the guest state. Only valid while the state holds its current value.
@@ -176,6 +200,8 @@ pub enum Op {
         base: Value,
         /** Added to it. */
         offset: i32,
+        /** What needs no check. */
+        known: Known,
         /** State before the instruction. */
         exit: Snap,
     },
@@ -189,7 +215,28 @@ pub enum Op {
         offset: i32,
         /** Value written, cut to the access size. */
         value: Value,
+        /** What needs no check. */
+        known: Known,
         /** State before the instruction. */
+        exit: Snap,
+    },
+    /// Checks `base + lo` up to `base + hi` for several accesses at once, and leaves the region if anything is wrong.
+    /// Nothing has happened yet then. The emulator goes on at the same pc, but without merged checks.
+    Check {
+        /** The memory space. */
+        space: SpaceId,
+        /** An address. */
+        base: Value,
+        /** The first byte. */
+        lo: i32,
+        /** The byte after the last. */
+        hi: i32,
+        /** 1, 2, 4 or 8. */
+        align: u8,
+        /** If false, all of it must be plain memory, and `base + lo` a multiple of `align`. If true, both are already
+        known, or always so. It must then be unprotected, and is marked dirty. */
+        tables: bool,
+        /** State to leave with. */
         exit: Snap,
     },
     /// Leaves the region unless the condition holds.
@@ -348,8 +395,10 @@ impl Op {
     /// The exit this instruction may take, if any.
     pub fn exit(&self) -> Option<Snap> {
         match *self {
+            Op::Load { known: Known::Fast, .. } | Op::Store { known: Known::Fast, .. } => None,
             Op::Load { exit, .. }
             | Op::Store { exit, .. }
+            | Op::Check { exit, .. }
             | Op::Guard { exit, .. }
             | Op::Poll { exit }
             | Op::Sync { exit }
@@ -369,12 +418,16 @@ impl Op {
             | Op::Poll { .. }
             | Op::Sync { .. }
             | Op::Call { .. } => {}
-            Op::Un(_, a) | Op::Cast(_, a) | Op::Load { base: a, .. } | Op::Guard { cond: a, .. } => f(a),
+            Op::Un(_, a)
+            | Op::Cast(_, a)
+            | Op::Load { base: a, .. }
+            | Op::Check { base: a, .. }
+            | Op::Guard { cond: a, .. } => f(a),
             Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store { base: a, value: b, .. } => {
                 f(a);
                 f(b);
             }
-            Op::Select(a, b, c) => {
+            Op::Select(a, b, c) | Op::Fma { a, b, c, .. } => {
                 f(a);
                 f(b);
                 f(c);

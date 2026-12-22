@@ -1,19 +1,8 @@
 use crate::{FCR31, FPR, HI, INTERPRET, LO, RDRAM, STATUS};
 use dragoon_ir::guest::Reg;
 use dragoon_ir::ir::*;
-use dragoon_ir::{Builder, Function, Guest};
+use dragoon_ir::{Builder, Function, Guest, Jumps, Shape};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// How to choose and compile a region.
-#[derive(Clone, Copy, Debug)]
-pub struct Shape {
-    /// The most guest instructions in it.
-    pub size: usize,
-    /// Whether to follow branches. If not, a region is one basic block.
-    pub follow: bool,
-    /// Whether every block writes changed registers back and the next one reads them again. For comparison.
-    pub sync: bool,
-}
 
 /// An instruction word's fields.
 #[derive(Clone, Copy)]
@@ -178,7 +167,13 @@ pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, pc: u64, shape: Shape
         b.jump(again);
         first.clear();
     }
-    let mut l = Lift { b, blocks, sync: shape.sync, flag: None };
+    let back = inside.iter().filter_map(|&at| match word(at)?.flow(at) {
+        // The delay slot belongs to the loop.
+        Flow::Branch { to, link: false, .. } | Flow::Jump { to, link: false } if to <= at => Some((to, at + 4)),
+        _ => None,
+    });
+    let jumps = Jumps::new(shape.live, back);
+    let mut l = Lift { b, blocks, jumps, flag: None };
     for (head, block) in first.into_iter().chain(l.blocks.clone()) {
         if block != Block(0) {
             l.b.switch(block);
@@ -195,9 +190,10 @@ pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, pc: u64, shape: Shape
                 (Flow::Next, _) if w.known() => {
                     l.plain(w);
                     l.b.cycles(1);
+                    let last = at;
                     at = at.wrapping_add(4);
                     if l.blocks.contains_key(&at) {
-                        l.go(at, Leave::Jump);
+                        l.go(last, at, Leave::Jump);
                         break;
                     }
                 }
@@ -218,7 +214,7 @@ pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, pc: u64, shape: Shape
 struct Lift<'g> {
     b: Builder<'g>,
     blocks: BTreeMap<u64, Block>,
-    sync: bool,
+    jumps: Jumps,
     /// The floating-point condition, if this block set it.
     flag: Option<Value>,
 }
@@ -251,26 +247,20 @@ impl Lift<'_> {
         self.set(r, v);
     }
 
-    /// Continues at `to`, in the region or not.
-    fn go(&mut self, to: u64, how: Leave) {
+    /// Continues at `to`, in the region or not, after the instruction at `from`.
+    fn go(&mut self, from: u64, to: u64, how: Leave) {
         self.b.at(to);
         match self.blocks.get(&to) {
-            Some(&block) => {
-                if self.sync {
-                    self.b.sync();
-                    self.b.reload(block);
-                }
-                self.b.jump(block);
-            }
+            Some(&block) => self.jumps.go(&mut self.b, from, to, block),
             None => self.b.leave(how),
         }
     }
 
     /// As [`Self::go`] after a branch. The guest polls after every branch, taken or not.
-    fn go_polled(&mut self, to: u64, how: Leave) {
+    fn go_polled(&mut self, from: u64, to: u64, how: Leave) {
         self.b.at(to);
         self.b.poll();
-        self.go(to, how);
+        self.go(from, to, how);
     }
 
     fn slot(&mut self, pc: u64, slot: Word, next: Pc) {
@@ -290,7 +280,7 @@ impl Lift<'_> {
                 }
                 self.b.cycles(1);
                 self.slot(pc, slot, Pc::Const(to));
-                self.go_polled(to, if link { Leave::Call(after) } else { Leave::Jump });
+                self.go_polled(pc, to, if link { Leave::Call(after) } else { Leave::Jump });
             }
             Flow::Register { link } => {
                 let to = self.get(w.rs());
@@ -350,7 +340,7 @@ impl Lift<'_> {
                     if runs && !shared {
                         self.slot(pc, slot, Pc::Const(next));
                     }
-                    self.go_polled(next, Leave::Jump);
+                    self.go_polled(pc, next, Leave::Jump);
                 }
             }
         }

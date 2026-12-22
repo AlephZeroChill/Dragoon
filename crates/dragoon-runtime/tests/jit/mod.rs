@@ -20,12 +20,14 @@ struct State {
     deadline: u64,
     pc: u64,
     next: u64,
-    bases: [*mut u8; 2],
+    bases: [*mut u8; 3],
     outside: *mut Outside,
-    pad: [u64; 9],
-    dirty: [u8; 256],
+    stop: u8,
+    pad: [u64; 7],
     protect: [u8; 16],
 }
+
+const _: () = assert!(std::mem::offset_of!(State, regs) == 0 && std::mem::offset_of!(State, protect) == 0x100);
 
 /// What handlers need beyond the state.
 struct Outside {
@@ -37,7 +39,8 @@ static LAYOUT: LazyLock<Layout> = LazyLock::new(|| Layout {
     deadline: std::mem::offset_of!(State, deadline) as i32,
     pc: std::mem::offset_of!(State, pc) as i32,
     next: std::mem::offset_of!(State, next) as i32,
-    bases: vec![std::mem::offset_of!(State, bases) as i32, std::mem::offset_of!(State, bases) as i32 + 8],
+    bases: (0..3).map(|i| std::mem::offset_of!(State, bases) as i32 + i * 8).collect(),
+    stop: Some(std::mem::offset_of!(State, stop) as i32),
     links: None,
 });
 
@@ -46,14 +49,24 @@ fn words(bytes: &[u8]) -> Vec<u8> {
     (0..bytes.len()).map(|i| bytes[i ^ 3]).collect()
 }
 
+/// Where the window's bytes, dirty and protection tables are from its pointer, and their sizes. As `toy::guest` says.
+const WINDOW_PARTS: [(isize, usize); 3] = [(0, WINDOW + SPARE), (0x1040, WINDOW / 64 + 1), (-0x40, WINDOW / 256 + 1)];
+
+fn window(m: &mut eval::Memory) -> [&mut Vec<u8>; 3] {
+    [&mut m.bytes, &mut m.dirty, &mut m.protect]
+}
+
 fn to_state(m: &Machine, s: &mut State) {
     s.regs.copy_from_slice(&m.regs);
     (s.cycles, s.deadline, s.pc, s.next) = (m.cycles, m.deadline, m.pc, m.next.unwrap_or(NO_NEXT));
-    s.dirty[..64].copy_from_slice(&m.spaces[0].dirty);
     s.protect.copy_from_slice(&m.spaces[0].protect);
     unsafe {
         s.bases[0].copy_from_nonoverlapping(words(&m.spaces[0].bytes).as_ptr(), 4096);
+        s.bases[0].add(4096).copy_from_nonoverlapping(m.spaces[0].dirty.as_ptr(), 64);
         s.bases[1].copy_from_nonoverlapping(m.spaces[1].bytes.as_ptr(), 256);
+        for ((from, n), part) in WINDOW_PARTS.into_iter().zip(window(&mut m.spaces[2].clone())) {
+            s.bases[2].offset(from).copy_from_nonoverlapping(part.as_ptr(), n);
+        }
     }
 }
 
@@ -62,11 +75,14 @@ fn to_machine(s: &State, m: &mut Machine) {
     m.regs = s.regs.iter().zip(&guest().regs).map(|(&x, d)| d.ty.cut(x)).collect();
     (m.cycles, m.deadline, m.pc) = (s.cycles, s.deadline, s.pc);
     m.next = (s.next != NO_NEXT).then_some(s.next);
-    m.spaces[0].dirty = s.dirty[..64].to_vec();
     m.spaces[0].protect = s.protect.to_vec();
     unsafe {
         m.spaces[0].bytes = words(std::slice::from_raw_parts(s.bases[0], 4096));
+        m.spaces[0].dirty = std::slice::from_raw_parts(s.bases[0].add(4096), 64).to_vec();
         m.spaces[1].bytes = std::slice::from_raw_parts(s.bases[1], 256).to_vec();
+        for ((from, n), part) in WINDOW_PARTS.into_iter().zip(window(&mut m.spaces[2])) {
+            *part = std::slice::from_raw_parts(s.bases[2].offset(from), n).to_vec();
+        }
     }
 }
 
@@ -75,7 +91,7 @@ unsafe fn outside<T>(state: *mut u8, exit: *const Exit, f: impl FnOnce(&Exit, &m
     let exit = unsafe { &*exit };
     unsafe { exit.apply(state, &LAYOUT) };
     let s = unsafe { &mut *state.cast::<State>() };
-    let mut m = Machine { spaces: vec![Default::default(); 2], ..Default::default() };
+    let mut m = Machine { spaces: vec![Default::default(); 3], ..Default::default() };
     to_machine(s, &mut m);
     let o = unsafe { &mut *s.outside };
     let r = f(exit, &mut m, &mut o.world);
@@ -127,16 +143,16 @@ struct Runner {
     state: Box<State>,
     out: Box<Outside>,
     /// What the state points to.
-    _spaces: [Vec<u64>; 2],
+    _spaces: [Vec<u64>; 3],
 }
 
 impl Runner {
-    fn new(backend: impl FnOnce(Setup) -> Box<dyn Backend>) -> Self {
+    fn new(backend: impl FnOnce(Setup) -> Box<dyn Backend>, links: Option<Links>) -> Self {
         let handlers = Handlers { load, store, helpers: vec![mix] };
-        let mut compiler = backend(Setup { guest: guest(), layout: LAYOUT.clone(), handlers });
-        let mut spaces = [vec![0u64; 512], vec![0u64; 32]];
+        let mut compiler = backend(Setup { guest: guest(), layout: Layout { links, ..LAYOUT.clone() }, handlers });
+        let mut spaces = [vec![0u64; 512 + 8], vec![0u64; 32], vec![0u64; 0x1100 / 8]];
         let mut out = Box::new(Outside { world: World::default() });
-        let state = Box::new(State {
+        let mut state = Box::new(State {
             regs: [0; 16],
             cycles: 0,
             deadline: 0,
@@ -144,12 +160,14 @@ impl Runner {
             next: 0,
             bases: spaces.each_mut().map(|s| s.as_mut_ptr().cast()),
             outside: &raw mut *out,
-            pad: [0; 9],
-            dirty: [0; 256],
+            stop: 0,
+            pad: [0; 7],
             protect: [0; 16],
         });
         let mut memory = Memory::new(1 << 20);
         let entry = compiler.entry(&mut memory);
+        // One of its tables comes before the window.
+        state.bases[2] = unsafe { state.bases[2].add(0x40) };
         Self { compiler, memory, entry, state, out, _spaces: spaces }
     }
 
@@ -173,6 +191,7 @@ impl Runner {
             Why::Left(how) => eval::Exit::Left(how),
             Why::Deadline => eval::Exit::Deadline,
             Why::Guard => eval::Exit::Guard,
+            Why::Check => eval::Exit::Check,
             Why::Slow(_) => eval::Exit::Slow,
             Why::Call => unreachable!(),
         }
@@ -182,14 +201,16 @@ impl Runner {
 /// Runs the programs of these seeds.
 pub fn programs(backend: impl FnOnce(Setup) -> Box<dyn Backend>, seeds: std::ops::Range<u64>) {
     let g = guest();
-    let mut runner = Runner::new(backend);
+    let mut runner = Runner::new(backend, None);
     let mut seen = Seen::default();
     for seed in seeds.clone() {
         let mut rng = Rng(seed);
         let code = program(&mut rng);
         let want = Emu::new(&code, &mut rng);
-        let shapes = [(1, false), (1 + rng.below(12) as usize, false), (64, false), (64, true)];
-        for (size, sync) in shapes {
+        let few = 1 + rng.below(12) as usize;
+        let shapes = [(1, false, false), (few, false, true), (64, false, true), (64, true, false), (64, true, true)];
+        for (size, sync, merge) in shapes {
+            let shape = Shape { size, sync, merge };
             let (mut want, mut got) = (want.clone(), want.clone());
             runner.clear();
             let (mut regions, mut cache) = (HashMap::new(), HashMap::new());
@@ -202,20 +223,82 @@ pub fn programs(backend: impl FnOnce(Setup) -> Box<dyn Backend>, seeds: std::ops
                     let region = regions.entry(key).or_insert_with(|| runner.compile(f));
                     runner.run(region, m, w)
                 };
-                got.regions(&g, Shape { size, sync }, &mut cache, &mut engine, &mut seen);
+                got.regions(&g, shape, &mut cache, &mut engine, &mut seen);
                 // Compiled code does not log its fast stores, but memory shows them.
                 got.world.stores.clear();
                 want.world.stores.clear();
-                assert!(
-                    got.m == want.m && got.world == want.world,
-                    "seed {seed}, stop {stop}, size {size}, sync {sync}"
-                );
+                settle(&mut got.m, &want.m);
+                assert!(got.m == want.m && got.world == want.world, "seed {seed}, stop {stop}, {shape:?}");
             }
         }
     }
     println!("{seen:?}");
-    for n in [seen.deadline, seen.guard, seen.slow, seen.left, seen.loops, seen.params] {
+    for n in [seen.deadline, seen.guard, seen.slow, seen.left, seen.loops, seen.params, seen.known, seen.check] {
         assert!(n > 100, "{seen:?}");
+    }
+}
+
+/// Leaves regions for pcs that have a link and for others: beyond the table, misaligned, with an empty entry, or with
+/// another pc's.
+pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>) {
+    const MADE: Leave = Leave::Stop(9);
+    let g = guest();
+    // The table is in the first space's memory, or in the second one, whose pointer then serves for it.
+    let direct = |start| Links::Direct(Direct { offset: 0x800, start, count: 16, shift: 2 });
+    let table = std::mem::offset_of!(State, bases) as i32 + 8;
+    let hashed = Links::Hashed(Hashed { table, bits: 4, shift: 2 });
+    let starts = [0, 0x8000_1000, 0xffff_ffff_8000_1000];
+    for (start, links) in starts.into_iter().flat_map(|s| [(s, direct(s)), (s, hashed)]) {
+        let mut r = Runner::new(&mut backend, Some(links));
+        let mut b = Builder::new(&g, 0x40);
+        let v = b.iconst(Type::I32, 77);
+        b.write(Reg(3), v);
+        b.leave(MADE);
+        let target = r.compile(&b.finish());
+        let place = |i: usize| if i == 3 { 0 } else { target.address };
+        let pc = |i: usize| start + i as u64 * 4;
+        for i in 0..16 {
+            unsafe {
+                match links {
+                    Links::Direct(d) => {
+                        assert_eq!(d.index(pc(i)), Some(i));
+                        let table = r.state.bases[0].offset(d.offset as isize).cast::<usize>();
+                        *table.add(i) = place(i);
+                        // What lies around the table looks like links, but is none.
+                        (*table.sub(1), *table.add(16)) = (target.address, target.address);
+                    }
+                    Links::Hashed(h) => {
+                        let link = Link { pc: if i == 3 { 1 } else { pc(i) }, code: place(i) };
+                        *r.state.bases[1].cast::<Link>().add(h.index(pc(i))) = link;
+                    }
+                }
+            }
+        }
+        let near = (0..70).map(|i| (start + i).wrapping_sub(3));
+        let far = [1 << 6, 1 << 31, 1 << 32, 1 << 33, 1 << 63].map(|x| start ^ x);
+        for to in near.chain(far) {
+            for (computed, wide) in [(false, true), (true, true), (true, false)] {
+                if !wide && to >> 32 != 0 {
+                    continue;
+                }
+                let mut b = Builder::new(&g, 0x80);
+                let v = b.read(Reg(if wide { 8 } else { 0 }));
+                if computed {
+                    b.leave_to(Leave::Jump, v);
+                } else {
+                    b.at(to);
+                    b.leave(Leave::Jump);
+                }
+                let region = r.compile(&b.finish());
+                r.state.regs = [0; 16];
+                (r.state.regs[0], r.state.regs[8]) = (to, to);
+                let why = unsafe { r.entry.run(&region, (&raw mut *r.state).cast(), &LAYOUT) };
+                let linked = (0..16).any(|i| i != 3 && pc(i) == to);
+                let want = if linked { (Why::Left(MADE), 0x40, 77) } else { (Why::Left(Leave::Jump), to, 0) };
+                let got = (why, r.state.pc, r.state.regs[3]);
+                assert_eq!(got, want, "{links:?}, from {start:x} to {to:x}, computed {computed}, wide {wide}");
+            }
+        }
     }
 }
 
@@ -223,7 +306,7 @@ pub fn programs(backend: impl FnOnce(Setup) -> Box<dyn Backend>, seeds: std::ops
 /// constants, against the evaluator.
 pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
     let g = guest();
-    let mut r = Runner::new(backend);
+    let mut r = Runner::new(backend, None);
     let (narrow, wide) = AWKWARD;
     let pairs = || (0..26).flat_map(|i| (0..26).map(move |j| (i, j)));
     let ty = |wide: bool| if wide { Type::I64 } else { Type::I32 };
@@ -325,24 +408,59 @@ pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
         }
     }
 
+    // Three operands: two of n0, n1 and w0 or of w0, w1 and the other two together, and maybe a constant.
+    let triples = |k: usize| (0..26 * 26 * k).map(move |i| [i / k / 26, i / k % 26, i % k]);
+    for (w, sub, constant) in (0..16).map(|k| (k & 1 != 0, k & 2 != 0, k >> 2)) {
+        for fixed in if constant == 3 { 0..1 } else { 0..26 } {
+            let mut b = Builder::new(&g, 0);
+            let mut x = if w {
+                let [low, high] = [0, 1].map(|i| {
+                    let v = operand(&mut b, false, i);
+                    b.cast(Cast::ZExt, Type::I64, v)
+                });
+                let high = b.bin_imm(Bin::Shl, high, 32);
+                [operand(&mut b, true, 0), operand(&mut b, true, 1), b.bin(Bin::Or, low, high)]
+            } else {
+                let third = operand(&mut b, true, 0);
+                [operand(&mut b, false, 0), operand(&mut b, false, 1), b.cast(Cast::Trunc, Type::I32, third)]
+            };
+            if constant < 3 {
+                x[constant] = b.iconst(ty(w), if w { wide[fixed] } else { narrow[fixed].into() });
+            }
+            let v = b.fma(sub, x[0], x[1], x[2]);
+            put(&mut b, &mut 0, v);
+            b.leave(Leave::Jump);
+            compare(
+                &finish(b),
+                &mut triples(if constant == 3 { 26 } else { 1 }).map(|[i, j, k]| match w {
+                    true => [wide[k] & 0xffff_ffff, wide[k] >> 32, wide[i], wide[j]],
+                    false => [narrow[i].into(), narrow[j].into(), narrow[k].into(), 0],
+                }),
+            );
+        }
+    }
+
     // Memory. n0 is the address in RAM, with something above it, and w0 the one in the scratch memory; w1 is stored.
     let ram = [0x8000_0100, 0x8000_0108, 0x8000_0ff8, 0x8000_1000, 0x8000_0101, 0x9000_0000, 4, u32::MAX - 3];
     let pad = [0, 8, 1 << 63, 0xff00_0000_0000_0040, 0xf8];
-    let shapes = (0..64).map(|k| (k & 1, 1 << (k >> 1 & 3), k & 8 != 0, k & 16 != 0, k & 32 != 0));
-    for (space, bytes, big, signed, w) in shapes.filter(|&(_, bytes, .., w)| w || bytes < 8) {
+    // The window takes any address: across entries of either table, into the protected end, and beyond it.
+    let win = [0, 0x3fd, 0x13b, 0xf00, 0xefe, 0xffd, 0x7fff_f1ff, u32::MAX];
+    let address = |space: u8, i: usize| match space {
+        0 => ram[i % ram.len()].into(),
+        1 => pad[i % pad.len()],
+        _ => u64::from(win[i % win.len()]),
+    };
+    let shapes = (0..96u32).map(|k| ((k / 32) as u8, 1 << (k & 3), k & 4 != 0, k & 8 != 0, k & 16 != 0));
+    for (space, bytes, big, signed, w) in shapes.clone().filter(|&(_, bytes, .., w)| w || bytes < 8) {
         for offset in [0, 8, -8] {
             let acc = Access { space: SpaceId(space), bytes, big, signed };
             let base = |b: &mut Builder| {
                 let a = operand(b, true, 0);
-                if space == 0 { b.cast(Cast::Trunc, Type::I32, a) } else { a }
+                if space == 1 { a } else { b.cast(Cast::Trunc, Type::I32, a) }
             };
             let mut inputs = (0..ram.len() * 26).map(|i| {
-                let low = if space == 0 {
-                    u64::from(ram[i % ram.len()]) | wide[i / ram.len()] << 32
-                } else {
-                    pad[i % pad.len()]
-                };
-                [0, 0, low, wide[i / ram.len()].rotate_left(i as u32)]
+                let above = if space == 1 { 0 } else { wide[i / ram.len()] << 32 };
+                [0, 0, address(space, i) | above, wide[i / ram.len()].rotate_left(i as u32)]
             });
             let mut b = Builder::new(&g, 0);
             let a = base(&mut b);
@@ -367,11 +485,102 @@ pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
                 };
                 b.store(acc, a, offset, v);
                 b.leave(Leave::Jump);
-                let mut inputs = ram.into_iter().chain([0x8000_0300]).enumerate().map(|(i, x)| {
-                    let low = if space == 0 { u64::from(x) | 0x5555 << 32 } else { pad[i % pad.len()] };
-                    [0, 0, low, 0xfedc_ba98_7654_3210]
+                let mut inputs = (0..=ram.len()).map(|i| {
+                    let low = if (space, i) == (0, ram.len()) { 0x8000_0300 } else { address(space, i) };
+                    [0, 0, low | if space == 1 { 0 } else { 0x5555 << 32 }, 0xfedc_ba98_7654_3210]
                 });
                 compare(&finish(b), &mut inputs);
+            }
+        }
+    }
+
+    // The same with constant addresses.
+    for (space, bytes, big, signed, w) in shapes.filter(|&(_, bytes, .., w)| w || bytes < 8) {
+        let acc = Access { space: SpaceId(space), bytes, big, signed };
+        let addr = if space == 1 { Type::I64 } else { Type::I32 };
+        let places = (0..8).map(|i| address(space, i));
+        for (i, offset) in places.flat_map(|x| [(x, 0), (x.wrapping_add(8), -8)]) {
+            let mut b = Builder::new(&g, 0);
+            let a = b.iconst(addr, addr.cut(i));
+            let v = operand(&mut b, true, 1);
+            let v = if w { v } else { b.cast(Cast::Trunc, Type::I32, v) };
+            let old = b.load(acc, ty(w), a, offset);
+            b.write(Reg(if w { 10 } else { 2 }), old);
+            b.store(acc, a, offset, v);
+            let new = b.load(acc, ty(w), a, offset);
+            let new = b.bin(Bin::FAdd, new, new);
+            b.write(Reg(if w { 11 } else { 3 }), new);
+            b.store(acc, a, offset, new);
+            let x = b.iconst(ty(w), ty(w).cut(0x0123_4567_89ab_cdef));
+            b.store(acc, a, offset, x);
+            b.leave(Leave::Jump);
+            compare(&finish(b), &mut wide.iter().map(|&x| [0, 0, 0, x]));
+        }
+    }
+
+    // A check of several accesses, on its own.
+    let check = |b: Builder, op: Op| {
+        let mut f = b.finish();
+        let Term::Leave(_, exit) = f.blocks[0].term else { unreachable!() };
+        f.snaps.push(f.snaps[exit.0 as usize]);
+        let Op::Check { space, base, lo, hi, align, tables, .. } = op else { unreachable!() };
+        let op = Op::Check { space, base, lo, hi, align, tables, exit: Snap(f.snaps.len() as u32 - 1) };
+        f.insts.push(Inst { op, ty: None });
+        f.blocks[0].insts.push(Value(f.insts.len() as u32 - 1));
+        dragoon_ir::verify::verify(&g, &f).unwrap_or_else(|e| panic!("{e}\n{}", f.display(&g)));
+        f
+    };
+    // In the window, where only the tables matter and a range may end behind memory.
+    for (n, lo) in [1, 2, 8, 63, 64, 65, 130, 256].into_iter().flat_map(|n| [0, 5, -7, 0x1234].map(|lo| (n, lo))) {
+        let starts = win.into_iter().chain([0x100, 0x13f, 0x140, 0x8000_0e01, 0xe00, 0xeff, 0xfff]);
+        let bases: Vec<u32> = starts.map(|x| x.wrapping_sub(lo as u32)).collect();
+        for constant in [None].into_iter().chain(bases.iter().map(|&x| Some(x))) {
+            let mut b = Builder::new(&g, 0);
+            let base = match constant {
+                Some(x) => b.iconst(Type::I32, x.into()),
+                None => operand(&mut b, false, 0),
+            };
+            b.leave(Leave::Jump);
+            let space = SpaceId(2);
+            let f = check(b, Op::Check { space, base, lo, hi: lo + n, align: 1, tables: true, exit: Snap(0) });
+            let list = if constant.is_some() { &[0][..] } else { &bases[..] };
+            compare(&f, &mut list.iter().map(|&b| [b.into(), 0, 0, 0]));
+        }
+    }
+
+    // Merged checks. The evaluator says for each byte what one comparison and a few table entries have to find out.
+    for (n, align, tables, fixed) in
+        (0..11).flat_map(|n| (0..16).map(move |k| (n, 1 << (k & 3), k & 4 != 0, k & 8 != 0)))
+    {
+        let n = [1, 2, 4, 8, 12, 64, 65, 100, 256, 300, 4096][n];
+        for lo in [0, 8, -8, 0x38, 0x7c, -0x104] {
+            let entry = |base: u32| {
+                let start = base.wrapping_add(lo as u32);
+                let inside = start.wrapping_sub(0x8000_0000) <= 4096 - n as u32;
+                // Those for tables come after those for addresses.
+                !tables || inside && start.is_multiple_of(align.into())
+            };
+            let near = [0x8000_0000u32, 0x8000_0100, 0x8000_1000, 0x8000_1000 - n as u32, 0x8000_0c40 - n as u32 / 2];
+            let bases = near.iter().flat_map(|b| [0, 1, 2, 4, 8, 0x3c].map(|o| b.wrapping_add(o)));
+            let bases = bases.flat_map(|b| [b, b.wrapping_sub(lo as u32), b.wrapping_sub(lo as u32 + 1)]);
+            let bases: Vec<u32> = bases.filter(|&b| entry(b)).collect();
+            let regions: Vec<Option<u32>> = match fixed {
+                true => bases.iter().step_by(7).map(|&b| Some(b)).collect(),
+                false => vec![None],
+            };
+            for constant in regions {
+                let mut b = Builder::new(&g, 0);
+                let base = match constant {
+                    Some(x) => b.iconst(Type::I32, x.into()),
+                    None => operand(&mut b, false, 0),
+                };
+                let v = b.iconst(Type::I32, 5);
+                b.write(Reg(1), v);
+                b.leave(Leave::Jump);
+                let space = SpaceId(0);
+                let f = check(b, Op::Check { space, base, lo, hi: lo + n, align, tables, exit: Snap(0) });
+                let list = if constant.is_some() { &[0][..] } else { &bases[..] };
+                compare(&f, &mut list.iter().map(|&b| [b.into(), 0, 0, 0]));
             }
         }
     }
@@ -387,4 +596,25 @@ pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
     }
     b.leave(Leave::Jump);
     compare(&finish(b), &mut [[0x9000_0000, 1, 0, 0]].into_iter());
+
+    // Another thread's request to stop ends the first poll, as a deadline that has passed would.
+    let mut b = Builder::new(&g, 0);
+    let v = b.iconst(Type::I32, 5);
+    b.write(Reg(1), v);
+    b.at(8);
+    b.cycles(3);
+    b.poll();
+    b.write(Reg(2), v);
+    b.leave(Leave::Jump);
+    let f = finish(b);
+    r.clear();
+    let region = r.compile(&f);
+    for (stop, deadline) in [(0, 1 << 40), (1, 0), (0x80, 0)] {
+        r.state.stop = stop;
+        let (mut got, mut want) =
+            (Machine { deadline: 1 << 40, ..fresh.clone() }, Machine { deadline, ..fresh.clone() });
+        let how = eval::run(&g, &f, &mut want, &mut World::default());
+        want.deadline = got.deadline;
+        assert!(how == r.run(&region, &mut got, &mut World::default()) && got == want, "stop {stop}: {how:?}");
+    }
 }

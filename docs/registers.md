@@ -36,6 +36,20 @@ One thing could still change it: every exit counts as a use of each register it 
 keep those in registers. Telling it that these uses are free would help live more than sync. That is worth trying only
 together with something else that needs it.
 
+## Only inside loops?
+
+Keeping registers live just within innermost loops looked like the best of both. **It is not, for games:**
+
+| | sync | live in innermost loops | |
+| --- | --- | --- | --- |
+| Smash Remix, with merged checks | 1.21 to 1.24 | 1.29 to 1.32 | +6% |
+| Compile time | 180 ms | 257 ms | +43% |
+| The same, loops of at most 32 instructions | 1.20 | 1.22 | +2% |
+| [PowerPC programs](ppc.md#speed) | 0.972 | 0.939 | -3% |
+
+A copy loop gained 29%, but few loops in game code are that tight. So `Live::Loops` is there for emulators whose games
+differ, and is not the default.
+
 ## How large should regions be?
 
 Smash Remix, by the most guest instructions a region may have:
@@ -48,7 +62,7 @@ Smash Remix, by the most guest instructions a region may have:
 | 128 | 1.448 | 236 ms | 1.798 | 733 ms |
 
 64 is the best trade so far. 32 is almost as fast, and a better choice where compiling must be quick. This table and the
-one above come from different runs, which explains the small differences between them. It used 12 layouts.
+first one come from different runs, which explains the small differences between them. It used 12 layouts.
 
 ## What the first measurements were good for
 
