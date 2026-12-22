@@ -290,22 +290,37 @@ unsafe extern "C" fn count(engine: *mut c_void, state: *mut u8, pc: u64) -> u64 
 }
 
 /// Four cores run while another thread drops, hooks and compiles. All of them have to count right.
+///
+/// On a busy computer the other thread may hardly get a turn, so they go on until it has done enough.
 #[test]
 fn several_cores() {
     const ROUNDS: u32 = 10_000_000;
+    const PASSES: u32 = 20;
     let mut w = shared();
     let watch = w.core();
     let code = Code { core: &raw const *watch, range: LOOP..FUNCTION + 12 };
     let engine = engine(&code, Shape::BEST, None, 32 << 20, 2);
     let mut cores: Vec<_> = (0..4).map(|_| w.core()).collect();
     let (left, calls) = (AtomicU32::new(4), AtomicU64::new(0));
+    let enough = || {
+        let s = engine.stats();
+        s.flushes > 5 && s.changed > 5 && calls.load(Relaxed) > 100
+    };
+    let mut passes = [1; 4];
     std::thread::scope(|scope| {
-        for (i, s) in cores.iter_mut().enumerate() {
-            let (engine, left, calls) = (&engine, &left, &calls);
+        for (i, (s, passes)) in cores.iter_mut().zip(&mut passes).enumerate() {
+            let (engine, left, calls, enough) = (&engine, &left, &calls, &enough);
             scope.spawn(move || {
                 s.use_links(engine.table());
                 (s.pc, s.ctr) = (LOOP.into(), ROUNDS);
-                while s.pc != HALT {
+                loop {
+                    if s.pc == HALT {
+                        if *passes == PASSES || enough() {
+                            break;
+                        }
+                        *passes += 1;
+                        (s.pc, s.ctr) = (LOOP.into(), ROUNDS);
+                    }
                     // One of them only leaves compiled code when it is asked to.
                     s.deadline = s.cycles + [500, 1000, 1500, 1 << 40][i];
                     match unsafe { engine.run((&raw mut **s).cast()) } {
@@ -338,12 +353,11 @@ fn several_cores() {
             std::thread::sleep(Duration::from_micros(rng.below(100)));
         }
     });
-    println!("{} calls, {:?}", calls.load(Relaxed), engine.stats());
-    for s in &cores {
-        assert_eq!((s.gpr[3], s.gpr[5]), (ROUNDS, ROUNDS));
+    println!("{} calls, {passes:?} passes, {:?}", calls.load(Relaxed), engine.stats());
+    for (s, passes) in cores.iter().zip(passes) {
+        assert_eq!((s.gpr[3], s.gpr[5]), (passes * ROUNDS, passes * ROUNDS));
     }
-    let s = engine.stats();
-    assert!(s.flushes > 5 && s.changed > 5 && calls.load(Relaxed) > 100);
+    assert!(enough());
 }
 
 /// Drops everything whenever a region of more than 16 instructions is being made.
