@@ -7,6 +7,7 @@
 //! - [`builder`]: how a decoder makes a region, writing guest registers as if they were variables;
 //! - [`shape`]: what decoders share when they choose a region;
 //! - [`checks`]: a pass that merges the checks of memory accesses;
+//! - [`polls`]: a pass that merges polls;
 //! - [`verify`]: the rules every region obeys, before and after each pass;
 //! - [`sem`] and [`eval`]: what every operation means. Every other engine is tested against these.
 //!
@@ -17,7 +18,9 @@ mod cfg;
 pub mod checks;
 pub mod eval;
 pub mod guest;
+pub mod hash;
 pub mod ir;
+pub mod polls;
 mod print;
 pub mod sem;
 pub mod shape;
@@ -26,4 +29,4 @@ pub mod verify;
 pub use builder::Builder;
 pub use guest::Guest;
 pub use ir::{Function, Type, Value};
-pub use shape::{Jumps, Live, Shape};
+pub use shape::{Live, Next, Outline, Place, Shape};

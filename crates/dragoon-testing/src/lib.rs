@@ -54,6 +54,17 @@ impl How {
     }
 }
 
+/// How regions may jump to each other.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Linking {
+    /// Not at all.
+    Never,
+    /// Through the emulator's table.
+    Table,
+    /// Directly, or through the table if the pc is computed.
+    Patch,
+}
+
 /// How to compile.
 #[derive(Clone, Copy, Debug)]
 pub struct Mode {
@@ -61,8 +72,10 @@ pub struct Mode {
     pub shape: Shape,
     /// Whether to merge checks.
     pub merge: bool,
-    /// Whether regions may jump to each other.
-    pub linked: bool,
+    /// Whether to merge polls as well, and from how many on.
+    pub polls: Option<f64>,
+    /// How regions may jump to each other.
+    pub link: Linking,
     /// The backend.
     pub how: How,
 }
@@ -84,6 +97,20 @@ pub struct Totals {
     pub stepped: u64,
     /// Merged checks that failed.
     pub failed: u64,
+}
+
+/// Writes a region's IR and machine code to the directory that the environment variable `DUMP` names, if there is one.
+/// `tools/profile/hot.py` shows them with the CPU time of each instruction.
+#[expect(unsafe_code)]
+pub fn dump(guest: &dragoon_ir::Guest, f: &dragoon_ir::Function, region: &dragoon_runtime::Region) {
+    static TO: std::sync::LazyLock<Option<std::path::PathBuf>> =
+        std::sync::LazyLock::new(|| std::env::var_os("DUMP").map(Into::into));
+    if let Some(to) = &*TO {
+        let code = unsafe { std::slice::from_raw_parts(region.address as *const u8, region.cost.bytes) };
+        let path = |kind| to.join(format!("{:x}.{kind}", region.address));
+        std::fs::write(path("bin"), code).unwrap();
+        std::fs::write(path("ir"), f.display(guest).to_string()).unwrap();
+    }
 }
 
 impl Totals {

@@ -6,10 +6,10 @@
 mod interpreter;
 
 use dragoon_ir::guest::*;
-use dragoon_ir::ir::{Access, Assumption, Leave, Type};
-use dragoon_ppc::{FLOATS, INTERPRET, Offsets, field, guest, lift};
+use dragoon_ir::ir::{Access, Assumption, Leave, Op, Type};
+use dragoon_ppc::{FLOATS, INTERPRET, Offsets, PS0, PS1, field, guest, lift};
 use dragoon_runtime::*;
-use dragoon_testing::{Mode, Totals};
+use dragoon_testing::{Linking, Mode, Totals};
 use std::collections::{HashMap, HashSet};
 use std::mem::offset_of;
 use std::sync::LazyLock;
@@ -107,6 +107,7 @@ impl Plan {
             bases: vec![offset_of!(State, window) as i32],
             stop: Some(offset_of!(State, stop) as i32),
             links: Some(Links::Direct(self.links())),
+            patch: false,
         }
     }
 }
@@ -198,6 +199,7 @@ pub struct Jit {
     pub totals: Totals,
     /// Whether several cores use this at the same time.
     pub several: bool,
+    linker: Linker,
     /// Pages that were not protected a moment ago. A core may have looked at their entries before that, and store later.
     /// So their code must not be read until every core has been out of compiled code. Whoever saw to that clears this.
     pub fresh: HashSet<u32>,
@@ -227,9 +229,10 @@ pub enum Next {
 
 impl Jit {
     pub fn new(mode: Mode, plan: Plan, code: std::ops::Range<u32>) -> Self {
-        let (guest, mut memory) = (plan.guest(), Memory::new(16 << 20));
+        let (guest, mut memory) = (plan.guest(), Memory::new(64 << 20));
         let handlers = Handlers { load: slow_load, store: slow_store, helpers: vec![] };
-        let mut compiler = mode.how.compiler(Setup { guest: guest.clone(), layout: plan.layout(), handlers });
+        let layout = Layout { patch: mode.link == Linking::Patch, ..plan.layout() };
+        let mut compiler = mode.how.compiler(Setup { guest: guest.clone(), layout, handlers });
         Self {
             guest,
             mode,
@@ -237,6 +240,7 @@ impl Jit {
             compiler,
             memory,
             regions: HashMap::new(),
+            linker: Linker::default(),
             old: vec![],
             code,
             totals: Totals::default(),
@@ -256,7 +260,6 @@ impl Jit {
     fn compile(&mut self, s: &State, pc: u32, careful: bool) -> Result<Compiled, NotYet> {
         let start = Instant::now();
         let pages = std::cell::RefCell::new(vec![]);
-        let floats = std::cell::Cell::new(false);
         let first = pc;
         let fresh = std::cell::RefCell::new(std::mem::take(&mut self.fresh));
         let fetch = |pc: u32| {
@@ -274,8 +277,6 @@ impl Jit {
                 pages.push(page);
             }
             let w = s.load(pc, 4) as u32;
-            // Loads and stores of floating-point registers.
-            floats.set(floats.get() || matches!(w >> 26, 48 | 50 | 52 | 54));
             Some(w)
         };
         let mut f = lift(&self.guest, &fetch, pc, self.mode.shape);
@@ -285,12 +286,19 @@ impl Jit {
         }
         if self.mode.merge && !careful {
             dragoon_ir::checks::merge(&self.guest, &mut f);
+            if let Some(least) = self.mode.polls {
+                dragoon_ir::polls::merge(&mut f, least);
+            }
         }
         let lift = start.elapsed();
         let region = Box::new(self.compiler.compile(&f, &mut self.memory));
         self.totals.region(&f, lift, region.cost);
+        dragoon_testing::dump(&self.guest, &f, &region);
         // This emulator never turns floating point off.
-        assert!(!floats.get() || !region.assumptions.is_empty());
+        let written = f.maps.iter().flatten().map(|w| w.0);
+        let read = f.insts.iter().filter_map(|i| if let Op::Get(r) = i.op { Some(r) } else { None });
+        let floats = written.chain(read).any(|r| (PS0..PS1 + 32).contains(&r.0));
+        assert!(!floats || !region.assumptions.is_empty());
         assert!(region.assumptions.iter().all(|a| matches!(a, Assumption { key: FLOATS, value: 1, .. })));
         Ok(Compiled { region, pages: pages.into_inner() })
     }
@@ -304,8 +312,9 @@ impl Jit {
         let careful = careful && self.mode.merge;
         if !self.regions.contains_key(&(pc, careful)) {
             let new = self.compile(s, pc, careful)?;
-            if let (true, false, Some(link)) = (self.mode.linked, careful, s.link(pc)) {
-                link.store(new.region.address as u64, Release);
+            unsafe { self.linker.add(&new.region) };
+            if self.mode.link != Linking::Never && !careful {
+                self.link(s, pc, Some(&new.region));
             }
             self.regions.insert((pc, careful), new);
         }
@@ -333,12 +342,8 @@ impl Jit {
     pub fn forget(&mut self, s: &mut State) {
         for page in std::mem::take(&mut s.changed) {
             self.changed += 1;
-            for (key, c) in self.regions.extract_if(|_, c| c.pages.contains(&page)) {
-                if let (Some(link), false) = (s.link(key.0), key.1) {
-                    link.store(0, Release);
-                }
-                self.old.push(c.region);
-            }
+            let gone: Vec<_> = self.regions.extract_if(|_, c| c.pages.contains(&page)).collect();
+            self.unlink(s, gone);
             let last = page == (1 << (s.plan.bits - PAGE)) - 1;
             s.entry(s.plan.protect(), (page as usize) << PAGE).store(if last { LAST } else { 0 }, SeqCst);
         }
@@ -346,12 +351,25 @@ impl Jit {
 
     /// Forgets all regions, which other cores may be running at this moment. Only good if no code has changed.
     pub fn evict(&mut self, s: &State) {
-        for (key, c) in self.regions.drain() {
-            if let (Some(link), false) = (s.link(key.0), key.1) {
-                link.store(0, Release);
+        let gone = self.regions.drain().collect();
+        self.unlink(s, gone);
+    }
+
+    fn unlink(&mut self, s: &State, gone: Vec<((u32, bool), Compiled)>) {
+        for ((pc, careful), c) in gone {
+            if !careful {
+                self.link(s, pc, None);
             }
             self.old.push(c.region);
         }
+    }
+
+    /// Makes other regions go to this one for `pc`, or leave.
+    fn link(&mut self, s: &State, pc: u32, region: Option<&Region>) {
+        if let Some(link) = s.link(pc) {
+            link.store(region.map_or(0, |r| r.address as u64), Release);
+        }
+        unsafe { self.linker.link(pc.into(), region) };
     }
 
     /// Runs until the deadline passes or the pc is [`HALT`].

@@ -57,10 +57,11 @@ impl Program for Job {
 impl Run for Running<'_> {
     fn reset(&mut self) {
         self.emu.restore(&self.job.start, 0..0);
+        self.jit.protect(&mut self.emu.s);
     }
 
     fn run(&mut self) {
-        self.jit.run(&mut self.emu.s);
+        self.jit.go(&mut self.emu.s);
     }
 
     fn check(&self, what: &dyn std::fmt::Display) {

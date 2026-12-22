@@ -1,6 +1,8 @@
 //! What decoders share: which code becomes a region, and how its blocks pass registers on.
 
+use crate::hash::{Map, Set};
 use crate::{Builder, ir::Block};
+use std::collections::BTreeSet;
 
 /// How a decoder chooses a region.
 #[derive(Clone, Copy, Debug)]
@@ -11,64 +13,322 @@ pub struct Shape {
     pub follow: bool,
     /// Where registers stay in host registers from one block to the next.
     pub live: Live,
+    /// The most guest instructions in a function that is compiled into its callers. None are if this is 0.
+    pub inline: usize,
+}
+
+impl Shape {
+    /// The fastest one in the benchmarks (`docs/registers.md`).
+    pub const BEST: Self = Self { size: 1024, follow: true, live: Live::Loops, inline: 32 };
 }
 
 /// Where registers stay in host registers from one block to the next. Elsewhere every block writes changed ones back to the
-/// guest state, and the next one reads what it needs. `docs/registers.md` compares the three.
+/// guest state, and the next one reads what it needs. In any case, a block that only one other goes to is like a part of that
+/// one. `docs/registers.md` compares the three.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Live {
     /// Not at all.
     Nowhere,
-    /// Within the innermost loops.
+    /// Within the innermost loops that are not too long.
     Loops,
     /// In the whole region.
     Everywhere,
 }
 
-/// Ends blocks as a [`Live`] says.
-#[derive(Debug)]
-pub struct Jumps {
-    live: Live,
-    /// The innermost loops, each by the pcs of its first and last instruction.
-    loops: Vec<(u64, u64)>,
+/// The longest loop that [`Live::Loops`] counts, in bytes of guest code. Longer ones have more registers than the host, and
+/// games leave them after few rounds.
+const LONGEST: u64 = 128;
+
+/// The most calls inside each other that are compiled into one region.
+const DEPTH: usize = 4;
+
+/// A place in a region.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Place {
+    /// Which copy of the code there: 0 is the region's own, each of the others is a function where it is called.
+    pub copy: u32,
+    /// The pc.
+    pub pc: u64,
 }
 
-impl Jumps {
-    /// For a region with these branches that do not go forward, each given by the pcs of its target and of the last
-    /// instruction before that runs. Code between the two counts as the loop.
-    pub fn new(live: Live, back: impl IntoIterator<Item = (u64, u64)>) -> Self {
-        let mut all: Vec<(u64, u64)> = if live == Live::Loops { back.into_iter().collect() } else { vec![] };
-        // By start, the longest first. A loop is an innermost one if the next with another start is not inside it.
-        all.sort_unstable_by_key(|l| (l.0, std::cmp::Reverse(l.1)));
-        all.dedup_by_key(|l| l.0);
-        let mut loops: Vec<(u64, u64)> = vec![];
-        for l in all.into_iter().rev() {
-            if loops.last().is_none_or(|inner| inner.1 > l.1) {
-                loops.push(l);
+/// What an instruction leads to.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Next {
+    /// The instruction after it, if it is one that only goes there.
+    pub plain: Option<u64>,
+    /// Where it may jump to otherwise. Each is the start of a block.
+    pub jumps: [Option<u64>; 2],
+    /// The function it calls, and where that returns to.
+    pub call: Option<(u64, u64)>,
+    /// Whether it may return from a function.
+    pub returns: bool,
+    /// Whether it writes the register that holds the return address. For a call, that is after the call itself has done so,
+    /// in its delay slot.
+    pub relinks: bool,
+    /// The pc of its delay slot, if it has one.
+    pub slot: Option<u64>,
+}
+
+/// A function where it is called.
+#[derive(Debug)]
+struct Call {
+    entry: u64,
+    back: Place,
+    depth: usize,
+    /// Whether something in it writes the return address, or the call's delay slot does.
+    relinked: bool,
+}
+
+/// A way from one block to another.
+#[derive(Clone, Copy, Debug)]
+struct Way {
+    to: Place,
+    /// The instruction it comes from, and the last that runs before `to`: that one or its delay slot.
+    from: Place,
+    last: u64,
+}
+
+/// The code of a region: its instructions, the blocks they make, and how those pass registers on.
+#[derive(Debug)]
+pub struct Outline {
+    shape: Shape,
+    inside: Set<Place>,
+    starts: Vec<Place>,
+    /// Whether something in the region goes to its entry.
+    again: bool,
+    calls: Vec<Call>,
+    /// The function compiled where this instruction calls it.
+    copies: Map<Place, u32>,
+    /// The blocks that only one way goes to.
+    single: Set<Place>,
+    /// The innermost loops: the copy, and the pcs of the first and last instruction.
+    loops: Vec<(u32, u64, u64)>,
+}
+
+impl Outline {
+    /// The region that starts at `pc`. `next` tells what an instruction leads to, or nothing if it must not be compiled.
+    pub fn new(shape: Shape, pc: u64, next: &dyn Fn(u64) -> Option<Next>) -> Self {
+        let entry = Place { copy: 0, pc };
+        let mut o = Self {
+            shape,
+            inside: Set::default(),
+            starts: vec![],
+            again: false,
+            calls: vec![],
+            copies: Map::default(),
+            single: Set::default(),
+            loops: vec![],
+        };
+        let (mut heads, mut ways, mut plain, mut todo) = (BTreeSet::new(), vec![], vec![], vec![entry]);
+        let mut small = Map::default();
+        while let Some(at) = todo.pop() {
+            if o.inside.len() >= shape.size || o.inside.contains(&at) {
+                continue;
+            }
+            o.inside.insert(at);
+            let Some(n) = next(at.pc) else { continue };
+            let there = |pc| Place { pc, ..at };
+            if let Some(to) = n.plain {
+                if to <= at.pc {
+                    // Blocks are ranges of pcs.
+                    heads.insert(there(to));
+                }
+                plain.push(Way { to: there(to), from: at, last: at.pc });
+                todo.push(there(to));
+            }
+            let mut to: Vec<Place> = n.jumps.into_iter().flatten().map(there).collect();
+            if let Some(call) = at.copy.checked_sub(1).map(|i| &mut o.calls[i as usize]) {
+                call.relinked |= n.relinks || n.call.is_some();
+                if n.returns {
+                    to.push(call.back);
+                }
+            }
+            if let Some((entry, back)) = n.call {
+                if o.inlines(at, entry) && *small.entry(entry).or_insert_with(|| is_small(shape.inline, entry, next)) {
+                    let depth = o.depth(at) + 1;
+                    o.calls.push(Call { entry, back: there(back), depth, relinked: n.relinks });
+                    let copy = o.calls.len() as u32;
+                    o.copies.insert(at, copy);
+                    to.push(Place { copy, pc: entry });
+                } else {
+                    // It leaves, unless something else makes the function part of the region.
+                    ways.push(Way { to: there(entry), from: at, last: n.slot.unwrap_or(at.pc) });
+                }
+            }
+            for to in to {
+                heads.insert(to);
+                ways.push(Way { to, from: at, last: n.slot.unwrap_or(at.pc) });
+                if shape.follow {
+                    todo.push(to);
+                }
             }
         }
-        Self { live, loops }
+
+        // An instruction that is not a branch may go on to a block. If that is the entry, it needs a block too, or the code
+        // there would be in two of them.
+        if plain.iter().any(|w| w.to == entry) {
+            heads.insert(entry);
+        }
+        heads.retain(|h| o.inside.contains(h));
+        o.again = heads.contains(&entry);
+        ways.extend(plain.into_iter().filter(|w| heads.contains(&w.to)));
+        o.order(entry, heads, &ways);
+        o.shared(entry, &ways);
+        o
     }
 
-    /// Goes from the instruction at `from` to `block`, which starts at `to`.
-    pub fn go(&self, b: &mut Builder, from: u64, to: u64, block: Block) {
-        if self.live != Live::Everywhere {
-            let around = |pc: u64| self.loops.iter().find(|l| (l.0..=l.1).contains(&pc));
-            let inside = around(to);
-            if inside.is_none() || inside != around(from) {
-                b.sync();
+    fn depth(&self, at: Place) -> usize {
+        at.copy.checked_sub(1).map_or(0, |i| self.calls[i as usize].depth)
+    }
+
+    /// Whether the function at `entry` could be compiled into the code at `at`: not if that is part of it, or too deep.
+    fn inlines(&self, at: Place, entry: u64) -> bool {
+        let (depth, mut at, mut fresh) = (self.depth(at), at, true);
+        while let Some(i) = at.copy.checked_sub(1) {
+            let call = &self.calls[i as usize];
+            fresh &= call.entry != entry;
+            at = call.back;
+        }
+        self.shape.follow && fresh && depth < DEPTH
+    }
+
+    /// Orders the blocks so that each comes after one that goes to it, if there is any but itself.
+    fn order(&mut self, entry: Place, mut heads: BTreeSet<Place>, ways: &[Way]) {
+        heads.insert(entry);
+        let mut to: Map<Place, Vec<Place>> = Map::default();
+        for w in ways.iter().filter(|w| heads.contains(&w.to)) {
+            // Code goes straight on from the start of its block.
+            let block = heads.range(..=w.from).next_back().unwrap();
+            to.entry(*block).or_default().push(w.to);
+        }
+        // Depth-first postorder, reversed.
+        let (mut seen, mut todo) = (Set::from_iter([entry]), vec![(entry, 0)]);
+        while let Some((block, i)) = todo.pop() {
+            match to.get(&block).and_then(|to| to.get(i)) {
+                Some(&to) => {
+                    todo.push((block, i + 1));
+                    if seen.insert(to) {
+                        todo.push((to, 0));
+                    }
+                }
+                None => self.starts.push(block),
             }
-            if inside.is_none() {
-                b.reload(block);
+        }
+        self.starts.reverse();
+    }
+
+    /// Finds the blocks that only one way goes to, and the loops. If a way does not go forward, the code between its ends
+    /// counts as a loop.
+    fn shared(&mut self, entry: Place, ways: &[Way]) {
+        let mut count = Map::from_iter([(entry, 1)]);
+        ways.iter().for_each(|w| *count.entry(w.to).or_insert(0) += 1);
+        self.single = count.into_iter().filter(|e| e.1 == 1).map(|e| e.0).collect();
+        let back = |w: &&Way| self.shape.live == Live::Loops && w.to.copy == w.from.copy && w.to.pc <= w.last;
+        let all = ways.iter().filter(back).map(|w| (w.to.copy, w.to.pc, w.last));
+        self.loops = innermost(all.collect());
+        self.loops.retain(|l| l.2 - l.1 < LONGEST);
+    }
+
+    /// Where the blocks start. The region's entry is the first.
+    pub fn starts(&self) -> &[Place] {
+        &self.starts
+    }
+
+    /// Whether something in the region goes to its entry.
+    pub fn again(&self) -> bool {
+        self.again
+    }
+
+    /// Every instruction, in no order.
+    pub fn instructions(&self) -> impl Iterator<Item = Place> {
+        self.inside.iter().copied()
+    }
+
+    /// Whether the instruction there is in the region.
+    pub fn contains(&self, at: Place) -> bool {
+        self.inside.contains(&at)
+    }
+
+    /// Whether the block at `to` can use what the only block before it knows.
+    pub fn single(&self, to: Place) -> bool {
+        self.single.contains(&to)
+    }
+
+    /// Where the call at `at` goes.
+    pub fn callee(&self, at: Place, entry: u64) -> Place {
+        Place { copy: self.copies.get(&at).copied().unwrap_or(at.copy), pc: entry }
+    }
+
+    /// Where the function that `at` is in returns to, if its call is in the region too, and whether that is sure. If not, the
+    /// code must compare that pc with the one it has.
+    pub fn back(&self, at: Place) -> Option<(Place, bool)> {
+        let call = &self.calls[at.copy.checked_sub(1)? as usize];
+        Some((call.back, !call.relinked))
+    }
+
+    /// Before a branch: its two sides are blocks of their own that belong to this one.
+    pub fn split(&self, b: &mut Builder, sides: [Block; 2]) {
+        b.pass(&sides);
+    }
+
+    /// Goes to `block`, which starts at `to`. `last` is the last instruction that ran.
+    pub fn go(&self, b: &mut Builder, last: Place, to: Place, block: Block) {
+        if self.shape.live != Live::Everywhere {
+            let around = |p: Place| self.loops.iter().find(|l| l.0 == p.copy && (l.1..=l.2).contains(&p.pc));
+            let inside = around(to);
+            let stay = inside.is_some() && inside == around(last);
+            if !stay {
+                let single = self.single(to) && inside.is_none();
+                // The writes can wait too, but not until after a loop that has other registers.
+                if !single || around(last).is_some() {
+                    b.sync();
+                }
+                if inside.is_none() {
+                    b.reload(block);
+                }
+                if single {
+                    b.pass(&[block]);
+                }
             }
         }
         b.jump(block);
     }
 }
 
+/// Whether the function at `entry` has no more than `most` instructions, all known, and returns.
+fn is_small(most: usize, entry: u64, next: &dyn Fn(u64) -> Option<Next>) -> bool {
+    let (mut inside, mut todo, mut returns) = (Set::default(), vec![entry], false);
+    while let Some(at) = todo.pop() {
+        if !inside.insert(at) {
+            continue;
+        }
+        let Some(n) = next(at).filter(|_| inside.len() <= most) else { return false };
+        let before = todo.len();
+        todo.extend(n.plain.into_iter().chain(n.jumps.into_iter().flatten()).chain(n.call.map(|c| c.1)));
+        if todo.len() == before && !n.returns {
+            return false;
+        }
+        returns |= n.returns;
+    }
+    returns
+}
+
+fn innermost(mut all: Vec<(u32, u64, u64)>) -> Vec<(u32, u64, u64)> {
+    // By start, the longest first. A loop is an innermost one if the next with another start is not inside it.
+    all.sort_unstable_by_key(|l| (l.0, l.1, std::cmp::Reverse(l.2)));
+    all.dedup_by_key(|l| (l.0, l.1));
+    let mut loops: Vec<(u32, u64, u64)> = vec![];
+    for l in all.into_iter().rev() {
+        if loops.last().is_none_or(|inner| inner.0 != l.0 || inner.2 > l.2) {
+            loops.push(l);
+        }
+    }
+    loops
+}
+
 #[test]
 fn only_innermost_loops_count() {
     let back = [(10, 90), (20, 30), (20, 40), (50, 60), (55, 70), (80, 80)];
-    let loops = Jumps::new(Live::Loops, back).loops;
-    assert_eq!(loops, [(80, 80), (55, 70), (50, 60), (20, 40)]);
+    let loops = innermost(back.iter().map(|&(from, to)| (0, from, to)).chain([(1, 0, 99)]).collect());
+    assert_eq!(loops, [(1, 0, 99), (0, 80, 80), (0, 55, 70), (0, 50, 60), (0, 20, 40)]);
 }

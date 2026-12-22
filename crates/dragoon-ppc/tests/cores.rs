@@ -5,10 +5,10 @@
 mod espresso;
 
 use dragoon_ir::{Live, Shape};
-use dragoon_testing::{How, Mode};
+use dragoon_testing::{How, Linking, Mode};
 use espresso::*;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::*};
-use std::sync::{Mutex, RwLock, RwLockWriteGuard};
+use std::sync::{Mutex, RwLock, RwLockWriteGuard, TryLockError};
 use std::time::Duration;
 
 const PLAN: Plan = Plan { bits: 20, start: 0 };
@@ -108,7 +108,8 @@ impl Shared<'_> {
             self.stops.iter().for_each(|s| s.store(1, Relaxed));
             match self.inside.try_write() {
                 Ok(guard) => return guard,
-                Err(_) => std::thread::yield_now(),
+                Err(TryLockError::WouldBlock) => std::thread::yield_now(),
+                Err(e) => panic!("{e}"),
             }
         }
     }
@@ -188,7 +189,13 @@ fn cores(how: How) {
     };
     let mut got: Vec<_> = (0..4).map(|i| core(&mut together, i)).collect();
     let stops = got.iter().map(|s| unsafe { AtomicU8::from_ptr(s.stop.as_ptr()) }).collect();
-    let mode = Mode { shape: Shape { size: 99, follow: true, live: Live::Loops }, merge: true, linked: true, how };
+    let mode = Mode {
+        shape: Shape { size: 99, follow: true, live: Live::Loops, inline: 20 },
+        merge: true,
+        polls: Some(1.0),
+        link: Linking::Patch,
+        how,
+    };
     let mut jit = Jit::new(mode, PLAN, WRITER..READER + 0x1000);
     jit.several = true;
     let jit = Mutex::new(jit);

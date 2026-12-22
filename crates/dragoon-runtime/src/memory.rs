@@ -6,16 +6,27 @@ pub struct Memory {
     start: *mut u8,
     size: usize,
     used: usize,
+    /// What the operating system gave, from which `start` is the first huge page.
+    given: *mut libc::c_void,
 }
+
+/// Bytes in a huge page. Game code is spread over several megabytes, more than the processor knows small pages for.
+const HUGE: usize = 2 << 20;
 
 impl Memory {
     /// Reserves `size` bytes.
     pub fn new(size: usize) -> Self {
         let access = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
         let kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-        let start = unsafe { libc::mmap(std::ptr::null_mut(), size, access, kind, -1, 0) };
-        assert_ne!(start, libc::MAP_FAILED, "no executable memory: {}", std::io::Error::last_os_error());
-        Self { start: start.cast(), size, used: 0 }
+        let given = unsafe { libc::mmap(std::ptr::null_mut(), size + HUGE, access, kind, -1, 0) };
+        assert_ne!(given, libc::MAP_FAILED, "no executable memory: {}", std::io::Error::last_os_error());
+        let start = unsafe { given.byte_add(given.cast::<u8>().align_offset(HUGE)) };
+        // Only a hint: small pages work as well.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::madvise(start, size, libc::MADV_HUGEPAGE)
+        };
+        Self { start: start.cast(), size, used: 0, given }
     }
 
     /// Where the next [`Self::add`] will put its code.
@@ -40,6 +51,6 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.start.cast(), self.size) };
+        unsafe { libc::munmap(self.given, self.size + HUGE) };
     }
 }

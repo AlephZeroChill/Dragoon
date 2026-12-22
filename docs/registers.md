@@ -1,73 +1,72 @@
-# Does keeping guest registers live pay off?
+# What should a region be, and which registers stay live in it?
 
 Greedent64 writes changed registers back at every guest block boundary and reads them again in the next block. Dragoon
 was designed to keep them in host registers across a whole region. Poyo's results speak for that and Emissary's against
 it.
 
-**Answer: not across blocks.** On real game code it makes Dragoon's code 15% slower and takes 2.4 times as long to
-compile. On small programs it makes no difference. So registers are written back at block boundaries (**sync**), and
-stay in host registers only within a block.
+**Answer: compile whole functions, but do not keep all registers live.** A region is a function with the small functions
+it calls. Registers go back to the guest state wherever paths join. They stay in host registers in two cases:
 
-**Regions still pay off:** compiling several blocks together is 16% faster than one at a time, even though each block
-reads its registers again.
+- **From a block to the next if nothing else goes there,** which makes the two like one block.
+- **In innermost loops of at most 32 instructions.**
+
+`Shape::BEST` is this combination.
 
 ## Results
 
-With the [own backend](x64.md), in CPU cycles per guest instruction:
+With the [own backend](x64.md), in CPU cycles per guest instruction. "Warm" is the best of 20 runs, "half-cold" the best
+of 3, when the processor has not learned all of the code yet. A game is somewhere between the two and worse.
 
-| Way of compiling | Smash Remix | Compile time | Small programs | Compile time |
+| Way of compiling | Smash Remix, warm | Half-cold | Compile time | Small programs |
 | --- | --- | --- | --- | --- |
-| **live**: registers stay in host registers | 1.707 | 450 ms | 0.845 (±0.1%) | 9.8 ms |
-| **sync**: written back and read again at every block boundary | **1.484** | 190 ms | 0.844 (±0.3%) | 6.3 ms |
-| **block**: one region per basic block | 1.776 | 87 ms | 0.898 (±0.3%) | 3.6 ms |
+| **best** | **0.80** | **0.87** | 270 ms | **0.853** |
+| **sync**: the same without loops | 0.81 | 0.88 | 260 ms | 0.889 |
+| **live**: all registers, in the whole region | 1.02 | 1.08 | 643 ms | 0.924 |
+| **inline0**: without functions in their callers | 0.85 | 0.90 | 214 ms | |
+| **64/inline0**: also at most 64 instructions | 0.86 | 0.93 | 220 ms | |
+| **block**: one region per basic block | 0.90 | 0.97 | 82 ms | |
 
-Geometric means on a modern x86-64 CPU, over 24 code and data layouts for the game and 32 for the programs. ± is
-two standard errors. [x64.md](x64.md#results) says what the game code is and how to repeat this.
+Geometric means on a modern x86-64 CPU over 12 to 24 layouts. For the game, differences below 2% can be noise.
+[x64.md](x64.md#measuring-it-again) says what the code is and how to repeat this.
 
-- **Live won on none of the eight pieces of game code.** It lost five by 9 to 32%. The other three were within 4%, and
-  repeated runs put them on either side.
-- **On small programs it can go either way:** live was 14% faster in a copy loop and 19% slower in LZ decompression.
-- **Why:** in game code a region is mostly blocks that run once, with calls and exits between them. Live reads every
-  register the region might need at its entry, and keeps more values than the host has registers.
-- **Not Cranelift's fault.** The first measurements used Cranelift, whose exit code punished live registers. Exits are
-  now tables, which cost nothing until they are taken, and the answer got clearer.
-
-One thing could still change it: every exit counts as a use of each register it lists, so the allocator tries hard to
-keep those in registers. Telling it that these uses are free would help live more than sync. That is worth trying only
-together with something else that needs it.
-
-## Only inside loops?
-
-Keeping registers live just within innermost loops looked like the best of both. **It is not, for games:**
-
-| | sync | live in innermost loops | |
-| --- | --- | --- | --- |
-| Smash Remix, with merged checks | 1.21 to 1.24 | 1.29 to 1.32 | +6% |
-| Compile time | 180 ms | 257 ms | +43% |
-| The same, loops of at most 32 instructions | 1.20 | 1.22 | +2% |
-| [PowerPC programs](ppc.md#speed) | 0.972 | 0.939 | -3% |
-
-A copy loop gained 29%, but few loops in game code are that tight. So `Live::Loops` is there for emulators whose games
-differ, and is not the default.
+- **Live costs 25% on game code.** There a region is mostly blocks that run once, with calls and exits between them. Live
+  reads every register the region might need at its entry, and keeps more values than the host has registers. Among the
+  small programs it wins some (`script`, 14%) and loses others (`bounce`, 90%).
+- **Loops matter for small programs only.** Without the limit of 32 instructions they made game code 13% slower.
+- **Single basic blocks are a good first compile level.** They compile 3 times as fast and take only 12% more cycles,
+  because links between regions cost almost nothing now.
 
 ## How large should regions be?
 
-Smash Remix, by the most guest instructions a region may have:
+Smash Remix, warm, by the most guest instructions a region may have:
 
-| Limit | sync | Compile time | live | Compile time |
-| --- | --- | --- | --- | --- |
-| 16 | 1.668 | 119 ms | 1.690 | 159 ms |
-| 32 | 1.492 | 149 ms | 1.667 | 281 ms |
-| **64** | **1.469** | 191 ms | 1.669 | 439 ms |
-| 128 | 1.448 | 236 ms | 1.798 | 733 ms |
+| Limit | Cycles | Regions | Compile time |
+| --- | --- | --- | --- |
+| 32 | 0.885 | 2,945 | 192 ms |
+| 64 | 0.830 | 2,190 | 260 ms |
+| 128 | 0.823 | 1,723 | 296 ms |
+| 256 | 0.807 | 1,439 | 293 ms |
+| **1,024** | 0.80 to 0.82 | 1,304 | 270 ms |
+| 2,048 | 0.802 | 1,284 | 261 ms |
 
-64 is the best trade so far. 32 is almost as fast, and a better choice where compiling must be quick. This table and the
-first one come from different runs, which explains the small differences between them. It used 12 layouts.
+A low limit cuts functions into pieces that overlap, so it compiles more code than no limit at all. 1,024 instructions fit
+nearly every function, and keep one region from taking many milliseconds to compile.
+
+## Calls
+
+A function of at most 32 instructions is compiled into its callers, up to four deep. That makes game code 3 to 6% faster
+and compiling 26% slower. A limit of 16 gained half as much. 64 gained no more, and took 60% longer to compile.
+
+- **A return compares its address with the one place it should go to,** instead of searching the table. If the function
+  cannot have changed the address, it does not even compare. If the address differs, the region leaves as usual.
+- **About 30% of the calls in the game** go to such a function that calls nothing else, and another 14% to small ones
+  that do.
+- **The registers are known on both sides,** so most of what the caller writes back and the function reads again is gone.
+  Between regions, 8 to 11% of all instructions were such repeated loads and stores. Inside them it was 2 to 3%.
 
 ## What the first measurements were good for
 
-Step 4 measured the small programs with Cranelift: live was 2 to 4% faster for a third more compile time. Two findings
-from then still hold:
+Step 4 measured the small programs with Cranelift. Two findings from then still hold:
 
 - **Links between regions are not optional.** Without them game code runs 4.7 times slower, which includes the test
   emulator's own search for the next region.

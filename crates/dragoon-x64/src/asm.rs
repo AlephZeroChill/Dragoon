@@ -416,12 +416,12 @@ impl Asm {
         self.vex(Self::scalar(double), M0F, false, op as u8, to, a, R(b));
     }
 
-    /// Rounds to a whole number: 0 to nearest, 1 down, 2 up, 3 towards zero.
     /// `to = a * to + c`, or minus `c`.
     pub fn fma(&mut self, sub: bool, double: bool, to: u8, a: u8, c: u8) {
         self.vex(0x66, M0F38, double, if sub { 0xab } else { 0xa9 }, to, a, R(c));
     }
 
+    /// Rounds to a whole number: 0 to nearest, 1 down, 2 up, 3 towards zero.
     pub fn round(&mut self, mode: u8, double: bool, to: u8, a: u8) {
         self.vex(0x66, M0F3A, false, 0x0a | u8::from(double), to, a, R(a));
         self.b(8 | mode);
@@ -528,6 +528,15 @@ impl Asm {
         self.b(0xe9);
         self.d(0);
         self.here() - 4
+    }
+
+    /// A jump whose distance can be changed at any time: it does not cross into another group of eight bytes.
+    pub fn jmp_later(&mut self) -> usize {
+        while (4..7).contains(&(self.here() % 8)) {
+            // Prefixes that mean nothing here.
+            self.b(0x2e);
+        }
+        self.jmp()
     }
 
     /// Fills in a 32-bit distance.

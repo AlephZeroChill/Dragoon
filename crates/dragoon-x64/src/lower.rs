@@ -95,6 +95,8 @@ pub(crate) enum M {
     /// the exit's
     Poll(Snap),
     /// the exit's
+    CheckCycles(u32, Snap),
+    /// the exit's
     Sync(Snap),
     /// d if there is one, arguments, the exit's
     Call { helper: u16, n: u8, ret: Option<Type>, exit: Snap },
@@ -311,6 +313,8 @@ pub(crate) struct Code {
     lists: Vec<Block>,
     regs: Vec<VReg>,
     vregs: usize,
+    /// For each IR value with 32 bits, whether the upper half of its register is surely zero.
+    pub clean: Vec<bool>,
 }
 
 fn range(r: (u32, u32)) -> std::ops::Range<usize> {
@@ -405,7 +409,6 @@ struct Uses {
 pub(crate) struct Scratch {
     uses: Vec<Uses>,
     vals: Vec<VReg>,
-    clean: Vec<bool>,
     order: Vec<usize>,
 }
 
@@ -416,23 +419,21 @@ struct Lower<'a> {
     uses: &'a mut Vec<Uses>,
     /// The register of each value that has one.
     vals: &'a mut Vec<VReg>,
-    /// Whether the upper half of a 32-bit value is zero.
-    clean: &'a mut Vec<bool>,
     /// Pointers to the memory spaces without a register of their own.
     bases: [VReg; 8],
 }
 
 pub(crate) fn lower(s: &Setup, f: &Function, c: &mut Code, scratch: &mut Scratch) {
     c.clear();
-    let Scratch { uses, vals, clean, order } = scratch;
+    let Scratch { uses, vals, order } = scratch;
     uses.clear();
     uses.resize(f.insts.len(), Uses::default());
     vals.clear();
     vals.resize(f.insts.len(), VReg::invalid());
-    clean.clear();
-    clean.resize(f.insts.len(), false);
+    c.clean.clear();
+    c.clean.resize(f.insts.len(), false);
     postorder(f, order);
-    let mut l = Lower { s, f, c, uses, vals, clean, bases: [VReg::invalid(); 8] };
+    let mut l = Lower { s, f, c, uses, vals, bases: [VReg::invalid(); 8] };
     order.iter().for_each(|&b| l.count(b));
     order.reverse();
     l.blocks(order);
@@ -760,10 +761,16 @@ impl Lower<'_> {
         self.make(M::ToVector(self.wide(v)), RegClass::Float, &[r])
     }
 
+    /// Whether [`Self::float`] gives a register whose second word is zero, if the value has only one.
+    fn clear(&self, v: Value) -> bool {
+        let r = self.vals[v.0 as usize];
+        self.constant(v).is_some() || r.class() == RegClass::Int || self.c.clean[v.0 as usize]
+    }
+
     /// The value in a general-purpose register whose upper half is zero if the value is narrower.
     fn whole(&mut self, v: Value) -> VReg {
         let r = self.int(v);
-        if self.ty(v) != Type::I32 || self.clean[v.0 as usize] || self.constant(v).is_some() {
+        if self.ty(v) != Type::I32 || r != self.vals[v.0 as usize] || self.c.clean[v.0 as usize] {
             return r;
         }
         self.make(M::ZExt32, RegClass::Int, &[r])
@@ -836,8 +843,15 @@ impl Lower<'_> {
         if pure(&i.op) && self.uses[v.0 as usize].all == 0 {
             return;
         }
-        // Every 32-bit instruction clears the upper half; the exceptions are below.
-        self.clean[v.0 as usize] = true;
+        // Every 32-bit instruction clears the upper half, but for one cast, and vector instructions that take the rest of
+        // the register from their first operand.
+        self.c.clean[v.0 as usize] = match i.op {
+            Op::Bin(op, x, _) if is_float(op) => self.clear(x),
+            Op::Fma { b, .. } => self.clear(b),
+            Op::Un(Un::FSqrt | Un::FNearest | Un::FFloor | Un::FCeil | Un::FTrunc, x) => self.clear(x),
+            Op::Cast(Cast::FToF, _) => false,
+            _ => true,
+        };
         let r = match i.op {
             Op::Param => unreachable!(),
             Op::Const(_) | Op::Assumed(_) => return,
@@ -864,7 +878,7 @@ impl Lower<'_> {
             Op::Cast(op, x) => match self.cast(op, x, i.ty.unwrap()) {
                 Ok(r) => r,
                 Err(r) => {
-                    self.clean[v.0 as usize] = false;
+                    self.c.clean[v.0 as usize] = false;
                     r
                 }
             },
@@ -938,10 +952,15 @@ impl Lower<'_> {
                 }
                 return;
             }
-            Op::Poll { exit } | Op::Sync { exit } => {
+            Op::Poll { exit } | Op::Sync { exit } | Op::CheckCycles { exit, .. } => {
                 let mut ops = vec![];
                 self.exit(exit, &mut ops, false);
-                self.push(if let Op::Poll { .. } = i.op { M::Poll(exit) } else { M::Sync(exit) }, &ops);
+                let m = match i.op {
+                    Op::Poll { .. } => M::Poll(exit),
+                    Op::CheckCycles { cycles, .. } => M::CheckCycles(cycles, exit),
+                    _ => M::Sync(exit),
+                };
+                self.push(m, &ops);
                 return;
             }
             Op::Call { helper, args, n, exit } => {

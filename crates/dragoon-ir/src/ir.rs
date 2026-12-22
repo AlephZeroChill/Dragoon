@@ -239,6 +239,14 @@ pub enum Op {
         /** State to leave with. */
         exit: Snap,
     },
+    /// Leaves the region if this many more cycles could take the counter past the deadline, so that the polls until then
+    /// need not look. Nothing has happened yet. The emulator goes on at the same pc, but without merged polls.
+    CheckCycles {
+        /** The cycles. */
+        cycles: u32,
+        /** State to leave with. It has no pending cycles. */
+        exit: Snap,
+    },
     /// Leaves the region unless the condition holds.
     Guard {
         /** The condition. */
@@ -399,6 +407,7 @@ impl Op {
             Op::Load { exit, .. }
             | Op::Store { exit, .. }
             | Op::Check { exit, .. }
+            | Op::CheckCycles { exit, .. }
             | Op::Guard { exit, .. }
             | Op::Poll { exit }
             | Op::Sync { exit }
@@ -416,6 +425,7 @@ impl Op {
             | Op::Get(_)
             | Op::Tick(_)
             | Op::Poll { .. }
+            | Op::CheckCycles { .. }
             | Op::Sync { .. }
             | Op::Call { .. } => {}
             Op::Un(_, a)

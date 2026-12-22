@@ -3,81 +3,81 @@
 use crate::decode::{Carry, FloatOp, Insn, Operand, To, Width, decode};
 use crate::{CA, CR, CTR, FLOATS, INTERPRET, LR, MEMORY, PS0, PS1};
 use dragoon_ir::guest::Reg;
+use dragoon_ir::hash::Map;
 use dragoon_ir::ir::*;
-use dragoon_ir::{Builder, Function, Guest, Jumps, Shape};
-use std::collections::{BTreeMap, BTreeSet};
+use dragoon_ir::{Builder, Function, Guest, Next, Outline, Place, Shape};
+use std::cell::RefCell;
 
 /// Decodes the code at `pc`. `fetch` gives the instruction at an address, or nothing if it must not be compiled.
 pub fn lift(g: &Guest, fetch: &dyn Fn(u32) -> Option<u32>, pc: u32, shape: Shape) -> Function {
-    // Find the instructions, and those that need a block.
-    let (mut inside, mut heads, mut todo) = (BTreeMap::new(), BTreeSet::new(), vec![pc]);
-    while let Some(at) = todo.pop() {
-        if inside.len() >= shape.size || inside.contains_key(&at) {
-            continue;
-        }
-        let Some(w) = fetch(at) else { continue };
-        let insn = decode(w, at);
-        inside.insert(at, insn);
-        let mut to = |to| {
-            heads.insert(to);
-            if shape.follow {
-                todo.push(to);
-            }
-        };
-        match insn {
-            Insn::Unknown => {}
-            Insn::Branch { to: target, link, how, .. } => {
-                if how & ALWAYS != ALWAYS {
-                    to(at.wrapping_add(4));
-                }
-                if let (To::Pc(target), false) = (target, link) {
-                    to(target);
+    let decoded = RefCell::new(Map::default());
+    let insn = |pc: u32| *decoded.borrow_mut().entry(pc).or_insert_with(|| Some(decode(fetch(pc)?, pc)));
+    let next = |pc: u64| {
+        let pc = pc as u32;
+        let after = Some(pc.wrapping_add(4).into());
+        Some(match insn(pc)? {
+            Insn::Unknown => Next::default(),
+            Insn::Branch { to, link, how, .. } => {
+                let side = after.filter(|_| how & ALWAYS != ALWAYS);
+                match (to, link) {
+                    (To::Pc(to), false) => Next { jumps: [side, Some(to.into())], ..Next::default() },
+                    (To::Pc(to), true) => {
+                        Next { jumps: [side, None], call: after.map(|a| (to.into(), a)), ..Next::default() }
+                    }
+                    (_, link) => {
+                        let returns = to == To::Link && !link;
+                        Next { jumps: [side, None], returns, relinks: link, ..Next::default() }
+                    }
                 }
             }
-            _ => todo.push(at.wrapping_add(4)),
-        }
-    }
+            insn => {
+                Next { plain: after, relinks: matches!(insn, Insn::ToSpecial { special: LR, .. }), ..Next::default() }
+            }
+        })
+    };
+    let out = Outline::new(shape, pc.into(), &next);
 
     let mut b = Builder::new(g, pc.into());
-    if inside.values().any(|i| {
-        matches!(i, Insn::Float { .. } | Insn::FloatCompare { .. } | Insn::LoadFloat { .. } | Insn::StoreFloat { .. })
+    if out.instructions().any(|at| {
+        matches!(
+            insn(at.pc as u32),
+            Some(Insn::Float { .. } | Insn::FloatCompare { .. } | Insn::LoadFloat { .. } | Insn::StoreFloat { .. })
+        )
     }) {
         b.assume(Type::I32, FLOATS, 1);
     }
-    let blocks: BTreeMap<u32, Block> =
-        heads.iter().filter(|h| inside.contains_key(h)).map(|&h| (h, b.block())).collect();
-    let mut first = vec![(pc, Block(0))];
-    if let Some(&again) = blocks.get(&pc) {
-        b.jump(again);
-        first.clear();
+    let mut blocks = Map::default();
+    for &start in out.starts() {
+        // The first block of all cannot be a target.
+        if start != out.starts()[0] || out.again() {
+            blocks.insert(start, b.block());
+        }
     }
-    let back = inside.iter().filter_map(|(&at, insn)| match *insn {
-        Insn::Branch { to: To::Pc(to), link: false, .. } if to <= at => Some((to.into(), at.into())),
-        _ => None,
-    });
-    let jumps = Jumps::new(shape.live, back);
-    let mut l = Lift { b, blocks, jumps, compared: [Compared::No; 8], singles: [None; 32] };
-    for (head, block) in first.into_iter().chain(l.blocks.clone()) {
-        if block != Block(0) {
+    if let Some(&again) = blocks.get(&out.starts()[0]) {
+        b.jump(again);
+    }
+    let mut l = Lift { b, blocks, known: Known::default(), later: Map::default(), at: out.starts()[0], out: &out };
+    for &start in out.starts() {
+        if let Some(&block) = l.blocks.get(&start) {
             l.b.switch(block);
         }
-        (l.compared, l.singles) = ([Compared::No; 8], [None; 32]);
-        let mut at = head;
+        l.at = start;
+        l.known = l.later.remove(&start).unwrap_or_default();
         loop {
-            l.b.at(at.into());
-            match inside.get(&at) {
+            l.b.at(l.at.pc);
+            match insn(l.at.pc as u32).filter(|_| out.contains(l.at)) {
                 None => l.b.leave(Leave::Jump),
                 Some(Insn::Unknown) => l.b.leave(Leave::Stop(INTERPRET)),
-                Some(&Insn::Branch { to, link, how, bit }) => l.branch(at, to, link, (how, bit)),
-                Some(&insn) => {
+                Some(Insn::Branch { to, link, how, bit }) => l.branch(to, link, (how, bit)),
+                Some(insn) => {
                     l.plain(insn);
                     l.b.cycles(1);
-                    let last = at;
-                    at = at.wrapping_add(4);
-                    if !l.blocks.contains_key(&at) {
+                    let to = l.near(4);
+                    if !l.blocks.contains_key(&to) {
+                        l.at = to;
                         continue;
                     }
-                    l.go(last, at, Leave::Jump);
+                    l.go(to, Leave::Jump);
                 }
             }
             break;
@@ -99,11 +99,28 @@ enum Compared {
 
 struct Lift<'g> {
     b: Builder<'g>,
-    blocks: BTreeMap<u32, Block>,
-    jumps: Jumps,
+    out: &'g Outline,
+    blocks: Map<Place, Block>,
+    /// The instruction being decoded.
+    at: Place,
+    known: Known,
+    /// The same for blocks that only one edge goes to.
+    later: Map<Place, Known>,
+}
+
+/// What this block knows about registers.
+#[derive(Clone)]
+struct Known {
+    /// Fields of the condition register.
     compared: [Compared; 8],
     /// Floating-point registers whose value is a single-precision number that this block has at hand.
     singles: [Option<Single>; 32],
+}
+
+impl Default for Known {
+    fn default() -> Self {
+        Self { compared: [Compared::No; 8], singles: [None; 32] }
+    }
 }
 
 /// A single-precision number. A loaded one may be a signaling NaN, which the register has as a quiet one.
@@ -158,13 +175,13 @@ impl Lift<'_> {
         let [a, b] = [x, y].map(|v| self.b.cast(extend, Type::I64, v));
         let v = self.b.bin(Bin::Sub, a, b);
         self.b.write(Reg(CR + u16::from(field)), v);
-        self.compared[field as usize] = Compared::Int(signed, x, y);
+        self.known.compared[field as usize] = Compared::Int(signed, x, y);
     }
 
     /// Whether bit `i` of the condition register is set.
     fn bit(&mut self, i: u8) -> Value {
         let (field, i) = (i / 4, i % 4);
-        match (self.compared[field as usize], i) {
+        match (self.known.compared[field as usize], i) {
             (Compared::Int(_, x, y), 2) => self.b.cmp(Cmp::Eq, x, y),
             (Compared::Int(..), 3) => self.b.iconst(Type::I1, 0),
             (Compared::Int(signed, x, y), _) => {
@@ -213,23 +230,33 @@ impl Lift<'_> {
             v = self.b.bin(Bin::Or, v, c);
         }
         self.b.write(Reg(CR + u16::from(field)), v);
-        self.compared[field as usize] = Compared::Bits(bits);
+        self.known.compared[field as usize] = Compared::Bits(bits);
     }
 
     // Branches.
 
-    /// Continues at `to`, in the region or not, after the instruction at `from`.
-    fn go(&mut self, from: u32, to: u32, how: Leave) {
-        self.b.at(to.into());
+    /// The place so many bytes after the instruction decoded now.
+    fn near(&self, bytes: u32) -> Place {
+        Place { pc: (self.at.pc as u32).wrapping_add(bytes).into(), ..self.at }
+    }
+
+    /// Continues at `to`, in the region or not, after the instruction decoded now.
+    fn go(&mut self, to: Place, how: Leave) {
+        self.b.at(to.pc);
         match self.blocks.get(&to) {
-            Some(&block) => self.jumps.go(&mut self.b, from.into(), to.into(), block),
+            Some(&block) => {
+                if self.out.single(to) {
+                    self.later.insert(to, self.known.clone());
+                }
+                self.out.go(&mut self.b, self.at, to, block)
+            }
             None => self.b.leave(how),
         }
     }
 
     /// The guest polls after every branch it takes that is computed or does not go forward.
-    fn branch(&mut self, pc: u32, to: To, link: bool, (how, bit): (u8, u8)) {
-        let after = pc.wrapping_add(4);
+    fn branch(&mut self, to: To, link: bool, (how, bit): (u8, u8)) {
+        let (at, after) = (self.at, self.near(4));
         let computed = match to {
             To::Pc(_) => None,
             _ => {
@@ -251,39 +278,62 @@ impl Lift<'_> {
             taken = Some(taken.map_or(c, |t| self.b.bin(Bin::And, t, c)));
         }
         if link {
-            let v = self.b.iconst(Type::I32, after.into());
+            let v = self.b.iconst(Type::I32, after.pc);
             self.b.write(Reg(LR), v);
         }
         self.b.cycles(1);
-        let no = taken.map(|c| {
-            let (yes, no) = (self.b.block(), self.b.block());
-            self.b.branch(c, yes, no);
-            self.b.switch(yes);
-            no
-        });
+        let no = taken.map(|c| self.split(c));
         let reason = match to {
-            _ if link => Leave::Call(after.into()),
+            _ if link => Leave::Call(after.pc),
             To::Link => Leave::Return,
             _ => Leave::Jump,
         };
         match (to, computed) {
             (_, Some(v)) => {
-                self.b.poll_at(v);
-                self.b.leave_to(reason, v);
+                let back = self.out.back(at).filter(|_| reason == Leave::Return);
+                let mut other = None;
+                if let Some((back, sure)) = back {
+                    if !sure {
+                        let same = self.b.iconst(Type::I32, back.pc);
+                        let same = self.b.cmp(Cmp::Eq, v, same);
+                        other = Some(self.split(same));
+                    }
+                    self.b.at(back.pc);
+                    self.b.poll();
+                    self.go(back, reason);
+                }
+                if let Some(other) = other {
+                    self.b.switch(other);
+                }
+                if back.is_none_or(|b| !b.1) {
+                    self.b.poll_at(v);
+                    self.b.leave_to(reason, v);
+                }
             }
             (To::Pc(to), _) => {
-                self.b.at(to.into());
-                if to <= pc {
+                let to = to.into();
+                let to = if link { self.out.callee(at, to) } else { Place { pc: to, ..at } };
+                self.b.at(to.pc);
+                if to.pc <= at.pc {
                     self.b.poll();
                 }
-                if link { self.b.leave(reason) } else { self.go(pc, to, reason) }
+                self.go(to, reason);
             }
             _ => unreachable!(),
         }
         if let Some(no) = no {
             self.b.switch(no);
-            self.go(pc, after, Leave::Jump);
+            self.go(after, Leave::Jump);
         }
+    }
+
+    /// Goes on in a new block if `c` holds, and gives the block for the other case.
+    fn split(&mut self, c: Value) -> Block {
+        let (yes, no) = (self.b.block(), self.b.block());
+        self.out.split(&mut self.b, [yes, no]);
+        self.b.branch(c, yes, no);
+        self.b.switch(yes);
+        no
     }
 
     // Everything else.
@@ -354,7 +404,7 @@ impl Lift<'_> {
             Insn::CrMove { d, s } => {
                 let v = self.b.read(Reg(CR + u16::from(s)));
                 self.b.write(Reg(CR + u16::from(d)), v);
-                self.compared[d as usize] = self.compared[s as usize];
+                self.known.compared[d as usize] = self.known.compared[s as usize];
             }
             Insn::FromCr { d } => {
                 let mut v = self.b.iconst(Type::I32, 0);
@@ -433,7 +483,7 @@ impl Lift<'_> {
             }
             Insn::StoreFloat { s, a, y, width, update } => {
                 let (base, offset) = self.address(a, y);
-                let (bytes, v) = match (width, self.singles[s as usize]) {
+                let (bytes, v) = match (width, self.known.singles[s as usize]) {
                     (Width::Single, Some(Single { v, loaded: false })) => (4, v),
                     (Width::Single, _) => {
                         let v = self.fpr(s);
@@ -450,7 +500,7 @@ impl Lift<'_> {
             }
             Insn::Float { d, a, b, c, op, single } => self.float(d, [a, b, c], op, single),
             Insn::FloatCompare { field, a, b } => {
-                let (x, y) = match [a, b].map(|r| self.singles[r as usize]) {
+                let (x, y) = match [a, b].map(|r| self.known.singles[r as usize]) {
                     [Some(x), Some(y)] => (x.v, y.v),
                     _ => (self.fpr(a), self.fpr(b)),
                 };
@@ -463,7 +513,7 @@ impl Lift<'_> {
                     v = self.b.select(c, x, v);
                 }
                 self.b.write(Reg(CR + u16::from(field)), v);
-                self.compared[field as usize] = Compared::Float(x, y);
+                self.known.compared[field as usize] = Compared::Float(x, y);
             }
         }
     }
@@ -604,7 +654,7 @@ impl Lift<'_> {
 
     fn set_double(&mut self, r: u8, v: Value) {
         self.b.write(Reg(PS0 + u16::from(r)), v);
-        self.singles[r as usize] = None;
+        self.known.singles[r as usize] = None;
     }
 
     /// Sets both halves to a single-precision number.
@@ -612,7 +662,7 @@ impl Lift<'_> {
         let wide = self.b.cast(Cast::FToF, Type::I64, single.v);
         self.b.write(Reg(PS0 + u16::from(r)), wide);
         self.b.write(Reg(PS1 + u16::from(r)), wide);
-        self.singles[r as usize] = Some(single);
+        self.known.singles[r as usize] = Some(single);
     }
 
     fn float(&mut self, d: u8, [a, b, c]: [u8; 3], op: FloatOp, single: bool) {
@@ -621,7 +671,7 @@ impl Lift<'_> {
             FloatOp::Bin(op) => {
                 let y = if op == Bin::FMul { c } else { b };
                 // With single-precision operands, rounding twice gives the same as rounding once.
-                if let (true, [Some(x), Some(y)]) = (single, [a, y].map(|r| self.singles[r as usize])) {
+                if let (true, [Some(x), Some(y)]) = (single, [a, y].map(|r| self.known.singles[r as usize])) {
                     let v = self.b.bin(op, x.v, y.v);
                     return self.set_single(d, Single { v, loaded: false });
                 }
@@ -640,7 +690,7 @@ impl Lift<'_> {
                     v
                 }
             }
-            FloatOp::Round => match self.singles[b as usize] {
+            FloatOp::Round => match self.known.singles[b as usize] {
                 Some(single) => return self.set_single(d, single),
                 None => self.fpr(b),
             },

@@ -2,7 +2,8 @@
 
 #![allow(unsafe_code)]
 
-use crate::{How, Mode, Totals};
+use crate::{How, Linking, Mode, Totals};
+use dragoon_ir::polls::LEAST;
 use dragoon_ir::{Live, Shape};
 use std::path::Path;
 use std::process::Command;
@@ -83,26 +84,32 @@ impl Cycles {
     }
 }
 
-/// Reads modes like `cl/live/64/opt`: the backend, how registers pass between blocks, the most instructions in a region, and
-/// changes to the backend's settings.
+/// Reads modes like `sync/64/unmerged`. Each word changes something about the best one.
 fn modes() -> Vec<(String, Mode)> {
-    let text = std::env::var("MODES").unwrap_or("live,loops,sync,block,cl/live,cl/sync,cl/block,sync/quick".into());
+    let text = std::env::var("MODES").unwrap_or("best,sync,live,block,64,inline0,unmerged,table,cl,quick".into());
     let mode = |name: &str| {
         let (mut cranelift, mut optimize, mut thorough_registers) = (false, false, true);
-        let mut shape = Shape { size: 64, follow: true, live: Live::Everywhere };
-        let (mut linked, mut merge) = (true, false);
+        let (mut shape, mut link, mut merge, mut polls) = (Shape::BEST, Linking::Patch, true, Some(LEAST));
+        let number = |n: &str| n.parse::<f64>().unwrap_or_else(|_| panic!("unknown mode {name}"));
         for word in name.split('/') {
             match word {
-                "cl" => cranelift = true,
-                "live" => {}
+                "best" => {}
+                // Where registers stay in host registers: nowhere, or in the whole region.
                 "sync" => shape.live = Live::Nowhere,
-                "loops" => shape.live = Live::Loops,
+                "live" => shape.live = Live::Everywhere,
+                // The most instructions in a function that is compiled into its callers. The number alone is that in a region.
+                n if n.starts_with("inline") => shape.inline = number(&n[6..]) as usize,
                 "block" => shape.follow = false,
-                "merge" => merge = true,
-                "unlinked" => linked = false,
+                "unmerged" => (merge, polls) = (false, None),
+                // From how many on polls are merged.
+                "allpolls" => polls = None,
+                n if n.starts_with("polls") => polls = Some(number(&n[5..])),
+                "table" => link = Linking::Table,
+                "unlinked" => link = Linking::Never,
+                "cl" => cranelift = true,
                 "opt" => optimize = true,
                 "quick" => thorough_registers = false,
-                size => shape.size = size.parse().unwrap_or_else(|_| panic!("unknown mode {name}")),
+                size => shape.size = number(size) as usize,
             }
         }
         let how = if cranelift {
@@ -111,7 +118,7 @@ fn modes() -> Vec<(String, Mode)> {
             assert!(!optimize, "only Cranelift has an optimizer");
             How::X64(dragoon_x64::Tuning { thorough_registers })
         };
-        (name.to_owned(), Mode { shape, merge, linked, how })
+        (name.to_owned(), Mode { shape, merge, polls, link, how })
     };
     text.split(',').map(mode).collect()
 }
@@ -119,6 +126,8 @@ fn modes() -> Vec<(String, Mode)> {
 /// Measures the programs in every mode that the environment variable `MODES` has, and prints a table.
 pub fn compare(programs: &[(String, Box<dyn Program>)]) {
     let (modes, cycles, layouts) = (modes(), Cycles::new(), layouts());
+    // More of them only help a profiler.
+    let runs_each = std::env::var("RUNS").map_or(3, |n| n.parse().unwrap());
     // For each mode and layout: the logarithm of each program's cycles, and the compile times.
     let mut logs = vec![vec![vec![]; layouts]; modes.len()];
     let mut totals = vec![vec![Totals::default(); layouts]; modes.len()];
@@ -159,7 +168,7 @@ pub fn compare(programs: &[(String, Box<dyn Program>)]) {
                     run.run();
                     (cycles.now() - begin) as f64 / count
                 };
-                let best = (0..3).map(once).fold(f64::MAX, f64::min);
+                let best = (0..runs_each).map(once).fold(f64::MAX, f64::min);
                 runs[i].push(best);
                 logs[i][layout].push(best.ln());
                 totals[i][layout].add(&run.totals());

@@ -23,6 +23,8 @@ struct State {
     /// The exit map for the current registers, if made.
     map: Option<u32>,
     params: Vec<(Reg, Value)>,
+    /// Cycles of the block before that still have to be charged.
+    pending: u32,
     /// Whether registers are read from the guest state at the start, instead of coming from the predecessors.
     reload: bool,
     /// Those reads.
@@ -67,6 +69,7 @@ impl<'g> Builder<'g> {
             synced: false,
             map: None,
             params: vec![],
+            pending: 0,
             reload: self.blocks.is_empty(),
             gets: vec![],
             insts: vec![],
@@ -80,6 +83,7 @@ impl<'g> Builder<'g> {
         assert!(self.blocks[self.cur].term.is_some(), "block {} has no terminator", self.cur);
         assert!(self.blocks[b.0 as usize].term.is_none(), "block {} already ended", b.0);
         self.cur = b.0 as usize;
+        self.pending = self.blocks[self.cur].pending;
     }
 
     /// Sets the guest pc that later exits report.
@@ -96,6 +100,18 @@ impl<'g> Builder<'g> {
     /// for example after [`Self::sync`].
     pub fn reload(&mut self, b: Block) {
         self.blocks[b.0 as usize].reload = true;
+    }
+
+    /// Lets the blocks this one will go to go on with its registers and pending cycles, as if they were part of it. Nothing
+    /// else may go to them, and they must be empty so far.
+    pub fn pass(&mut self, blocks: &[Block]) {
+        let from = &self.blocks[self.cur];
+        let (now, dirty, pending) = (from.now.clone(), from.dirty.clone(), std::mem::take(&mut self.pending));
+        for b in blocks {
+            let to = &mut self.blocks[b.0 as usize];
+            assert!(to.insts.is_empty() && to.gets.is_empty() && to.term.is_none(), "block {} is not empty", b.0);
+            (to.now, to.dirty, to.pending) = (now.clone(), dirty.clone(), pending);
+        }
     }
 
     /// Writes all dirty registers to the guest state.
@@ -128,7 +144,9 @@ impl<'g> Builder<'g> {
         if let Some(v) = self.blocks[b].now[i] {
             return v;
         }
-        let v = self.at_entry(b, r);
+        // As late as possible, so that a value takes up a host register only from here on.
+        let late = self.blocks[b].reload && self.blocks[b].entry[i].is_none();
+        let v = if late { self.push(Op::Get(r), Some(self.guest.reg_type(r))) } else { self.at_entry(b, r) };
         self.blocks[b].now[i] = Some(v);
         v
     }
@@ -147,6 +165,11 @@ impl<'g> Builder<'g> {
     /// A constant.
     pub fn iconst(&mut self, ty: Type, x: u64) -> Value {
         self.push(Op::Const(ty.cut(x)), Some(ty))
+    }
+
+    /// The value of `v`, if it is a constant.
+    pub fn constant(&self, v: Value) -> Option<u64> {
+        if let Op::Const(x) = self.f.inst(v).op { Some(x) } else { None }
     }
 
     /// A constant that holds only while the emulator's `key` has this value.
@@ -254,12 +277,14 @@ impl<'g> Builder<'g> {
 
     /// Leaves the region here if the deadline has passed.
     pub fn poll(&mut self) {
+        self.tick();
         let exit = self.exit();
         self.push(Op::Poll { exit }, None);
     }
 
     /// As [`Self::poll`], at a computed pc.
     pub fn poll_at(&mut self, pc: Value) {
+        self.tick();
         let exit = self.exit();
         self.go_to(exit, pc);
         self.push(Op::Poll { exit }, None);
@@ -443,8 +468,9 @@ impl<'g> Builder<'g> {
             .blocks
             .into_iter()
             .map(|b| {
-                let mut insts = b.gets;
-                insts.extend(b.insts);
+                // Only the next blocks need these.
+                let mut insts = b.insts;
+                insts.extend(b.gets);
                 BlockData { params: b.params.iter().map(|p| p.1).collect(), insts, term: b.term.unwrap() }
             })
             .collect();

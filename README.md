@@ -12,9 +12,9 @@ test against. No emulator uses it yet.
 | 1. Profile Greedent64 | Done: [worth continuing](docs/profile-greedent64.md) |
 | 2. Specify the IR | [Version 0](docs/ir.md) |
 | 3. Test harness | Started: random programs against independent interpreters. No hardware test ROMs yet |
-| 4. MIPS prototype | Done: [live registers do not pay](docs/registers.md), [merged checks do](docs/x64.md#memory-checks) |
-| 5. Own x86-64 backend | First version: [a third of the cycles](docs/x64.md) of Greedent64's JIT, 9x faster to compile |
-| 6. AArch64 and PowerPC slices | PowerPC works: [the design fits Cemu-Poyo](docs/ppc.md), and is close to its speed. AArch64 not started |
+| 4. MIPS prototype | Done: [whole functions pay, live registers do not](docs/registers.md), [merged checks do](docs/x64.md#memory-checks) |
+| 5. Own x86-64 backend | Works: [a quarter of the cycles](docs/x64.md) of Greedent64's JIT, 6x to 10x faster to compile |
+| 6. AArch64 and PowerPC slices | PowerPC works: [the design fits Cemu-Poyo](docs/ppc.md), and small programs run as fast. AArch64 not started |
 
 Start with the [proposal](docs/proposal.md), then the [IR](docs/ir.md) and the [decisions](docs/decisions.md).
 

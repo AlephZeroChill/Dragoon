@@ -7,7 +7,7 @@ mod espresso;
 use dragoon_cranelift::Tuning;
 use dragoon_ir::{Live, Shape};
 use dragoon_ppc::from_field;
-use dragoon_testing::{How, Mode, Rng};
+use dragoon_testing::{How, Linking, Mode, Rng};
 use espresso::*;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -177,7 +177,7 @@ fn plain(rng: &mut Rng) -> u32 {
 
 fn program(rng: &mut Rng) -> Vec<u32> {
     let n = 8 + rng.below32(50);
-    let mut code = vec![];
+    let (mut code, mut calls) = (vec![], vec![]);
     while (code.len() as u32) < n {
         if rng.below32(5) != 0 {
             code.push(plain(rng));
@@ -203,11 +203,16 @@ fn program(rng: &mut Rng) -> Vec<u32> {
         let near = |at: u32| to.wrapping_sub(at).wrapping_mul(4);
         // Any condition, or one after counting down, or neither.
         let how = rng.pick(&[12, 4, 12, 4, 16, 18, 0, 2, 8, 10, 20]) << 21 | (rng.field() << 2 | rng.below32(4)) << 16;
-        match rng.below32(12) {
+        match rng.below32(13) {
             0..=6 => code.push(16 << 26 | how | near(code.len() as u32) & 0xfffc | link),
             7 => code.push(18 << 26 | near(code.len() as u32) & 0x3ff_fffc | link),
             8 => code.push(18 << 26 | (START + to * 4) | 2 | link),
             9 | 10 => code.push(19 << 26 | how | 16 << 1 | link),
+            // The functions come later.
+            11 if rng.below32(2) == 0 => {
+                calls.push(code.len());
+                code.push(rng.below32(3));
+            }
             _ => {
                 code.push(31 << 26 | PLACE << 21 | 9 << 16 | 467 << 1);
                 code.push(19 << 26 | (how | 4 << 21) | 528 << 1 | link);
@@ -216,6 +221,37 @@ fn program(rng: &mut Rng) -> Vec<u32> {
     }
     // Round again.
     code.push(18 << 26 | START | 2);
+    // Small functions. Some call the next one, and keep the return address in a register meanwhile.
+    let mut entries = [0; 3];
+    for (i, entry) in entries.iter_mut().enumerate() {
+        *entry = code.len() as u32;
+        let body = |rng: &mut Rng, code: &mut Vec<u32>| (0..rng.below32(4)).for_each(|_| code.push(plain(rng)));
+        let back = |how: u32| 19 << 26 | how | 16 << 1;
+        body(rng, &mut code);
+        if rng.below32(2) == 0 {
+            // A branch over some of it, or another way out.
+            let how = rng.pick(&[12, 4, 16]) << 21 | (rng.field() << 2 | rng.below32(4)) << 16;
+            code.push(if rng.below32(2) == 0 { back(how) } else { 16 << 26 | how | ((1 + rng.below32(3)) * 4) });
+        }
+        body(rng, &mut code);
+        if i < 2 && rng.below32(2) == 0 {
+            let keep = rng.pick(&[12, 13, 14]);
+            code.push(31 << 26 | keep << 21 | 8 << 16 | 339 << 1);
+            calls.push(code.len());
+            code.push(i as u32 + 1);
+            // Without this it returns to where it is, again and again.
+            if rng.below32(6) != 0 {
+                code.push(31 << 26 | keep << 21 | 8 << 16 | 467 << 1);
+            }
+        } else if rng.below32(4) == 0 {
+            // It returns to somewhere else.
+            code.push(31 << 26 | PLACE << 21 | 8 << 16 | 467 << 1);
+        }
+        code.push(back(20 << 21));
+    }
+    for at in calls {
+        code[at] = 18 << 26 | entries[code[at] as usize].wrapping_sub(at as u32).wrapping_mul(4) & 0x3ff_fffc | 1;
+    }
     code
 }
 
@@ -246,21 +282,26 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
         (start.ctr, start.ca, start.odd) = (rng.below32(20), rng.below32(2), 0);
         (start.pc, start.cycles) = (START.into(), 0);
         let some = 1 + rng.below32(12) as usize;
-        for (size, follow, live, merge, linked) in [
-            (1, true, Live::Everywhere, false, false),
-            (some, true, Live::Everywhere, true, false),
-            (some, true, Live::Nowhere, false, true),
-            (some, true, Live::Loops, true, true),
-            (99, false, Live::Nowhere, true, true),
-            (99, true, Live::Everywhere, true, true),
-            (99, true, Live::Nowhere, true, false),
-            (99, true, Live::Loops, false, true),
-        ] {
+        for (i, (size, inline, live, merge, link)) in [
+            (1, 0, Live::Everywhere, false, Linking::Never),
+            (some, 9, Live::Everywhere, true, Linking::Never),
+            (some, 0, Live::Nowhere, false, Linking::Patch),
+            (some, 20, Live::Loops, true, Linking::Patch),
+            (99, 20, Live::Nowhere, true, Linking::Table),
+            (99, 0, Live::Nowhere, true, Linking::Table),
+            (99, 9, Live::Nowhere, true, Linking::Never),
+            (200, 20, Live::Loops, false, Linking::Patch),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let shape = Shape { size, follow: i != 4, live, inline };
             left.copy(&mut first);
             right.copy(&mut first);
             want.copy(&start);
             got.copy(&start);
-            let mut jit = Jit::new(Mode { shape: Shape { size, follow, live }, merge, linked, how }, PLAN, START..end);
+            let polls = merge.then_some(1.0);
+            let mut jit = Jit::new(Mode { shape, merge, polls, link, how }, PLAN, START..end);
             let mut rng = Rng(seed ^ 77);
             for stop in 0..10 {
                 let deadline = want.cycles + u64::from(rng.below32(200));
@@ -277,9 +318,7 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
                 got.stop.store(u8::from(rng.below32(3) == 0), Relaxed);
                 want.interpret();
                 jit.run(&mut got);
-                let what = format_args!(
-                    "seed {seed}, stop {stop}, size {size}, follow {follow}, live {live:?}, merge {merge}, linked {linked}"
-                );
+                let what = format_args!("seed {seed}, stop {stop}, {shape:?}, merge {merge}, link {link:?}");
                 got.compare(&want, &what);
                 right.compare(&mut left, &what);
                 if jit.changed > 200 {

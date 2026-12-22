@@ -3,8 +3,9 @@
 //! Coprocessor 0 and the rare instructions end a region with [`INTERPRET`]: the emulator runs one instruction itself
 //! (two, for a branch and its delay slot) and carries on.
 //!
-//! Floating point is only compiled for the register layout most games use (`Status.FR` = 0). A region that needs it checks
-//! that once, at its entry. Rounding is always to nearest, and no exception flags are kept.
+//! Floating point is only compiled for the register layout most games use (`Status.FR` = 0). A region that needs it assumes
+//! [`FLOATS`]. Arithmetic always rounds to nearest, whatever the guest's mode, and keeps no exception flags. Only
+//! conversions to an integer follow the mode.
 
 mod lift;
 
@@ -24,8 +25,8 @@ pub const LO: u16 = 33;
 pub const FPR: u16 = 34;
 /// Index of the floating-point control register.
 pub const FCR31: u16 = 66;
-/// Index of coprocessor 0's Status register.
-pub const STATUS: u16 = 67;
+/// The key of the assumption that floating-point instructions can be compiled, which [`floats`] tells. Its value is 1.
+pub const FLOATS: u64 = 0;
 /// The only memory space so far: RDRAM through its cached, unmapped addresses.
 pub const RDRAM: SpaceId = SpaceId(0);
 /// Bytes of RDRAM.
@@ -40,31 +41,32 @@ pub struct Offsets {
     pub fpr: u32,
     /// The floating-point control register, 32 bits.
     pub fcr31: u32,
-    /// Coprocessor 0's Status register, 32 bits.
-    pub status: u32,
-    /// A byte for each 4 KiB page of RDRAM: whether it was written.
-    pub dirty: u32,
-    /// A byte for each 4 KiB page of RDRAM: whether stores need the slow path.
-    pub protect: u32,
+    /// Which parts of RDRAM were written.
+    pub dirty: ByteMap,
+    /// Which parts of RDRAM need the slow path for stores. Games keep data next to code, so small parts pay.
+    pub protect: ByteMap,
+}
+
+/// Whether [`FLOATS`] holds for this value of coprocessor 0's Status register: the floating-point unit may be used (CU1), and
+/// it has 16 registers of 64 bits (FR).
+pub fn floats(status: u32) -> bool {
+    status >> 29 & 1 == 1 && status >> 26 & 1 == 0
 }
 
 /// The guest, for a state structure with these offsets.
 pub fn guest(at: Offsets) -> Guest {
-    let Offsets { dirty, protect, .. } = at;
     let reg = |i: u32| match i as u16 {
         HI => ("hi".into(), Type::I64, at.regs + 256),
         LO => ("lo".into(), Type::I64, at.regs + 264),
         FCR31 => ("fcr31".into(), Type::I32, at.fcr31),
-        STATUS => ("status".into(), Type::I32, at.status),
         FPR.. => {
             let f = i - u32::from(FPR);
             (format!("f{f}"), Type::I32, at.fpr + (f & !1) * 8 + (f & 1) * 4)
         }
         _ => (format!("r{i}"), Type::I64, at.regs + i * 8),
     };
-    let table = |offset: u32| ByteMap { base: Base::State, offset: offset as i32, shift: 12 };
     Guest {
-        regs: (0..68).map(reg).map(|(name, ty, offset)| RegDesc { name, ty, offset }).collect(),
+        regs: (0..67).map(reg).map(|(name, ty, offset)| RegDesc { name, ty, offset }).collect(),
         spaces: vec![Space {
             name: "rdram".into(),
             addr: Type::I64,
@@ -73,8 +75,8 @@ pub fn guest(at: Offsets) -> Guest {
             offset_mask: RDRAM_SIZE - 1,
             storage: Storage::HostWords,
             unaligned: false,
-            dirty: Some(table(dirty)),
-            protect: Some(table(protect)),
+            dirty: Some(at.dirty),
+            protect: Some(at.protect),
         }],
         helpers: vec![],
     }

@@ -75,6 +75,7 @@ impl Text<'_> {
                 let what = if tables { "tables" } else { "address" };
                 format!("check.{what} [v{} + {lo}..{hi}] align {align}", base.0)
             }
+            Op::CheckCycles { cycles, .. } => format!("check.cycles {cycles}"),
             Op::Guard { cond, .. } => format!("guard v{}", cond.0),
             Op::Tick(n) => format!("tick {n}"),
             Op::Poll { .. } => "poll".into(),

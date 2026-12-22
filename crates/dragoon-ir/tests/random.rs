@@ -75,7 +75,9 @@ fn regions_match_the_interpreter() {
     }
     println!("{seen:?}");
     // The programs must keep reaching everything this test is for.
-    for n in [seen.deadline, seen.guard, seen.slow, seen.left, seen.loops, seen.params, seen.known, seen.check] {
+    for n in
+        [seen.deadline, seen.guard, seen.slow, seen.left, seen.loops, seen.params, seen.known, seen.ahead, seen.check]
+    {
         assert!(n > 1000, "{seen:?}");
     }
 }

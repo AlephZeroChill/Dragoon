@@ -92,7 +92,13 @@ impl Backend for Compiler {
             tables: size_of_val(&*exits),
             ..Cost::default()
         };
-        Region { address: at as usize, assumptions: f.assumptions.clone(), cost, tables: Box::new(exits) }
+        Region {
+            address: at as usize,
+            assumptions: f.assumptions.clone(),
+            cost,
+            jumps: vec![],
+            tables: Box::new(exits),
+        }
     }
 }
 
@@ -115,7 +121,7 @@ fn exit_table(f: &Function) -> Box<[Exit]> {
                 exits[s.0 as usize].why = match op {
                     Op::Load { acc, .. } | Op::Store { acc, .. } => Why::Slow(acc),
                     Op::Guard { .. } => Why::Guard,
-                    Op::Check { .. } => Why::Check,
+                    Op::Check { .. } | Op::CheckCycles { .. } => Why::Check,
                     Op::Call { .. } => Why::Call,
                     _ => Why::Deadline,
                 };

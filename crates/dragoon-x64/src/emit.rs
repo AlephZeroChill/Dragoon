@@ -20,11 +20,14 @@ pub(crate) struct Emitted {
     /// The jump to the stub.
     pub stub: usize,
     pub extra: i32,
+    /// Jumps to other regions: the pc, where the distance is, and where the exit is.
+    pub jumps: Vec<(u64, usize, usize)>,
 }
 
 struct Emit<'a> {
     s: &'a Setup,
     f: &'a Function,
+    clean: &'a [bool],
     out: Emitted,
     /// Jumps to exits and to blocks that still need their distance.
     exits: Vec<(usize, u32)>,
@@ -32,6 +35,9 @@ struct Emit<'a> {
     blocks: Vec<usize>,
     /// Added to a guest address to make up for the first space's moved pointer.
     unbias: i32,
+    /// Whether the instruction before, in the same block, counted cycles: the flags then compare the counter with the
+    /// deadline.
+    ticked: bool,
 }
 
 const UNKNOWN: usize = usize::MAX;
@@ -41,7 +47,17 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
     let extra = (o.num_spillslots * 8).saturating_sub(FRAME as usize).next_multiple_of(16) as i32;
     let unbias = bias(s).map_or(0, |b| -b as i32);
     let out = Emitted { extra, ..Emitted::default() };
-    let mut e = Emit { s, f, out, exits: vec![], jumps: vec![], blocks: vec![UNKNOWN; c.blocks.len()], unbias };
+    let mut e = Emit {
+        s,
+        f,
+        clean: &c.clean,
+        out,
+        exits: vec![],
+        jumps: vec![],
+        blocks: vec![UNKNOWN; c.blocks.len()],
+        unbias,
+        ticked: false,
+    };
     if extra > 0 {
         e.asm().alu_imm(Alu::Sub, true, Rm::R(RSP), extra);
     }
@@ -59,6 +75,7 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
     let kept: Vec<usize> = (0..c.blocks.len()).filter(|&b| target[b] == b).collect();
     for (i, &b) in kept.iter().enumerate() {
         e.blocks[b] = e.out.asm.here();
+        e.ticked = false;
         let after = kept.get(i + 1).copied();
         for x in o.block_insts_and_edits(c, Block::new(b)) {
             match x {
@@ -231,7 +248,7 @@ impl Emit<'_> {
         }
         let resume = self.out.asm.here() as u32;
         let (map, n) = (from as u32, map.len() as u16);
-        self.out.cold.push(Cold { kind, map, n, pc, next, cycles: snap.cycles, resume });
+        self.out.cold.push(Cold { kind, map, n, pc, next, cycles: snap.cycles, done: false, resume });
     }
 
     /// Writes an exit's registers to the state. Changes only the vector temporary.
@@ -239,12 +256,29 @@ impl Emit<'_> {
         let (snap, map) = self.f.snap(s);
         let pcs = [Some(snap.pc), snap.next].iter().filter(|pc| matches!(pc, Some(Pc::Value(_)))).count();
         let mut regs = regs[pcs..].iter();
-        for &(Reg(r), v) in map {
-            let d = &self.s.guest.regs[r as usize];
-            let (bytes, to) = (if d.ty == Type::I64 { 8 } else { 4 }, state(d.offset as i32));
-            if let Some(x) = self.constant(v) {
+        let mut map = map.iter().peekable();
+        while let Some(&(Reg(r), v)) = map.next() {
+            let guest = &self.s.guest.regs;
+            let d = &guest[r as usize];
+            let (mut bytes, to) = (if d.ty == Type::I64 { 8 } else { 4 }, state(d.offset as i32));
+            // Two halves of eight bytes, of which the second is constant. That is what floating-point registers look like
+            // after an operation with single precision.
+            let second = map.peek().and_then(|&&(Reg(r), v)| {
+                let n = &guest[r as usize];
+                let pair = d.ty == Type::I32 && n.ty == Type::I32 && n.offset == d.offset + 4;
+                self.constant(v).filter(|_| pair)
+            });
+            if let Some(mut x) = self.constant(v) {
+                if let Some(both) = second.map(|y| y << 32 | x & 0xffff_ffff).filter(|&both| simm(both).is_some()) {
+                    (bytes, x) = (8, both);
+                    map.next();
+                }
                 self.write_constant(bytes, to, x);
                 continue;
+            }
+            if second == Some(0) && self.clean[v.0 as usize] {
+                bytes = 8;
+                map.next();
             }
             let from = *regs.next().unwrap();
             let a = &mut self.out.asm;
@@ -279,7 +313,27 @@ impl Emit<'_> {
             Leave::Return => Kind::Return,
             Leave::Stop(why) => Kind::Stop(why),
         };
-        let (Some(links), None, false) = (self.s.layout.links, snap.next, matches!(how, Leave::Stop(_))) else {
+        let extra = self.out.extra;
+        let give_back = |a: &mut Asm| {
+            if extra > 0 {
+                a.alu_imm(Alu::Add, true, Rm::R(RSP), extra);
+            }
+        };
+        let stop = matches!(how, Leave::Stop(_));
+        if let (true, Pc::Const(to), None, false) = (self.s.layout.patch, snap.pc, snap.next, stop) {
+            // The exit comes last, when there is nothing left to save.
+            self.write(s, regs);
+            self.tick(snap.cycles);
+            give_back(self.asm());
+            let at = self.asm().jmp_later();
+            let exit = self.out.cold.len();
+            self.exits.push((at, exit as u32));
+            self.out.jumps.push((to, at, exit));
+            let pc = self.fixed(to);
+            let none = Cold { kind, map: 0, n: 0, pc, next: Place::NONE, cycles: 0, done: true, resume: 0 };
+            return self.out.cold.push(none);
+        }
+        let (Some(links), None, false) = (self.s.layout.links, snap.next, stop) else {
             self.cold(None);
             return self.exit(s, kind, regs);
         };
@@ -295,11 +349,8 @@ impl Emit<'_> {
         };
         self.exit(s, kind, regs);
         self.write(s, regs);
-        let extra = self.out.extra;
         self.tick(snap.cycles);
-        if extra > 0 {
-            self.asm().alu_imm(Alu::Add, true, Rm::R(RSP), extra);
-        }
+        give_back(self.asm());
         self.asm().jmp_rm(to);
     }
 
@@ -372,6 +423,19 @@ impl Emit<'_> {
         Some(Rm::R(TEMP))
     }
 
+    /// Goes to the exit made next if this many more cycles are past the deadline, or another thread asks for it.
+    fn late(&mut self, cycles: u32) {
+        // Often the counter was the last to change, and the flags are there.
+        if !self.ticked || cycles != 0 {
+            self.asm().alu_imm(Alu::Cmp, true, Rm::R(COUNT), -i32::try_from(cycles).unwrap());
+        }
+        self.cold(Some(Cc::G));
+        if let Some(stop) = self.s.layout.stop {
+            self.asm().cmp_byte(state(stop), 0);
+            self.cold(Some(Cc::NE));
+        }
+    }
+
     fn tick(&mut self, n: u32) {
         if n != 0 {
             self.asm().alu_imm(Alu::Add, true, Rm::R(COUNT), n.try_into().unwrap());
@@ -418,6 +482,16 @@ impl Emit<'_> {
         }
     }
 
+    /// Sets the temporary to how far an address is before `end`, if that takes one instruction where [`Self::subtract`] by
+    /// `value` would take two.
+    fn before(&mut self, base: u8, offset: i32, value: u64, end: u64) -> bool {
+        let disp = |x: u64| i32::try_from(i64::from(offset) - x as i64);
+        let (Err(_), Ok(disp)) = (disp(value), disp(end)) else { return false };
+        self.asm().lea(true, TEMP, Mem { base, index: None, disp });
+        self.asm().neg(true, TEMP);
+        true
+    }
+
     /// The lower half of that, in any register.
     fn subtract_low(&mut self, to: u8, base: u8, offset: i32, value: u64) {
         match offset.wrapping_sub(value as i32) {
@@ -430,6 +504,16 @@ impl Emit<'_> {
     /// Leaves the offset in the temporary if the access has to compute that, or if `keep` asks for it.
     fn locate(&mut self, to: &Target, p: &Plan, base: Option<u8>, temp: Option<u8>, keep: bool) -> bool {
         let Some(base) = base else { return to.fixed.unwrap().at.is_some() };
+        if p.mask != 0 && p.direct && p.wide && !keep {
+            // The last address that is good. All others are a smaller multiple of the alignment before it. The bits that
+            // must be zero are the same for these distances as for offsets.
+            let last = p.value + (!p.mask & self.s.guest.spaces[to.acc.space.0 as usize].offset_mask);
+            if self.before(base, to.offset, p.value, last) {
+                self.big(None, true, p.mask, temp);
+                self.cold(Some(Cc::NE));
+                return true;
+            }
+        }
         if p.mask != 0 || !p.direct || keep {
             self.subtract(p.wide, base, to.offset, p.value, temp);
         }
@@ -667,14 +751,18 @@ impl Emit<'_> {
             self.check_tables(r, base, pointer.unwrap_or(RAM), temp.unwrap_or(TEMP));
         } else {
             let wide = space.addr == Type::I64;
-            self.subtract(wide, base.unwrap(), r.lo, space.check_value, temp);
-            // A misaligned start becomes a very large number.
+            // Where the range may start at most.
             let shift = r.align.trailing_zeros();
+            let last = (space.piece().unwrap() - (i64::from(r.hi) - i64::from(r.lo)) as u64) >> shift;
+            let end = space.check_value + (last << shift);
+            if !wide || !self.before(base.unwrap(), r.lo, space.check_value, end) {
+                self.subtract(wide, base.unwrap(), r.lo, space.check_value, temp);
+            }
+            // A misaligned start becomes a very large number.
             if shift != 0 {
                 self.asm().rorx(wide, TEMP, Rm::R(TEMP), shift as u8);
             }
-            let last = space.piece().unwrap() - (i64::from(r.hi) - i64::from(r.lo)) as u64;
-            self.big(Some(Alu::Cmp), wide, last >> shift, temp);
+            self.big(Some(Alu::Cmp), wide, last, temp);
             self.cold(Some(Cc::A));
         }
         self.exit(exit, Kind::Check, regs);
@@ -722,6 +810,12 @@ impl Emit<'_> {
     // Everything else.
 
     fn inst(&mut self, m: M, regs: &[Allocation]) {
+        self.one(m, regs);
+        // The moves that the register allocator puts between two instructions leave the flags alone.
+        self.ticked = matches!(m, M::Tick(_));
+    }
+
+    fn one(&mut self, m: M, regs: &[Allocation]) {
         let a = &mut self.out.asm;
         let r = |i: usize| int(regs[i]);
         let x = |i: usize| float(regs[i]);
@@ -803,14 +897,12 @@ impl Emit<'_> {
             M::Check(range, exit) => self.check(range, exit, regs),
             M::Tick(n) => self.tick(n),
             M::Poll(exit) => {
-                let pending: i32 = self.f.snap(exit).0.cycles.try_into().unwrap();
-                self.asm().alu_imm(Alu::Cmp, true, Rm::R(COUNT), -pending);
-                self.cold(Some(Cc::G));
-                if let Some(stop) = self.s.layout.stop {
-                    self.asm().cmp_byte(state(stop), 0);
-                    self.cold(Some(Cc::NE));
-                }
+                self.late(0);
                 self.exit(exit, Kind::Deadline, regs);
+            }
+            M::CheckCycles(cycles, exit) => {
+                self.late(cycles);
+                self.exit(exit, Kind::Check, regs);
             }
             M::Sync(exit) => self.write(exit, regs),
             M::Call { helper, n, ret, exit } => {
@@ -906,6 +998,9 @@ impl Emit<'_> {
         self.out.stub = a.jmp();
         for (at, exit) in self.exits {
             a.patch(at, starts[exit as usize]);
+        }
+        for (_, _, exit) in &mut self.out.jumps {
+            *exit = starts[*exit];
         }
         for (at, block) in self.jumps {
             a.patch(at, self.blocks[block]);

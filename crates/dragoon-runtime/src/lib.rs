@@ -1,15 +1,17 @@
 //! What compiled regions, the emulator and Dragoon's backends share.
 //!
 //! A compiled region is code that works on the emulator's state structure. It either jumps to the region that comes next,
-//! if the emulator's [`Links`] have it, or leaves through one of its exits. Exits are plain data.
+//! if the emulator has linked them, or leaves through one of its exits. Exits are plain data.
 
 // Generated code is called through raw pointers.
 #![allow(unsafe_code)]
 
+mod linker;
 mod memory;
 
 use dragoon_ir::ir::{Access, Assumption, Leave};
 use dragoon_ir::{Function, Guest};
+pub use linker::{Jump, Linker};
 pub use memory::Memory;
 use std::any::Any;
 use std::mem::MaybeUninit;
@@ -33,6 +35,9 @@ pub struct Layout {
     pub stop: Option<i32>,
     /// How regions find each other, if they may.
     pub links: Option<Links>,
+    /// Whether the emulator links the jumps in [`Region::jumps`]. They are the shortest way from one region to another, but
+    /// only for pcs that are always the same, and not every backend has them. The table serves for the rest.
+    pub patch: bool,
 }
 
 /// Where regions look the next pc up. The emulator fills the table. Whatever is in it may run at any time, so an entry
@@ -228,6 +233,8 @@ pub struct Region {
     pub assumptions: Vec<Assumption>,
     /// What it cost.
     pub cost: Cost,
+    /// The jumps to other regions, if [`Layout::patch`] asked for them. A [`Linker`] takes care of them.
+    pub jumps: Vec<Jump>,
     /// The exit tables. Compiled code points into them.
     pub tables: Box<dyn Any + Send + Sync>,
 }

@@ -167,7 +167,11 @@ impl<'a> Verifier<'a> {
                 check!(ty(cond)? == Type::I1, "guard on a non-condition");
                 None
             }
-            Op::Tick(_) | Op::Poll { .. } | Op::Sync { .. } => None,
+            Op::CheckCycles { exit, .. } | Op::Poll { exit } => {
+                check!(self.f.snaps.get(exit.0 as usize).is_some_and(|s| s.cycles == 0), "cycles pending");
+                None
+            }
+            Op::Tick(_) | Op::Sync { .. } => None,
             Op::Call { helper, args, n, .. } => {
                 let h = self.g.helpers.get(helper.0 as usize).ok_or("no such helper")?;
                 let args = self.f.args.get(args as usize..args as usize + n as usize).ok_or("bad arguments")?;

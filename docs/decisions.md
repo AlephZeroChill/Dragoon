@@ -56,9 +56,15 @@ takes 46% fewer cycles ([x64.md](x64.md)). Cranelift stays as a second implement
 
 ### Registers go back to the state at block boundaries
 
-Keeping them in host registers across a region made game code 15% slower and compiling 2.4 times as long
-([registers.md](registers.md)). Doing it only inside innermost loops helps small programs by 3% and no game code. The IR
-still does all three, because an AArch64 core may answer differently.
+Keeping them in host registers across a region makes game code slower and compiling take longer
+([registers.md](registers.md)). There are two exceptions, which pay everywhere: a block that only one other goes to, and
+loops of up to 32 instructions. The IR still does it either way, because an AArch64 core may answer differently.
+
+### Small functions are compiled into their callers
+
+A region holds a copy of each small function where it is called. The code after the call then knows what the registers
+are, and the return compares one number instead of searching a table ([registers.md](registers.md#calls)). This is also
+why host calls and returns matter less than they did.
 
 ### The emulator chooses how memory works
 
@@ -68,10 +74,10 @@ and where its tables are, and each choice costs nothing for those that do not ma
 
 ### Checks that cover several accesses
 
-One check stands for all accesses near a register, which made game code 19% faster ([x64.md](x64.md#memory-checks)). A
-failed check does not fix anything itself. The emulator goes on in a second region without merged checks, so there is
-only one kind of slow path, and an access that a check covers needs no code for failure at all. Poyo needs no second
-region, but every store in a group still tests whether the group's check passed.
+One check stands for all accesses near a register, which saves game code 26% of its cycles
+([x64.md](x64.md#memory-checks)). A failed check does not fix anything itself. The emulator goes on in a second region
+without merged checks, so there is only one kind of slow path, and an access that a check covers needs no code for
+failure at all. Poyo needs no second region, but every store in a group still tests whether the group's check passed.
 
 ### One entry convention
 
@@ -82,12 +88,15 @@ calling convention per host, so that changing level costs one jump.
   macOS (Clang 23.1.6). Rust's own guaranteed tail calls are still unstable (1.100).
 - Clang says the ABI of `preserve_none` [may change](https://clang.llvm.org/docs/AttributeReference.html#preserve-none),
   so the build must test which registers it uses instead of assuming.
-- The own backend's regions share fixed registers and one stack frame, so a link is one comparison and one jump.
-- The next region is found in a table indexed by guest pc. One table entry is cleared to unlink a region, however many
-  others jump to it. Without links, game code runs [4.7 times slower](registers.md).
+- The own backend's regions share fixed registers and one stack frame, so a link is only a jump.
+- **If the next pc is constant, the jump goes straight to the next region.** `Linker` changes its distance when that
+  region appears or goes away, with one store, so other threads can run it meanwhile. This made game code 8% faster than
+  looking every pc up.
+- **A computed pc is looked up in a table.** Without links, game code runs [4.7 times slower](registers.md).
 
 **Open question:** jumping everywhere gives up the host's return prediction, which Poyo gets from real calls and
-returns. `leave call` and `leave return` keep both choices open until it can be measured.
+returns. `leave call` and `leave return` keep both choices open. It matters little on a modern x86-64 CPU, which mispredicts
+less than 2% of these jumps when the benchmark repeats the same code. Smaller cores may be worse at it.
 
 ### The cycle counter lives in a host register
 
@@ -102,8 +111,8 @@ version. Otherwise part of the gain would be a configuration fix.
 ## Evidence for and against
 
 The main claim was that keeping guest registers live across a region makes code faster. The references disagree, and
-Dragoon's own answer is **no**: it is [15% slower](registers.md) on game code. What does pay off is compiling several
-blocks together, by 16%, and a backend that knows it is compiling for an emulator, by 46%.
+Dragoon's own answer is **no**, except in [two simple cases](registers.md). What does pay off is compiling whole functions
+together, and a backend that knows it is compiling for an emulator, by 46%.
 
 - **For: Poyo.** It optimizes whole regions in SSA form. Its author measured 0.710 times Dolphin's time over 30 CPU
   workloads, and 9.6% less time per update than static recompilation in Project+ (`DESIGN.md`).

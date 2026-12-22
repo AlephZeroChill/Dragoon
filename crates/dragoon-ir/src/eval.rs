@@ -141,6 +141,13 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                     }
                     0
                 }
+                Op::CheckCycles { cycles, exit } => {
+                    if m.cycles + u64::from(cycles) > m.deadline {
+                        sync(f, &v, m, exit);
+                        return Exit::Check;
+                    }
+                    0
+                }
                 Op::Guard { cond, exit } => {
                     if x(cond) == 0 {
                         sync(f, &v, m, exit);
@@ -153,7 +160,7 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                     0
                 }
                 Op::Poll { exit } => {
-                    if m.cycles + u64::from(f.snap(exit).0.cycles) > m.deadline {
+                    if m.cycles > m.deadline {
                         sync(f, &v, m, exit);
                         return Exit::Deadline;
                     }

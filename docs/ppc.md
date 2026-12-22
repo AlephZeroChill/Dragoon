@@ -1,8 +1,8 @@
 # Does the design fit an emulator like Cemu-Poyo?
 
 Step 6, first half: a second guest that differs from the N64 in the ways that matter. **It fits, after five additions to
-the contract.** Small C programs run in 0.94 to 0.97 cycles per guest instruction. Poyo's own JIT needs 0.90 for the same
-ones when it counts cycles too, and 0.84 when it does not.
+the contract.** Small C programs run in 0.85 cycles per guest instruction. Poyo's own JIT needs 0.91 for the same ones when
+it counts cycles too, and 0.84 when it does not.
 
 `crates/dragoon-ppc` decodes 32-bit PowerPC code: integers, branches and ordinary floating point. Its test emulator
 handles memory the way Poyo does. Nothing in the core or the backends knows about either.
@@ -41,24 +41,24 @@ unless those programs depend on it.
 
 CPU cycles per guest instruction on a modern x86-64 CPU, means over 24 code layouts:
 
-| | Poyo, counting cycles | Dragoon, loops live | Dragoon |
-| --- | --- | --- | --- |
-| crc | **1.39** | 1.41 | 1.43 |
-| copy | **0.42** | 0.54 | 0.76 |
-| lz | **1.19** | 1.34 | 1.32 |
-| sort | **0.84** | 1.08 | 1.09 |
-| matrix | **0.68** | 0.81 | 0.81 |
-| list | 1.26 | **0.91** | 0.94 |
-| display | 0.73 | **0.65** | 0.66 |
-| script | **0.46** | 0.79 | 0.73 |
-| skin | 1.27 | **0.97** | 1.01 |
-| bounce | 1.31 | **1.07** | 1.11 |
-| mix | 1.17 | **1.16** | 1.16 |
-| **Geometric mean** | **0.902** | 0.939 | 0.972 |
-| Compile time | about 4.1 ms | 11.3 ms | 8.0 ms |
+| | Poyo, counting cycles | Dragoon |
+| --- | --- | --- |
+| crc | 1.39 | 1.40 |
+| copy | **0.42** | 0.53 |
+| lz | 1.19 | **1.15** |
+| sort | **0.84** | 0.97 |
+| matrix | **0.69** | 0.77 |
+| list | 1.28 | **0.88** |
+| display | 0.73 | **0.59** |
+| script | **0.47** | 0.65 |
+| skin | 1.27 | **0.80** |
+| bounce | 1.32 | **1.01** |
+| mix | 1.17 | **1.02** |
+| **Geometric mean** | 0.907 | **0.853** |
+| Compile time | about 5.3 ms | 5.4 ms |
 
-Two standard errors are 0.3% or less. Dragoon ran with merged checks. Poyo's compile time is how much longer its first runs
-took than later ones. Without counting cycles Poyo reaches 0.840. Dragoon always counts, for every instruction.
+Two standard errors are 0.3% or less. Poyo's compile time is how much longer its first runs took than later ones. Without
+counting cycles Poyo reaches 0.841, in about 4.2 ms. Dragoon always counts, for every instruction.
 
 **Read this with care:**
 
@@ -69,12 +69,13 @@ took than later ones. Without counting cycles Poyo reaches 0.840. Dragoon always
 
 ### What the comparison taught
 
-- **Regions that overlap waste compile time.** Each guest instruction was compiled 7.5 times, because a region ran on into
-  code that already had one. Ending regions where another one starts made compiling 3 times faster and the code 6%
-  faster. On Smash Remix this changed nothing, since its regions hardly overlap.
-- **With such cheap links, blocks alone do well.** One region per basic block takes 1.00 cycles and 4.4 ms.
-- **Poyo's lead is in calls, computed jumps and tight loops** (`sort`, `script`, `copy`). It uses the host's own calls and
-  returns, and keeps registers live in loops. Which of its techniques gains how much was not measured.
+- **Regions that overlap waste compile time.** With at most 64 instructions in a region, each guest instruction was
+  compiled 7.5 times, because regions ran on into code that already had one. Ending them where another one starts made
+  compiling 3 times faster. [Large regions](registers.md#how-large-should-regions-be) that hold whole functions
+  overlap less to begin with.
+- **Poyo still leads in computed jumps and tight loops** (`script`, `copy`, `sort`). Which of its techniques gains how much
+  was not measured.
+- **Functions compiled into their callers** closed most of the gap in calls that Poyo's host calls and returns had opened.
 
 ## What is still missing for Poyo
 
@@ -96,7 +97,7 @@ cargo run --release --example kernels run    # needs Clang and LLD; a few second
 ```
 
 `MODES` and `LAYOUTS` work as for the [other benchmark](x64.md#measuring-it-again). The table is
-`MODES=loops/merge,sync/merge LAYOUTS=24`.
+`MODES=best LAYOUTS=24`.
 
 For Poyo, copy its sources to `build/poyo/src-copy` and build them there:
 

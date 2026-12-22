@@ -1,8 +1,9 @@
-use crate::{FCR31, FPR, HI, INTERPRET, LO, RDRAM, STATUS};
+use crate::{FCR31, FLOATS, FPR, HI, INTERPRET, LO, RDRAM};
 use dragoon_ir::guest::Reg;
+use dragoon_ir::hash::Map;
 use dragoon_ir::ir::*;
-use dragoon_ir::{Builder, Function, Guest, Jumps, Shape};
-use std::collections::{BTreeMap, BTreeSet};
+use dragoon_ir::{Builder, Function, Guest, Next, Outline, Place, Shape};
+use std::cell::RefCell;
 
 /// An instruction word's fields.
 #[derive(Clone, Copy)]
@@ -47,6 +48,8 @@ impl Word {
             },
             2 => Flow::Jump { to: far, link: false },
             3 => Flow::Jump { to: far, link: true },
+            // The usual way to write a jump that is relative.
+            4 | 20 if self.rs() == self.rt() => Flow::Jump { to: near, link: false },
             4 => branch(Test::Eq, false, false),
             5 => branch(Test::Ne, false, false),
             6 => branch(Test::Lez, false, false),
@@ -79,15 +82,25 @@ impl Word {
             47 | 49 | 53 | 57 | 61 => true,
             17 => match self.rs() {
                 0 | 1 | 4 | 5 => true,
-                2 => self.rd() == 31,
+                2 | 6 => self.rd() == 31,
                 // Odd registers are the upper halves of even ones, so arithmetic on them makes no sense.
                 fmt @ 16..=21 if (self.rt() | self.rd() | self.sa() as u16) & 1 == 0 => matches!(
                     (fmt, self.funct()),
-                    (16 | 17, 0..=15 | 48..=63) | (16, 33) | (17, 32) | (20 | 21, 32 | 33)
+                    (16 | 17, 0..=15 | 36 | 37 | 48..=63) | (16, 33) | (17, 32) | (20 | 21, 32 | 33)
                 ),
                 _ => false,
             },
             _ => false,
+        }
+    }
+
+    /// The general-purpose register it writes, for one that is [`Self::known`] and not a branch. 0 if there is none.
+    fn writes(self) -> u16 {
+        match self.op() {
+            0 => self.rd(),
+            8..=15 | 24..=27 | 32..=39 | 55 => self.rt(),
+            17 if self.rs() < 3 => self.rt(),
+            _ => 0,
         }
     }
 
@@ -97,6 +110,8 @@ impl Word {
             0 => matches!(self.funct(), 32 | 34 | 44 | 46),
             47 => false,
             8 | 24 | 32.. => true,
+            // ctc1, cvt.w, cvt.l
+            17 => self.rs() == 6 || matches!((self.rs(), self.funct()), (16 | 17, 36 | 37)),
             _ => false,
         }
     }
@@ -121,88 +136,90 @@ enum Flow {
     Register { link: Option<u16> },
 }
 
-/// Decodes the code at `pc`. `fetch` gives the instruction at an address, or nothing if it must not be compiled.
-pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, pc: u64, shape: Shape) -> Function {
-    // Find the instructions, and those that need a block. A branch and its delay slot count as one.
-    let (mut inside, mut heads, mut todo) = (BTreeSet::new(), BTreeSet::new(), vec![pc]);
-    let word = |pc| fetch(pc).map(Word);
-    // A branch can only be compiled together with an ordinary delay slot.
+/// Decodes the code at `pc`. `fetch` gives the instruction at an address, or nothing if it must not be compiled. `floats`
+/// says whether [`FLOATS`] holds. If not, the emulator runs the floating-point instructions.
+pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, floats: bool, pc: u64, shape: Shape) -> Function {
+    let words = RefCell::new(Map::default());
+    let word = |pc| {
+        *words.borrow_mut().entry(pc).or_insert_with(|| {
+            let w = Word(fetch(pc)?);
+            // Any instruction that is not known will do.
+            Some(if w.floats() && !floats { Word(16 << 26) } else { w })
+        })
+    };
+    // A branch can only be compiled together with an ordinary delay slot. The two count as one instruction.
     let slot = |pc: u64| word(pc.wrapping_add(4)).filter(|s| matches!(s.flow(0), Flow::Next) && s.known());
-    while let Some(at) = todo.pop() {
-        if inside.len() >= shape.size || inside.contains(&at) {
-            continue;
-        }
-        inside.insert(at);
-        let Some(w) = word(at) else { continue };
-        let mut to = |to| {
-            heads.insert(to);
-            if shape.follow {
-                todo.push(to);
+    let next = |pc: u64| {
+        let w = word(pc)?;
+        let after = pc.wrapping_add(8);
+        let none = Next { slot: Some(pc.wrapping_add(4)), ..Next::default() };
+        Some(match (w.flow(pc), slot(pc)) {
+            (Flow::Next, _) if w.known() => {
+                Next { plain: none.slot, slot: None, relinks: w.writes() == 31, ..Next::default() }
             }
-        };
-        match w.flow(at) {
-            Flow::Next if w.known() => todo.push(at.wrapping_add(4)),
-            Flow::Branch { to: target, .. } if slot(at).is_some() => {
-                to(at.wrapping_add(8));
-                to(target);
+            (Flow::Next, _) | (_, None) => Next::default(),
+            (flow, Some(slot)) => {
+                let none = Next { relinks: slot.writes() == 31, ..none };
+                match flow {
+                    Flow::Branch { to, link, .. } => {
+                        Next { jumps: [Some(after), Some(to)], relinks: link || none.relinks, ..none }
+                    }
+                    Flow::Jump { to, link: false } => Next { jumps: [Some(to), None], ..none },
+                    Flow::Jump { to, link: true } => Next { call: Some((to, after)), ..none },
+                    Flow::Register { link: None } => Next { returns: w.rs() == 31, ..none },
+                    _ => none,
+                }
             }
-            Flow::Jump { to: target, link: false } if slot(at).is_some() => to(target),
-            _ => {}
-        }
-    }
+        })
+    };
+    let out = Outline::new(shape, pc, &next);
 
     let mut b = Builder::new(g, pc);
-    let floats = |at: &u64| word(*at).is_some_and(Word::floats) || slot(*at).is_some_and(Word::floats);
-    if inside.iter().any(floats) {
-        b.at(pc);
-        let status = b.read(Reg(STATUS));
-        let mode = b.bin_imm(Bin::And, status, CU1 | FR);
-        let usual = b.iconst(Type::I32, CU1);
-        let ok = b.cmp(Cmp::Eq, mode, usual);
-        b.guard(ok);
+    let floats = |at: u64| word(at).is_some_and(Word::floats);
+    if out.instructions().any(|at| floats(at.pc) || next(at.pc).is_some_and(|n| n.slot.is_some_and(floats))) {
+        b.assume(Type::I32, FLOATS, 1);
     }
-    let blocks: BTreeMap<u64, Block> = heads.iter().filter(|h| inside.contains(h)).map(|&h| (h, b.block())).collect();
-    let mut first = vec![(pc, Block(0))];
-    if let Some(&again) = blocks.get(&pc) {
+    let mut blocks = Map::default();
+    for &start in out.starts() {
+        // The first block of all cannot be a target.
+        if start != out.starts()[0] || out.again() {
+            blocks.insert(start, b.block());
+        }
+    }
+    if let Some(&again) = blocks.get(&out.starts()[0]) {
         b.jump(again);
-        first.clear();
     }
-    let back = inside.iter().filter_map(|&at| match word(at)?.flow(at) {
-        // The delay slot belongs to the loop.
-        Flow::Branch { to, link: false, .. } | Flow::Jump { to, link: false } if to <= at => Some((to, at + 4)),
-        _ => None,
-    });
-    let jumps = Jumps::new(shape.live, back);
-    let mut l = Lift { b, blocks, jumps, flag: None };
-    for (head, block) in first.into_iter().chain(l.blocks.clone()) {
-        if block != Block(0) {
+    let mut l = Lift { b, blocks, flag: None, later: Map::default(), at: out.starts()[0], out: &out };
+    for &start in out.starts() {
+        if let Some(&block) = l.blocks.get(&start) {
             l.b.switch(block);
         }
-        let mut at = head;
-        l.flag = None;
+        l.at = start;
+        l.flag = l.later.remove(&start);
         loop {
-            l.b.at(at);
-            let Some(w) = word(at).filter(|_| inside.contains(&at)) else {
+            let pc = l.at.pc;
+            l.b.at(pc);
+            let Some(w) = word(pc).filter(|_| out.contains(l.at)) else {
                 l.b.leave(Leave::Jump);
                 break;
             };
-            match (w.flow(at), slot(at)) {
+            match (w.flow(pc), slot(pc)) {
                 (Flow::Next, _) if w.known() => {
                     l.plain(w);
                     l.b.cycles(1);
-                    let last = at;
-                    at = at.wrapping_add(4);
-                    if l.blocks.contains_key(&at) {
-                        l.go(last, at, Leave::Jump);
+                    let to = Place { pc: pc.wrapping_add(4), ..l.at };
+                    if l.blocks.contains_key(&to) {
+                        l.go(to, Leave::Jump);
                         break;
                     }
+                    l.at = to;
                 }
                 (Flow::Next, _) | (_, None) => {
                     l.b.leave(Leave::Stop(INTERPRET));
                     break;
                 }
                 (flow, Some(slot)) => {
-                    l.branch(at, w, flow, slot);
+                    l.branch(w, flow, slot);
                     break;
                 }
             }
@@ -213,17 +230,22 @@ pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, pc: u64, shape: Shape
 
 struct Lift<'g> {
     b: Builder<'g>,
-    blocks: BTreeMap<u64, Block>,
-    jumps: Jumps,
+    out: &'g Outline,
+    blocks: Map<Place, Block>,
+    /// The instruction being decoded.
+    at: Place,
     /// The floating-point condition, if this block set it.
     flag: Option<Value>,
+    /// The same for blocks that only one edge goes to.
+    later: Map<Place, Value>,
 }
 
-/// Bits of Status: the floating-point unit may be used, and it has 32 registers of 64 bits.
-const CU1: u64 = 1 << 29;
-const FR: u64 = 1 << 26;
 /// The bit of FCR31 that comparisons set.
 const FLAG: u32 = 23;
+/// The bits of FCR31 that raise an exception if they are written together with others.
+const CAUSES: u64 = 0x3f000;
+/// The bits of FCR31 that can be written.
+const WRITABLE: u64 = 0x183_ffff;
 
 impl Lift<'_> {
     fn get(&mut self, r: u16) -> Value {
@@ -247,30 +269,36 @@ impl Lift<'_> {
         self.set(r, v);
     }
 
-    /// Continues at `to`, in the region or not, after the instruction at `from`.
-    fn go(&mut self, from: u64, to: u64, how: Leave) {
-        self.b.at(to);
+    /// Continues at `to`, in the region or not, after the instruction decoded now.
+    fn go(&mut self, to: Place, how: Leave) {
+        self.b.at(to.pc);
         match self.blocks.get(&to) {
-            Some(&block) => self.jumps.go(&mut self.b, from, to, block),
+            Some(&block) => {
+                if let (Some(flag), true) = (self.flag, self.out.single(to)) {
+                    self.later.insert(to, flag);
+                }
+                self.out.go(&mut self.b, self.at, to, block)
+            }
             None => self.b.leave(how),
         }
     }
 
     /// As [`Self::go`] after a branch. The guest polls after every branch, taken or not.
-    fn go_polled(&mut self, from: u64, to: u64, how: Leave) {
-        self.b.at(to);
+    fn go_polled(&mut self, to: Place, how: Leave) {
+        self.b.at(to.pc);
         self.b.poll();
-        self.go(from, to, how);
+        self.go(to, how);
     }
 
-    fn slot(&mut self, pc: u64, slot: Word, next: Pc) {
-        self.b.at_delayed(pc.wrapping_add(4), next);
+    fn slot(&mut self, slot: Word, next: Pc) {
+        self.b.at_delayed(self.at.pc.wrapping_add(4), next);
         self.plain(slot);
         self.b.cycles(1);
     }
 
-    fn branch(&mut self, pc: u64, w: Word, flow: Flow, slot: Word) {
-        let after = pc.wrapping_add(8);
+    fn branch(&mut self, w: Word, flow: Flow, slot: Word) {
+        let at = self.at;
+        let after = at.pc.wrapping_add(8);
         match flow {
             Flow::Next => unreachable!(),
             Flow::Jump { to, link } => {
@@ -279,8 +307,12 @@ impl Lift<'_> {
                     self.set(31, v);
                 }
                 self.b.cycles(1);
-                self.slot(pc, slot, Pc::Const(to));
-                self.go_polled(pc, to, if link { Leave::Call(after) } else { Leave::Jump });
+                self.slot(slot, Pc::Const(to));
+                if link {
+                    self.go_polled(self.out.callee(at, to), Leave::Call(after));
+                } else {
+                    self.go_polled(Place { pc: to, ..at }, Leave::Jump);
+                }
             }
             Flow::Register { link } => {
                 let to = self.get(w.rs());
@@ -289,13 +321,28 @@ impl Lift<'_> {
                     self.set(link, v);
                 }
                 self.b.cycles(1);
-                self.slot(pc, slot, Pc::Value(to));
-                self.b.poll_at(to);
+                self.slot(slot, Pc::Value(to));
                 let how = match link {
                     Some(_) => Leave::Call(after),
                     None if w.rs() == 31 => Leave::Return,
                     None => Leave::Jump,
                 };
+                if let (Leave::Return, Some((back, sure))) = (how, self.out.back(at)) {
+                    if sure {
+                        return self.go_polled(back, how);
+                    }
+                    let same = self.b.iconst(Type::I64, back.pc);
+                    let same = self.b.cmp(Cmp::Eq, to, same);
+                    let (yes, no) = (self.b.block(), self.b.block());
+                    self.out.split(&mut self.b, [yes, no]);
+                    self.b.branch(same, yes, no);
+                    self.b.switch(yes);
+                    let flag = self.flag;
+                    self.go_polled(back, how);
+                    self.b.switch(no);
+                    self.flag = flag;
+                }
+                self.b.poll_at(to);
                 self.b.leave_to(how, to);
             }
             Flow::Branch { cond, to, likely, link } => {
@@ -331,16 +378,19 @@ impl Lift<'_> {
                 // A slot that cannot leave runs before the branch. Otherwise each side needs its own.
                 let shared = !likely && !slot.exits();
                 if shared {
-                    self.slot(pc, slot, Pc::Const(after));
+                    self.slot(slot, Pc::Const(after));
                 }
                 let (yes, no) = (self.b.block(), self.b.block());
+                self.out.split(&mut self.b, [yes, no]);
                 self.b.branch(cond, yes, no);
+                let flag = self.flag;
                 for (block, next, runs) in [(yes, to, true), (no, after, !likely)] {
                     self.b.switch(block);
+                    self.flag = flag;
                     if runs && !shared {
-                        self.slot(pc, slot, Pc::Const(next));
+                        self.slot(slot, Pc::Const(next));
                     }
-                    self.go_polled(pc, next, Leave::Jump);
+                    self.go_polled(Place { pc: next, ..at }, Leave::Jump);
                 }
             }
         }
@@ -378,7 +428,7 @@ impl Lift<'_> {
     fn cop1(&mut self, w: Word) {
         let (rt, ft, fs, fd) = (w.rt(), w.rt(), w.rd(), w.sa() as u16);
         let wide = match w.rs() {
-            // mfc1, dmfc1, cfc1, mtc1, dmtc1
+            // mfc1, dmfc1, cfc1, mtc1, dmtc1, ctc1
             0 => {
                 let v = self.single(fs);
                 return self.set32(rt, v);
@@ -398,6 +448,15 @@ impl Lift<'_> {
             5 => {
                 let v = self.get(rt);
                 return self.set_double(fs, v);
+            }
+            6 => {
+                let v = self.get32(rt);
+                // The emulator does those that may raise an exception.
+                let causes = self.b.bin_imm(Bin::And, v, CAUSES);
+                self.leave_unless_zero(causes);
+                let v = self.b.bin_imm(Bin::And, v, WRITABLE);
+                self.flag = None;
+                return self.b.write(Reg(FCR31), v);
             }
             fmt => fmt & 1 != 0,
         };
@@ -430,11 +489,22 @@ impl Lift<'_> {
                     }
                 }
             }
-            // round, trunc, ceil, floor: to 64 bits, then to 32
-            f @ 8..=15 => {
-                let v = self.b.un([Un::FNearest, Un::FTrunc, Un::FCeil, Un::FFloor][f as usize & 3], a);
+            // round, trunc, ceil, floor, cvt: to 64 bits, then to 32
+            f @ (8..=15 | 36 | 37) => {
+                let mode = if f < 16 {
+                    f.into()
+                } else {
+                    let v = self.b.read(Reg(FCR31));
+                    let mode = self.b.bin_imm(Bin::And, v, 3);
+                    // Games set the mode just before. If that is not in sight, only the usual one is compiled.
+                    self.b.constant(mode).unwrap_or_else(|| {
+                        self.leave_unless_zero(mode);
+                        0
+                    })
+                };
+                let v = self.b.un([Un::FNearest, Un::FTrunc, Un::FCeil, Un::FFloor][mode as usize & 3], a);
                 let v = self.b.cast(Cast::FToS, Type::I64, v);
-                if f < 12 {
+                if matches!(f, 8..=11 | 37) {
                     return self.set_double(fd, v);
                 }
                 let v = self.b.cast(Cast::Trunc, Type::I32, v);
@@ -465,6 +535,13 @@ impl Lift<'_> {
             }
         };
         if wide { self.set_double(fd, v) } else { self.set_single(fd, v) }
+    }
+
+    /// Leaves so that the emulator runs this instruction, unless `v` is 0.
+    fn leave_unless_zero(&mut self, v: Value) {
+        let zero = self.b.iconst(Type::I32, 0);
+        let ok = self.b.cmp(Cmp::Eq, v, zero);
+        self.b.guard(ok);
     }
 
     fn mem(bytes: u8, signed: bool) -> Access {

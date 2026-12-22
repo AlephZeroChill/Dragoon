@@ -339,6 +339,10 @@ pub struct World {
     seen: u64,
     latch: u64,
     mode: u64,
+    /// Whether devices must leave the region instead of adding cycles or scheduling an event, as merged polls ask for.
+    leaves: bool,
+    /// Whether one did, and the instruction still has to run.
+    left: bool,
 }
 
 impl World {
@@ -369,6 +373,10 @@ impl Host for World {
             self.fault(m, 1);
             return Slow::Leave;
         }
+        if self.leaves {
+            self.left = true;
+            return Slow::Leave;
+        }
         let x = self.look(m, &[addr]) ^ self.latch;
         m.cycles += 3;
         Slow::Resume(x >> (64 - u32::from(acc.bytes) * 8))
@@ -377,6 +385,10 @@ impl Host for World {
     fn store(&mut self, m: &mut Machine, acc: Access, addr: u64, value: u64) -> Slow<()> {
         if acc.space == RAM && (!addr.is_multiple_of(acc.bytes.into()) || !(is_ram(addr) || addr >> 28 == DEVICE)) {
             self.fault(m, 2);
+            return Slow::Leave;
+        }
+        if self.leaves && acc.space != WIN && !(acc.space == RAM && is_ram(addr)) {
+            self.left = true;
             return Slow::Leave;
         }
         self.look(m, &[addr, value]);
@@ -600,6 +612,8 @@ pub struct Seen {
     pub left: usize,
     pub loops: usize,
     pub params: usize,
+    /// Regions with merged polls.
+    pub ahead: usize,
     /// Accesses that need no check any more, and merged checks that failed.
     pub known: usize,
     pub check: usize,
@@ -819,6 +833,9 @@ impl<'a> Emu<'a> {
                 if !key.2 && dragoon_ir::checks::merge(g, &mut f) {
                     seen.known += f.insts.iter().filter(|i| is_known(i.op)).count();
                 }
+                if !key.2 && dragoon_ir::polls::merge(&mut f, 0.0) {
+                    seen.ahead += 1;
+                }
                 if let Err(e) = verify(g, &f) {
                     panic!("{e}\n{}", f.display(g));
                 }
@@ -828,7 +845,10 @@ impl<'a> Emu<'a> {
                 seen.loops += f.blocks.iter().enumerate().filter(back).count();
                 f
             });
-            match engine(key, f, &mut self.m, &mut self.world) {
+            self.world.leaves = !key.2;
+            let exit = engine(key, f, &mut self.m, &mut self.world);
+            self.world.leaves = false;
+            match exit {
                 Exit::Deadline => {
                     seen.deadline += 1;
                     return;
@@ -841,7 +861,8 @@ impl<'a> Emu<'a> {
                 }
                 Exit::Slow => {
                     seen.slow += 1;
-                    if self.due() {
+                    let due = if std::mem::take(&mut self.world.left) { self.step() } else { self.due() };
+                    if due {
                         return;
                     }
                 }

@@ -15,7 +15,7 @@ mod exits;
 mod lower;
 
 use dragoon_ir::Function;
-use dragoon_runtime::{Backend, Cost, Entry, Memory, Region, Setup};
+use dragoon_runtime::{Backend, Cost, Entry, Jump, Memory, Region, Setup};
 use exits::Tables;
 use regalloc2::{Algorithm, MachineEnv, PReg, PRegSet, RegClass, RegallocOptions};
 use std::sync::Arc;
@@ -104,7 +104,7 @@ impl Backend for Compiler {
             Err(e) => panic!("{e}\n{}\n{:?}", f.display(&self.setup.guest), self.code),
         };
         let registers = lowered.elapsed();
-        let emit::Emitted { mut asm, cold, map, constants, pointer, stub, extra } =
+        let emit::Emitted { mut asm, cold, map, constants, pointer, stub, extra, jumps } =
             emit::emit(&self.setup, f, &self.code, places);
 
         let code = memory.next();
@@ -120,6 +120,9 @@ impl Backend for Compiler {
             bytes: asm.code.len(),
             tables: tables.size(),
         };
-        Region { address: code, assumptions: f.assumptions.clone(), cost, tables }
+        let jump =
+            |&(pc, at, exit): &(u64, usize, usize)| Jump { pc, at: code + at, exit: code + exit, set: exits::set_jump };
+        let jumps = jumps.iter().map(jump).collect();
+        Region { address: code, assumptions: f.assumptions.clone(), cost, jumps, tables }
     }
 }

@@ -4,10 +4,10 @@
 #![allow(dead_code)]
 
 use dragoon_ir::guest::{Base, ByteMap, Guest};
-use dragoon_ir::ir::{Access, Leave};
-use dragoon_mips::{INTERPRET, Offsets, RDRAM_SIZE, guest, lift};
+use dragoon_ir::ir::{Access, Leave, Op};
+use dragoon_mips::{FLOATS, FPR, INTERPRET, Offsets, RDRAM_SIZE, floats, guest, lift};
 use dragoon_runtime::*;
-use dragoon_testing::{Mode, Totals};
+use dragoon_testing::{Linking, Mode, Totals};
 use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::LazyLock;
@@ -34,18 +34,23 @@ pub struct State {
     links: *const Link,
     /// Changes with every fault and every instruction the decoder does not know.
     pub odd: u64,
-    pub dirty: [u8; 2048],
-    pub protect: [u8; 2048],
+    /// Whether the regions that run now have merged polls.
+    merged: bool,
+    pub dirty: [u8; LINES],
+    pub protect: [u8; LINES],
 }
 
-const LINKS: Hashed = Hashed { table: offset_of!(State, links) as i32, bits: 14, shift: 2 };
+/// Memory is marked as written and protected in lines of this size, as a power of two. The same size for both is best, as a
+/// store then looks only one place up.
+pub const LINE: u8 = 10;
+const LINES: usize = RDRAM_SIZE as usize >> LINE;
+const LINKS: Hashed = Hashed { table: offset_of!(State, links) as i32, bits: 16, shift: 2 };
 const OFFSETS: Offsets = Offsets {
     regs: offset_of!(State, regs) as u32,
     fpr: offset_of!(State, fpr) as u32,
     fcr31: offset_of!(State, fcr31) as u32,
-    status: offset_of!(State, cop0) as u32 + STATUS as u32 * 8,
-    dirty: offset_of!(State, dirty) as u32,
-    protect: offset_of!(State, protect) as u32,
+    dirty: ByteMap { base: Base::State, offset: offset_of!(State, dirty) as i32, shift: LINE },
+    protect: ByteMap { base: Base::State, offset: offset_of!(State, protect) as i32, shift: LINE },
 };
 const EMPTY: Link = Link { pc: 1, code: 0 };
 
@@ -57,6 +62,7 @@ static LAYOUT: LazyLock<Layout> = LazyLock::new(|| Layout {
     bases: vec![offset_of!(State, ram) as i32],
     stop: None,
     links: Some(Links::Hashed(LINKS)),
+    patch: false,
 });
 
 impl State {
@@ -64,6 +70,11 @@ impl State {
     fn translate(addr: u64, bytes: u64) -> Option<u64> {
         let at = addr.wrapping_sub(if addr >= KSEG1 { KSEG1 } else { KSEG0 });
         (addr.is_multiple_of(bytes) && at < RDRAM_SIZE).then_some(at)
+    }
+
+    /// Whether a store there brings the deadline nearer.
+    fn schedules(addr: u64) -> bool {
+        addr >= KSEG1 && addr & 0xf8 == 0xf8
     }
 
     fn byte(&self, at: u64) -> *mut u8 {
@@ -81,9 +92,9 @@ impl State {
         for i in 0..bytes {
             unsafe { *self.byte(at + i) = (value >> (8 * (bytes - 1 - i))) as u8 };
         }
-        self.dirty[at as usize >> 12] = 1;
+        self.dirty[at as usize >> LINE] = 1;
         // Stands in for a device register: an event becomes due soon.
-        if addr >= KSEG1 && at & 0xf8 == 0xf8 {
+        if Self::schedules(addr) {
             self.deadline = self.deadline.min(self.cycles + 8);
         }
         Some(())
@@ -478,6 +489,10 @@ unsafe extern "C" fn slow_load(state: *mut u8, exit: *const Exit, addr: u64) -> 
 
 unsafe extern "C" fn slow_store(state: *mut u8, exit: *const Exit, addr: u64, value: u64) -> u64 {
     unsafe { (*exit).apply(state, &LAYOUT) };
+    // A device that schedules an event must leave a region with merged polls.
+    if unsafe { (*state.cast::<State>()).merged } && State::schedules(addr) {
+        return 1;
+    }
     if unsafe { (*state.cast::<State>()).store(addr, bytes(exit), value) }.is_none() {
         return 1;
     }
@@ -499,18 +514,32 @@ pub struct Jit {
     compiler: Box<dyn Backend>,
     memory: Memory,
     entry: Entry,
-    /// By pc, and whether they had to do without merged checks.
-    regions: HashMap<(u64, bool), Box<Region>>,
-    /// Recently used regions, and the same for compiled code, which only gets them if it may link.
-    recent: Vec<(u64, *const Region)>,
-    links: Vec<Link>,
+    /// By pc, whether they had to do without merged checks, and whether they may use the floating-point unit.
+    regions: HashMap<(u64, bool, bool), Box<Region>>,
+    /// Regions only go to others for the same mode of the floating-point unit, so there is one of these for each.
+    known: [Known; 2],
     /// The code that may be compiled.
     code: std::ops::Range<u64>,
-    /// Pages with compiled code. They are protected, as in an emulator that has to notice when code changes.
-    pages: Vec<usize>,
+    /// Lines with compiled code. They are protected, as in an emulator that has to notice when code changes.
+    lines: Vec<usize>,
     /// Whether compiled code marks pages in a table behind RDRAM. The marks then move to the state's after each run.
     near: bool,
     pub totals: Totals,
+}
+
+/// How to find regions.
+struct Known {
+    /// Those used recently, and the same for compiled code, which only gets them if it may link.
+    recent: Vec<(u64, *const Region)>,
+    links: Vec<Link>,
+    linker: Linker,
+}
+
+impl Known {
+    fn new() -> Self {
+        let recent = vec![(1, std::ptr::null()); 1 << LINKS.bits];
+        Self { recent, links: vec![EMPTY; 1 << LINKS.bits], linker: Linker::default() }
+    }
 }
 
 impl Jit {
@@ -518,9 +547,13 @@ impl Jit {
         let handlers = Handlers { load: slow_load, store: slow_store, helpers: vec![] };
         let mut guest = guest(OFFSETS);
         if near {
-            guest.spaces[0].dirty = Some(ByteMap { base: Base::Memory, offset: RDRAM_SIZE as i32, shift: 12 });
+            guest.spaces[0].dirty = Some(ByteMap { base: Base::Memory, offset: RDRAM_SIZE as i32, shift: LINE });
         }
-        let setup = Setup { guest: guest.clone(), layout: LAYOUT.clone(), handlers };
+        let setup = Setup {
+            guest: guest.clone(),
+            layout: Layout { patch: mode.link == Linking::Patch, ..LAYOUT.clone() },
+            handlers,
+        };
         let (mut compiler, mut memory) = (mode.how.compiler(setup), Memory::new(16 << 20));
         Self {
             guest,
@@ -529,10 +562,9 @@ impl Jit {
             compiler,
             memory,
             regions: HashMap::new(),
-            recent: vec![(1, std::ptr::null()); 1 << LINKS.bits],
-            links: vec![EMPTY; 1 << LINKS.bits],
+            known: [Known::new(), Known::new()],
             code,
-            pages: vec![],
+            lines: vec![],
             near,
             totals: Totals::default(),
         }
@@ -544,57 +576,84 @@ impl Jit {
     }
 
     #[cold]
-    fn compile(&mut self, s: &mut State, pc: u64, careful: bool) -> *const Region {
-        if !self.regions.contains_key(&(pc, careful)) {
+    fn compile(&mut self, s: &mut State, pc: u64, careful: bool, floats: bool) -> *const Region {
+        let known = &mut self.known[usize::from(floats)];
+        if !self.regions.contains_key(&(pc, careful, floats)) {
             let start = std::time::Instant::now();
             let code = self.code.clone();
-            let pages = std::cell::RefCell::new(&mut self.pages);
+            let lines = std::cell::RefCell::new(&mut self.lines);
             let fetch = |pc: u64| {
                 let word = if code.contains(&pc) { s.load(pc, 4)? as u32 } else { return None };
-                let (page, mut pages) = ((pc & (RDRAM_SIZE - 1)) as usize >> 12, pages.borrow_mut());
-                if !pages.contains(&page) {
-                    pages.push(page);
+                let (line, mut lines) = ((pc & (RDRAM_SIZE - 1)) as usize >> LINE, lines.borrow_mut());
+                if lines.last() != Some(&line) && !lines.contains(&line) {
+                    lines.push(line);
                 }
                 Some(word)
             };
-            let mut f = lift(&self.guest, &fetch, pc, self.mode.shape);
-            self.pages.iter().for_each(|&p| s.protect[p] = 1);
+            let mut f = lift(&self.guest, &fetch, floats, pc, self.mode.shape);
+            self.lines.iter().for_each(|&l| s.protect[l] = 1);
             if self.mode.merge && !careful {
                 dragoon_ir::checks::merge(&self.guest, &mut f);
+                if let Some(least) = self.mode.polls {
+                    dragoon_ir::polls::merge(&mut f, least);
+                }
             }
             let lift = start.elapsed();
             let r = self.compiler.compile(&f, &mut self.memory);
             self.totals.region(&f, lift, r.cost);
-            self.regions.insert((pc, careful), Box::new(r));
+            dragoon_testing::dump(&self.guest, &f, &r);
+            assert!(r.assumptions.iter().all(|a| (a.key, a.value) == (FLOATS, floats.into())));
+            let written = f.maps.iter().flatten().map(|w| w.0);
+            let read = f.insts.iter().filter_map(|i| if let Op::Get(r) = i.op { Some(r) } else { None });
+            assert!(!r.assumptions.is_empty() || written.chain(read).all(|r| r.0 < FPR));
+            unsafe { known.linker.add(&r) };
+            if self.mode.link != Linking::Never && !careful {
+                unsafe { known.linker.link(pc, Some(&r)) };
+            }
+            self.regions.insert((pc, careful, floats), Box::new(r));
         }
-        let r = &raw const *self.regions[&(pc, careful)];
+        let r = &raw const *self.regions[&(pc, careful, floats)];
         if careful {
             return r;
         }
-        self.recent[LINKS.index(pc)] = (pc, r);
-        if self.mode.linked {
-            self.links[LINKS.index(pc)] = Link { pc, code: self.regions[&(pc, careful)].address };
+        known.recent[LINKS.index(pc)] = (pc, r);
+        if self.mode.link != Linking::Never {
+            known.links[LINKS.index(pc)] = Link { pc, code: unsafe { (*r).address } };
         }
         r
     }
 
     /// Runs until the deadline passes or the pc is [`HALT`].
     pub fn run(&mut self, s: &mut State) {
+        self.protect(s);
+        self.go(s);
+    }
+
+    /// Protects the compiled code, which the state may not know about. Do this before [`Self::go`].
+    pub fn protect(&self, s: &mut State) {
+        self.lines.iter().for_each(|&l| s.protect[l] = 1);
+    }
+
+    /// The rest of [`Self::run`].
+    pub fn go(&mut self, s: &mut State) {
         self.execute(s);
         if self.near {
-            let marks = unsafe { &mut *s.ram.add(RDRAM_SIZE as usize).cast::<[u8; 2048]>() };
-            s.dirty.iter_mut().zip(std::mem::replace(marks, [0; 2048])).for_each(|(a, b)| *a |= b);
+            let marks = unsafe { &mut *s.ram.add(RDRAM_SIZE as usize).cast::<[u8; LINES]>() };
+            s.dirty.iter_mut().zip(std::mem::replace(marks, [0; LINES])).for_each(|(a, b)| *a |= b);
         }
     }
 
     fn execute(&mut self, s: &mut State) {
-        s.links = self.links.as_ptr();
-        self.pages.iter().for_each(|&p| s.protect[p] = 1);
         let mut careful = false;
+        s.merged = self.mode.polls.is_some();
         while s.pc != HALT {
+            // Only the interpreter changes the mode.
+            let floats = floats(s.cop0[STATUS] as u32);
+            let known = &self.known[usize::from(floats)];
+            s.links = known.links.as_ptr();
             if s.next == NO_NEXT && self.code.contains(&s.pc) {
-                let (pc, r) = self.recent[LINKS.index(s.pc)];
-                let r = if pc == s.pc && !careful { r } else { self.compile(s, s.pc, careful) };
+                let (pc, r) = known.recent[LINKS.index(s.pc)];
+                let r = if pc == s.pc && !careful { r } else { self.compile(s, s.pc, careful, floats) };
                 self.totals.entered += 1;
                 match unsafe { self.entry.run(&*r, (&raw mut *s).cast(), &LAYOUT) } {
                     Why::Deadline => return,
@@ -630,7 +689,7 @@ pub struct Emu {
 
 impl Emu {
     pub fn new() -> Self {
-        let mut ram = vec![0u64; (RDRAM_SIZE as usize + 2048) / 8];
+        let mut ram = vec![0u64; (RDRAM_SIZE as usize + LINES) / 8];
         let s = State {
             regs: [0; 34],
             fpr: [0; 32],
@@ -643,8 +702,9 @@ impl Emu {
             ram: ram.as_mut_ptr().cast(),
             links: std::ptr::null(),
             odd: 0,
-            dirty: [0; 2048],
-            protect: [0; 2048],
+            merged: false,
+            dirty: [0; LINES],
+            protect: [0; LINES],
         };
         Self { s: Box::new(s), code: KSEG0..KSEG0 + RDRAM_SIZE, ram }
     }
@@ -659,6 +719,11 @@ impl Emu {
         for (i, &b) in bytes.iter().enumerate() {
             unsafe { *self.s.byte(at + i as u64) = b };
         }
+    }
+
+    /// The bytes at a physical address.
+    pub fn bytes(&self, at: std::ops::Range<u64>) -> Vec<u8> {
+        at.map(|a| (self.ram[a as usize / 8] >> ((a ^ 3) % 8 * 8)) as u8).collect()
     }
 
     /// Fills RDRAM from its start, as host words.
@@ -679,22 +744,23 @@ impl Emu {
         let rest = |s: &State| (s.pc, s.next, s.cycles, s.deadline, s.odd, s.fcr31);
         assert!(rest(a) == rest(b), "{what}: {:x?} and {:x?}", rest(a), rest(b));
         // Merged checks may mark a little more.
-        assert!(a.dirty.iter().zip(&b.dirty).all(|(a, b)| a >= b), "{what}: a store did not mark its page");
+        assert!(a.dirty.iter().zip(&b.dirty).all(|(a, b)| a >= b), "{what}: a store did not mark its line");
         assert!(self.ram == other.ram, "{what}: memory differs");
     }
 
     /// Becomes the same as `other`.
     pub fn copy(&mut self, other: &Self) {
-        self.restore(other, 0..2048);
+        self.restore(other, 0..LINES);
     }
 
-    /// Copies the pages `other` wrote, and the state.
-    pub fn restore(&mut self, other: &Self, pages: std::ops::Range<usize>) {
+    /// Copies the lines `other` wrote, and the state.
+    pub fn restore(&mut self, other: &Self, lines: std::ops::Range<usize>) {
         let ram = self.s.ram;
         let (dirty, was) = (self.s.dirty, other.s.dirty);
         *self.s = State { ram, ..unsafe { std::ptr::read(&raw const *other.s) } };
-        for p in (0..2048).filter(|p| dirty[*p] != 0 || was[*p] != 0 || pages.contains(p)) {
-            self.ram[p * 512..][..512].copy_from_slice(&other.ram[p * 512..][..512]);
+        for p in (0..LINES).filter(|p| dirty[*p] != 0 || was[*p] != 0 || lines.contains(p)) {
+            let words = p << (LINE - 3)..(p + 1) << (LINE - 3);
+            self.ram[words.clone()].copy_from_slice(&other.ram[words]);
         }
     }
 }

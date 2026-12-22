@@ -42,6 +42,7 @@ static LAYOUT: LazyLock<Layout> = LazyLock::new(|| Layout {
     bases: (0..3).map(|i| std::mem::offset_of!(State, bases) as i32 + i * 8).collect(),
     stop: Some(std::mem::offset_of!(State, stop) as i32),
     links: None,
+    patch: false,
 });
 
 /// Guest byte order to host words and back.
@@ -147,9 +148,10 @@ struct Runner {
 }
 
 impl Runner {
-    fn new(backend: impl FnOnce(Setup) -> Box<dyn Backend>, links: Option<Links>) -> Self {
+    fn new(backend: impl FnOnce(Setup) -> Box<dyn Backend>, links: Option<Links>, patch: bool) -> Self {
         let handlers = Handlers { load, store, helpers: vec![mix] };
-        let mut compiler = backend(Setup { guest: guest(), layout: Layout { links, ..LAYOUT.clone() }, handlers });
+        let mut compiler =
+            backend(Setup { guest: guest(), layout: Layout { links, patch, ..LAYOUT.clone() }, handlers });
         let mut spaces = [vec![0u64; 512 + 8], vec![0u64; 32], vec![0u64; 0x1100 / 8]];
         let mut out = Box::new(Outside { world: World::default() });
         let mut state = Box::new(State {
@@ -201,7 +203,7 @@ impl Runner {
 /// Runs the programs of these seeds.
 pub fn programs(backend: impl FnOnce(Setup) -> Box<dyn Backend>, seeds: std::ops::Range<u64>) {
     let g = guest();
-    let mut runner = Runner::new(backend, None);
+    let mut runner = Runner::new(backend, None, false);
     let mut seen = Seen::default();
     for seed in seeds.clone() {
         let mut rng = Rng(seed);
@@ -233,14 +235,16 @@ pub fn programs(backend: impl FnOnce(Setup) -> Box<dyn Backend>, seeds: std::ops
         }
     }
     println!("{seen:?}");
-    for n in [seen.deadline, seen.guard, seen.slow, seen.left, seen.loops, seen.params, seen.known, seen.check] {
+    for n in
+        [seen.deadline, seen.guard, seen.slow, seen.left, seen.loops, seen.params, seen.known, seen.ahead, seen.check]
+    {
         assert!(n > 100, "{seen:?}");
     }
 }
 
 /// Leaves regions for pcs that have a link and for others: beyond the table, misaligned, with an empty entry, or with
-/// another pc's.
-pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>) {
+/// another pc's. With `patch`, also through jumps that are linked before or after there is a region, and unlinked.
+pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>, patch: bool) {
     const MADE: Leave = Leave::Stop(9);
     let g = guest();
     // The table is in the first space's memory, or in the second one, whose pointer then serves for it.
@@ -249,7 +253,7 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>) {
     let hashed = Links::Hashed(Hashed { table, bits: 4, shift: 2 });
     let starts = [0, 0x8000_1000, 0xffff_ffff_8000_1000];
     for (start, links) in starts.into_iter().flat_map(|s| [(s, direct(s)), (s, hashed)]) {
-        let mut r = Runner::new(&mut backend, Some(links));
+        let mut r = Runner::new(&mut backend, Some(links), patch);
         let mut b = Builder::new(&g, 0x40);
         let v = b.iconst(Type::I32, 77);
         b.write(Reg(3), v);
@@ -274,6 +278,9 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>) {
                 }
             }
         }
+        let mut linker = Linker::default();
+        // The first ones are there before any jump, the others come later.
+        (0..6).filter(|&i| i != 3).for_each(|i| unsafe { linker.link(pc(i), Some(&target)) });
         let near = (0..70).map(|i| (start + i).wrapping_sub(3));
         let far = [1 << 6, 1 << 31, 1 << 32, 1 << 33, 1 << 63].map(|x| start ^ x);
         for to in near.chain(far) {
@@ -283,6 +290,7 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>) {
                 }
                 let mut b = Builder::new(&g, 0x80);
                 let v = b.read(Reg(if wide { 8 } else { 0 }));
+                b.cycles(5);
                 if computed {
                     b.leave_to(Leave::Jump, v);
                 } else {
@@ -290,13 +298,36 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>) {
                     b.leave(Leave::Jump);
                 }
                 let region = r.compile(&b.finish());
-                r.state.regs = [0; 16];
-                (r.state.regs[0], r.state.regs[8]) = (to, to);
-                let why = unsafe { r.entry.run(&region, (&raw mut *r.state).cast(), &LAYOUT) };
-                let linked = (0..16).any(|i| i != 3 && pc(i) == to);
-                let want = if linked { (Why::Left(MADE), 0x40, 77) } else { (Why::Left(Leave::Jump), to, 0) };
-                let got = (why, r.state.pc, r.state.regs[3]);
-                assert_eq!(got, want, "{links:?}, from {start:x} to {to:x}, computed {computed}, wide {wide}");
+                let place = (0..16).find(|&i| pc(i) == to);
+                assert_eq!(region.jumps.len(), usize::from(patch && !computed));
+                let mut check = |linked, when| {
+                    r.state.regs = [0; 16];
+                    (r.state.regs[0], r.state.regs[8]) = (to, to);
+                    r.state.cycles = 0;
+                    let why = unsafe { r.entry.run(&region, (&raw mut *r.state).cast(), &LAYOUT) };
+                    let want = if linked { (Why::Left(MADE), 0x40, 77) } else { (Why::Left(Leave::Jump), to, 0) };
+                    let got = (why, r.state.pc, r.state.regs[3]);
+                    assert_eq!(got, want, "{links:?}, {start:x} to {to:x}, computed {computed}, wide {wide}, {when}");
+                    assert_eq!(r.state.cycles, 5, "{when}");
+                };
+                let linked = place.is_some_and(|i| i != 3);
+                if region.jumps.is_empty() {
+                    check(linked, "by table");
+                    continue;
+                }
+                check(false, "not yet linked");
+                unsafe { linker.add(&region) };
+                check(linked && place < Some(6), "added");
+                unsafe { linker.link(to, Some(&target)) };
+                check(true, "linked");
+                unsafe { linker.link(to, None) };
+                check(false, "unlinked");
+                linker.forget(&region);
+                unsafe { linker.link(to, Some(&target)) };
+                check(false, "forgotten");
+                if !linked || place >= Some(6) {
+                    unsafe { linker.link(to, None) };
+                }
             }
         }
     }
@@ -306,7 +337,7 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>) {
 /// constants, against the evaluator.
 pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
     let g = guest();
-    let mut r = Runner::new(backend, None);
+    let mut r = Runner::new(backend, None, false);
     let (narrow, wide) = AWKWARD;
     let pairs = || (0..26).flat_map(|i| (0..26).map(move |j| (i, j)));
     let ty = |wide: bool| if wide { Type::I64 } else { Type::I32 };
@@ -373,6 +404,20 @@ pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
             all(&mut b, x, &mut 0);
             b.leave(Leave::Jump);
             compare(&finish(b), &mut (0..26).map(|i| [narrow[i].into(), 0, wide[i], 0]));
+        }
+        // A poll asks about the counter, whatever other instructions did since it changed.
+        for op in BINS {
+            let mut b = Builder::new(&g, 0);
+            let x = [0, 1].map(|i| operand(&mut b, w, i));
+            b.cycles(3);
+            b.poll();
+            let v = b.bin(op, x[0], x[1]);
+            put(&mut b, &mut 0, v);
+            let v = b.bin(op, x[1], x[0]);
+            b.write(Reg(if w { 9 } else { 1 }), v);
+            b.poll();
+            b.leave(Leave::Jump);
+            compare(&finish(b), &mut every());
         }
         // Conditions that decide something: a branch either way round, a guard, and all with the opposite too.
         for (op, not, again) in CMPS.into_iter().flat_map(|op| (0..4).map(move |k| (op, k & 1 != 0, k & 2 != 0))) {

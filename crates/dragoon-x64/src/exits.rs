@@ -13,6 +13,7 @@ use dragoon_ir::ir::{Access, Leave};
 use dragoon_runtime::{Entry, Exit, Memory, NO_NEXT, Setup, Why};
 use std::mem::{MaybeUninit, offset_of};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::*};
 
 /// Holds the state structure's address plus [`STATE_BIAS`].
 pub(crate) const STATE: u8 = RBP;
@@ -99,6 +100,8 @@ pub(crate) struct Cold {
     /// [`Place::NONE`] if the guest simply continues after the pc.
     pub next: Place,
     pub cycles: u32,
+    /// Whether the region has given its extra stack space back already.
+    pub done: bool,
     /// Where to continue, from the start of the region.
     pub resume: u32,
 }
@@ -187,7 +190,7 @@ unsafe extern "C" fn slow(frame: *mut Frame) -> usize {
     let next = if c.next == Place::NONE { NO_NEXT } else { get(c.next) };
     // The stack as `entry` left it, where the pointer to the caller's exit is. Writing that one directly matters: a copy
     // would read several fields at once right after they were written one by one, which stalls.
-    let stack = unsafe { frame.add(1).cast::<u8>().offset(t.extra as isize) };
+    let stack = unsafe { frame.add(1).cast::<u8>().offset(if c.done { 0 } else { t.extra as isize }) };
     let exit = unsafe { &mut *stack.offset(FRAME as isize).cast::<*mut Exit>().read() };
     exit.why = why;
     exit.pc = Some(get(c.pc));
@@ -240,6 +243,19 @@ unsafe extern "C" fn slow(frame: *mut Frame) -> usize {
             0
         }
     }
+}
+
+/// Makes the jump whose distance is at `at` go to `to`. For [`Jump`](dragoon_runtime::Jump).
+///
+/// Other threads run it meanwhile. They see the old or the new distance, but nothing in between, because all of it is in
+/// one aligned group of eight bytes. Only one thread at a time may change such a group.
+pub(crate) unsafe fn set_jump(at: usize, to: usize) {
+    let distance = i32::try_from(to as i64 - (at as i64 + 4)).expect("the regions are too far apart");
+    let shift = at % 8 * 8;
+    assert!(shift <= 32, "the distance is not in one group");
+    let group = unsafe { AtomicU64::from_ptr((at - at % 8) as *mut u64) };
+    let others = group.load(Relaxed) & !(u64::from(u32::MAX) << shift);
+    group.store(others | u64::from(distance as u32) << shift, Release);
 }
 
 /// The way in, and the stub that regions leave through. Gives the entry and the stub's address.

@@ -6,8 +6,9 @@ mod r4300;
 
 use dragoon_cranelift::Tuning;
 use dragoon_ir::{Live, Shape};
+use dragoon_mips::RDRAM_SIZE;
 use dragoon_runtime::NO_NEXT;
-use dragoon_testing::{How, Mode, Rng};
+use dragoon_testing::{How, Linking, Mode, Rng};
 use r4300::*;
 
 const CODE: u64 = 0x1000;
@@ -19,7 +20,7 @@ trait Random {
 }
 
 impl Random for Rng {
-    /// Mostly the first registers, so that instructions depend on each other. 8 to 11 and 30 hold addresses, 24 and 25
+    /// Mostly the first registers, so that instructions depend on each other. 8 to 11 and 26 to 31 hold addresses, 24 and 25
     /// modes: only read.
     fn reg(&mut self) -> u32 {
         match self.below(10) {
@@ -32,7 +33,7 @@ impl Random for Rng {
     fn target(&mut self) -> u32 {
         loop {
             let r = self.reg();
-            if !matches!(r, 8..12 | 24 | 25 | 30) {
+            if !matches!(r, 8..12 | 24..) {
                 return r;
             }
         }
@@ -69,7 +70,7 @@ fn cop1(rng: &mut Rng) -> u32 {
     let op = |fmt: u32, funct: u32| 17 << 26 | fmt << 21 | ft << 16 | fs << 11 | fd << 6 | funct;
     match rng.below(16) {
         0..=4 => op(fmt, rng.pick(&[0, 1, 2, 3, 0, 1, 2, 4, 5, 6, 7])),
-        5 => op(fmt, 8 + rng.below(8) as u32),
+        5 => op(fmt, rng.pick(&[8, 9, 10, 11, 12, 13, 14, 15, 36, 36, 37])),
         6 | 7 => 17 << 26 | fmt << 21 | ft << 16 | fs << 11 | (48 + rng.below(16) as u32),
         8 => rng.pick(&[op(16, 33), op(17, 32), op(20, 32), op(20, 33), op(21, 32), op(21, 33)]),
         // Moves to and from general registers, and now and then a change of mode or a control register.
@@ -122,8 +123,38 @@ fn plain(rng: &mut Rng) -> u32 {
 
 fn program(rng: &mut Rng) -> Vec<u32> {
     let n = 8 + rng.below(40);
-    let mut code = vec![];
+    let (mut code, mut calls) = (vec![], vec![]);
     while (code.len() as u64) < n {
+        let (r, fs, ft) = (rng.target(), rng.below(5) as u32 * 2, rng.below(5) as u32 * 2);
+        let near = |to: u64, at: usize| (to.wrapping_sub(at as u64 + 1) & 0xffff) as u32;
+        let ctc1 = 17 << 26 | 6 << 21 | r << 16 | 31 << 11;
+        match rng.below(120) {
+            // Sets a rounding mode and converts, as compilers do. Some values also have bits that raise an exception.
+            0..4 => code.extend([
+                9 << 26 | r << 16 | rng.pick(&[0, 1, 1, 2, 3, 0x1003]),
+                ctc1,
+                17 << 26 | 16 << 21 | fs << 11 | 2 << 6 | 36,
+            ]),
+            // The same in the delay slot of a branch that may go either way.
+            4 | 5 => {
+                let branch = 5 << 26 | rng.reg() << 21 | near(rng.below(n), code.len() + 1);
+                code.extend([9 << 26 | r << 16 | rng.pick(&[1, 0x1003]), branch, ctc1]);
+            }
+            // Compares, sets the condition to something else and asks for it.
+            6 | 7 => {
+                let (x, at) = (rng.pick(&[0, 0x80]), code.len());
+                let compare = 17 << 26 | 16 << 21 | ft << 16 | fs << 11 | rng.pick(&[48, 50, 60, 63]);
+                let branch = 17 << 26 | 8 << 21 | (rng.below(4) as u32) << 16 | near(rng.below(n), at + 3);
+                code.extend([15 << 26 | r << 16 | x, compare, ctc1, branch, plain(rng)]);
+            }
+            // Two halves of a constant.
+            8..12 => {
+                let half = |rng: &mut Rng| 9 << 26 | r << 16 | rng.pick(&[0, 0, 1, 0x4000, 0xffff]);
+                let to = |r: u32, f: u32| 17 << 26 | 4 << 21 | r << 16 | f << 11;
+                code.extend([half(rng), to(r, fs), half(rng), to(r, fs + 1)]);
+            }
+            _ => {}
+        }
         if rng.below(5) != 0 {
             code.push(plain(rng));
             continue;
@@ -136,6 +167,11 @@ fn program(rng: &mut Rng) -> Vec<u32> {
         code.push(match rng.below(9) {
             8 => 17 << 26 | 8 << 21 | (rng.below(4) as u32) << 16 | near,
             0 => rng.pick(&[2, 3]) << 26 | (CODE / 4 + to) as u32,
+            // The functions come later.
+            5 | 6 if rng.below(2) == 0 => {
+                calls.push(code.len());
+                3 << 26 | rng.below(3) as u32
+            }
             1 => 1 << 26 | rs << 21 | rng.pick(&[0, 1, 2, 3, 16, 17, 18, 19]) << 16 | near,
             // Through r30, which the test points at the code.
             2 => 30 << 21 | rng.pick(&[8, 9 | 31 << 11, 9 | 5 << 11, 9 | 30 << 11]),
@@ -144,14 +180,50 @@ fn program(rng: &mut Rng) -> Vec<u32> {
         });
         code.push(plain(rng));
     }
-    // Round again. A last branch may have pushed one more than `n`.
+    // Round again. The last part may have pushed a few more than `n`.
     code.extend([2 << 26 | (CODE / 4) as u32, 0]);
+    // Small functions. Some call the next one, and keep the return address in a register meanwhile.
+    let mut entries = [0; 3];
+    for (i, entry) in entries.iter_mut().enumerate() {
+        *entry = CODE as u32 / 4 + code.len() as u32;
+        let body = |rng: &mut Rng, code: &mut Vec<u32>| (0..rng.below(4)).for_each(|_| code.push(plain(rng)));
+        body(rng, &mut code);
+        if rng.below(2) == 0 {
+            // A branch over some of it, or another way out.
+            code.extend([5 << 26 | rng.reg() << 21 | (2 + rng.below(2) as u32), plain(rng)]);
+            if rng.below(2) == 0 {
+                code.extend([31 << 21 | 8, plain(rng)]);
+            }
+        }
+        body(rng, &mut code);
+        if i < 2 && rng.below(2) == 0 {
+            let keep = 26 + i as u32;
+            code.push(31 << 21 | keep << 11 | 37);
+            calls.push(code.len());
+            code.extend([3 << 26 | (i as u32 + 1), plain(rng)]);
+            // Without this it returns to where it is, again and again.
+            if rng.below(6) != 0 {
+                code.push(keep << 21 | 31 << 11 | 37);
+            }
+        } else if rng.below(4) == 0 {
+            // It returns to somewhere else.
+            code.push(9 << 26 | 31 << 21 | 31 << 16 | 4);
+        }
+        code.extend([31 << 21 | 8, plain(rng)]);
+    }
+    for at in calls {
+        code[at] = 3 << 26 | entries[(code[at] & 3) as usize];
+        if rng.below(6) == 0 {
+            // The delay slot changes where the function returns to.
+            code[at + 1] = 9 << 26 | 31 << 21 | 31 << 16 | 4;
+        }
+    }
     code
 }
 
 fn programs(how: How, seeds: std::ops::Range<u64>) {
     let (mut start, mut want, mut got) = (Emu::new(), Emu::new(), Emu::new());
-    let (mut entered, mut stepped, mut failed) = (0, 0, 0);
+    let (mut entered, mut stepped, mut failed, mut changed) = (0, 0, 0, 0);
     for seed in seeds {
         let mut rng = Rng(seed);
         let code = program(&mut rng);
@@ -166,28 +238,41 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
         start.s.regs[9] = KSEG0 + 0x5000 + rng.below(16) * 8;
         start.s.regs[10] = KSEG1 + 0x5800 + rng.below(4) * 4;
         start.s.regs[11] = KSEG0 + 0x6000 + rng.below(8);
+        if rng.below(3) == 0 {
+            // Around both ends of RDRAM, or where only the upper half is wrong.
+            let edges = [KSEG0, KSEG0 + RDRAM_SIZE, (KSEG0 + 0x4800) & 0xffff_ffff, (KSEG0 + 0x4800) ^ 1 << 40];
+            let edge = edges[rng.below(4) as usize].wrapping_sub(128);
+            start.s.regs[8 + rng.below(4) as usize] = edge + rng.below(64) * 4;
+        }
         // Status with the floating-point unit on, in the usual mode and the other.
         (start.s.regs[24], start.s.regs[25]) = (1 << 29, 1 << 29 | 1 << 26);
         start.s.cop0[12] = start.s.regs[24 + usize::from(rng.below(8) == 0)];
         start.s.fpr = std::array::from_fn(|_| float(&mut rng));
-        start.s.regs[30] = KSEG0 + CODE + rng.below(code.len() as u64 / 2) * 4;
+        start.s.fcr31 = u64::from(rng.pick(&[0, 0, 0, 1, 2, 3])) | rng.below(2) << 23;
+        (26..32).for_each(|r| start.s.regs[r] = KSEG0 + CODE + rng.below(code.len() as u64 / 2) * 4);
         (start.s.pc, start.s.next, start.s.cycles, start.s.odd) = (KSEG0 + CODE, NO_NEXT, 0, 0);
-        start.s.protect[5] = rng.below(2) as u8;
+        // Some of the lines around the addresses the program uses.
+        start.s.protect[0x4000 >> LINE..0x6400 >> LINE].fill_with(|| u8::from(rng.below(4) == 0));
         let some = 1 + rng.below(12) as usize;
-        for (size, follow, live, merge, linked) in [
-            (1, true, Live::Everywhere, false, false),
-            (some, true, Live::Everywhere, true, false),
-            (some, true, Live::Nowhere, false, true),
-            (some, true, Live::Loops, true, true),
-            (99, false, Live::Nowhere, true, true),
-            (99, true, Live::Everywhere, true, true),
-            (99, true, Live::Nowhere, true, false),
-            (99, true, Live::Loops, false, true),
-        ] {
-            want.restore(&start, 0..8);
-            got.restore(&start, 0..8);
+        for (i, (size, inline, live, merge, link)) in [
+            (1, 0, Live::Everywhere, false, Linking::Never),
+            (some, 9, Live::Everywhere, true, Linking::Never),
+            (some, 0, Live::Nowhere, false, Linking::Patch),
+            (some, 20, Live::Loops, true, Linking::Patch),
+            (99, 20, Live::Nowhere, true, Linking::Table),
+            (99, 0, Live::Nowhere, true, Linking::Table),
+            (99, 9, Live::Nowhere, true, Linking::Never),
+            (200, 20, Live::Loops, false, Linking::Patch),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let shape = Shape { size, follow: i != 4, live, inline };
+            want.restore(&start, 0..0x8000 >> LINE);
+            got.restore(&start, 0..0x8000 >> LINE);
             let code = KSEG0 + all.start..KSEG0 + all.end;
-            let mode = Mode { shape: Shape { size, follow, live }, merge, linked, how };
+            let polls = merge.then_some(1.0);
+            let mode = Mode { shape, merge, polls, link, how };
             let mut jit = Jit::new(mode, code, seed % 2 == 1);
             let mut rng = Rng(seed ^ 77);
             for stop in 0..10 {
@@ -200,21 +285,60 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
                     (want.s.fpr[r], got.s.fpr[r]) = (x, x);
                 }
                 want.interpret();
+                if want.bytes(all.clone()) != bytes {
+                    // Not something this emulator notices.
+                    changed += 1;
+                    break;
+                }
                 jit.run(&mut got.s);
-                got.compare(
-                    &want,
-                    &format_args!(
-                        "seed {seed}, stop {stop}, size {size}, follow {follow}, live {live:?}, merge {merge}, \
-                         linked {linked}"
-                    ),
-                );
+                got.compare(&want, &format_args!("seed {seed}, stop {stop}, {shape:?}, merge {merge}, link {link:?}"));
             }
             let t = &jit.totals;
             (entered, stepped, failed) = (entered + t.entered, stepped + t.stepped, failed + t.failed);
         }
     }
-    println!("{entered} regions entered, {stepped} instructions interpreted, {failed} merged checks failed");
+    println!(
+        "{entered} regions entered, {stepped} instructions interpreted, {failed} merged checks failed, {changed} times changed code"
+    );
     assert!(failed > 100);
+}
+
+/// Accesses at and around both ends of RDRAM, one by one and in groups that share a check.
+fn edges(how: How) {
+    let (mut want, mut got) = (Emu::new(), Emu::new());
+    // lb, lh, lw, ld, sb, sh, sw, sd
+    for (i, op) in [32, 33, 35, 55, 40, 41, 43, 63].into_iter().enumerate() {
+        let bytes = 1 << (i % 4);
+        for (merge, first) in [(false, 0), (true, 0), (true, 8), (true, -24_i16 as u16 as u32)] {
+            let at = |k: u32| op << 26 | 8 << 21 | (2 + k) << 16 | (first + 2 * k * bytes) & 0xffff;
+            let code = [at(0), at(1), 2 << 26 | (CODE / 4) as u32, 0];
+            let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_be_bytes()).collect();
+            want.put(CODE, &bytes);
+            got.put(CODE, &bytes);
+            let mode = Mode { shape: Shape::BEST, merge, polls: None, link: Linking::Never, how };
+            let mut jit = Jit::new(mode, KSEG0 + CODE..KSEG0 + CODE + 16, false);
+            for end in [KSEG0, KSEG0 + RDRAM_SIZE] {
+                for base in end - 48..end + 48 {
+                    for s in [&mut want.s, &mut got.s] {
+                        (s.regs[8], s.pc, s.deadline) = (base, KSEG0 + CODE, s.cycles);
+                    }
+                    want.interpret();
+                    jit.run(&mut got.s);
+                    got.compare(&want, &format_args!("op {op}, base {base:x}, offset {first:x}, merge {merge}"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn edges_cranelift() {
+    edges(How::Cranelift(Tuning { optimize: false, thorough_registers: false }));
+}
+
+#[test]
+fn edges_x64() {
+    edges(How::X64(dragoon_x64::Tuning { thorough_registers: false }));
 }
 
 #[test]

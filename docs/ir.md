@@ -68,7 +68,8 @@ registers, snapshots and memory need nothing new, and moving a value never chang
 
 A guest with other rules has to test for the cases that differ and leave them to the emulator, and likewise for other
 rounding modes and exceptions. The R4300 decoder does **not** do so yet: it always rounds to nearest and records no
-exceptions, which was enough to follow Smash Remix's own path.
+exceptions, which was enough to follow Smash Remix's own path. Only conversions to an integer follow the guest's
+rounding mode.
 
 ## Registers, dirty and clean
 
@@ -84,7 +85,10 @@ So a store to the guest state exists only where an exit needs it, and the backen
 
 A decoder can also choose to pass registers between blocks through the guest state. `sync` writes all dirty registers
 back, and the builder's `reload` makes a block read its registers with `get`. Every way into such a block must end in a
-`sync`. This is the better way so far, by [15% on game code](registers.md).
+`sync`. This is the better way so far where [paths join](registers.md).
+
+**A block that only one other goes to needs neither.** The builder's `pass` lets it go on with that one's registers and
+pending cycles, as if both were one block.
 
 ## Exits
 
@@ -100,7 +104,8 @@ the pc.
 | `load`, `store` | the access leaves the fast path and the slow path asks to |
 | `guard` | the condition is 0 |
 | `check` | something is wrong with memory that several accesses share |
-| `poll` | cycles, including those pending in the snapshot, are past the deadline |
+| `check.cycles` | the deadline is closer than this many cycles |
+| `poll` | the counter is past the deadline |
 | `leave` | always. It ends a block |
 
 After an exit the guest state is exact.
@@ -184,6 +189,19 @@ clears it and goes on. When that happens depends on timing, so it must not chang
 Every loop must contain a poll. The verifier rejects a region without one. Loops through several regions are up to the
 decoder: every guest loop must poll.
 
+### Merged polls
+
+Events are rare, so one question at the region's entry can stand for its polls. `polls.rs` asks it, if the emulator wants
+that: **`check.cycles N`** says that the counter can grow by N without passing the deadline. N is the most that any path
+adds before the last poll it covers. If that holds, those polls would do nothing, so they are gone.
+
+- **It fails like a merged check:** nothing has happened yet, and the emulator goes on in a region that has not been
+  through this pass. There every poll is in its place, so events still happen at the same points.
+- **It covers no loops and nothing after them or after a helper call,** because nobody knows how many cycles those add.
+- **It needs one more promise:** a slow path that adds cycles or brings the deadline nearer **leaves** instead of
+  resuming, before it has done anything. The emulator then runs that instruction itself.
+- **A stop request** from another thread is seen at the region's entry, not at the polls that are gone.
+
 ## Helpers
 
 `call` brings the guest state up to date from its snapshot, then calls. The helper may read every register, add cycles,
@@ -194,7 +212,10 @@ A helper cannot leave the region. If it may need to, it returns a number, which 
 
 `assume key == value` is a constant that holds only for now, such as a mode bit. Keys and values belong to the emulator.
 The compiled region lists what it assumed. The emulator must not enter the region while any of it is false, and must end
-the region at any instruction that could change it.
+the region at any instruction that could change it. Regions go to each other without asking, so **only link regions with
+the same assumptions.** An emulator with a mode bit needs a table of links for each value of it.
+
+The R4300 decoder uses one for the floating-point unit's mode, which most games set once.
 
 ## What the emulator must do
 
@@ -203,7 +224,7 @@ the region at any instruction that could change it.
    path, never resume. The emulator then runs the store itself and continues in fresh code, exactly as an interpreter
    would. Protection entries send such stores to the slow path. Stores that only share a page with code may resume.
    If regions jump to each other, a region must also be unlinked before it stops being valid.
-3. Keep the slow path and helper rules above, and the promises for merged checks if it uses them.
+3. Keep the slow path and helper rules above, and the promises for merged checks and merged polls if it uses them.
 4. Interpret with the same results, cycle counts and polls.
 
 **If several cores share compiled code,** each on its own thread, there are three more:
@@ -214,8 +235,9 @@ the region at any instruction that could change it.
    Without that wait, a core may have looked at the page's entry just before it was protected, and store just after the
    code was read. A merged check makes that gap as long as a region, with slow devices in between. No core may read the
    page's code until the wait is over, even if it finds the page protected already.
-7. Unlinking alone needs neither. A link is one 64-bit entry that is read once, so it can be cleared while others run. But
-   they may still go to the old region a moment later, so keep its memory until all of them have left.
+7. Unlinking alone needs neither. A link is one 64-bit entry that is read once, or a jump whose distance is changed with
+   one store, so it can change while others run. But they may still go to the old region a moment later, so keep its
+   memory until all of them have left. Only one thread at a time may change links.
 
 ## Rules the verifier checks
 
@@ -224,6 +246,7 @@ the region at any instruction that could change it.
 - Snapshots list registers in order. A register listed in one snapshot appears in every later one until a helper call or
   a `sync`.
 - `get` never reads a register that may be dirty.
+- `poll` and `check.cycles` have no pending cycles.
 - Every loop polls.
 
 The verifier cannot tell that a snapshot forgot a register that no earlier one listed. The random tests catch that.

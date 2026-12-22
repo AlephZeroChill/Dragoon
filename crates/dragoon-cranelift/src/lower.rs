@@ -541,9 +541,10 @@ impl Lower<'_, '_> {
                 self.tick(n);
                 return None;
             }
-            Op::Poll { exit } => {
+            Op::Poll { exit } | Op::CheckCycles { exit, .. } => {
                 let c = self.fb.use_var(self.count);
-                let c = match self.f.snap(exit).0.cycles {
+                let ahead = if let Op::CheckCycles { cycles, .. } = op { cycles } else { 0 };
+                let c = match ahead {
                     0 => c,
                     n => self.fb.ins().iadd_imm_s(c, i64::from(n)),
                 };

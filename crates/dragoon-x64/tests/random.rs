@@ -23,7 +23,9 @@ fn thorough() {
 
 #[test]
 fn links() {
-    jit::links(|setup| Box::new(Compiler::new(setup, Tuning { thorough_registers: false })));
+    for patch in [false, true] {
+        jit::links(|setup| Box::new(Compiler::new(setup, Tuning { thorough_registers: false })), patch);
+    }
 }
 
 #[test]
