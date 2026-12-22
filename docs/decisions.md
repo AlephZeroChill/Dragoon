@@ -37,6 +37,13 @@ See [Architecture](proposal.md#architecture). C waits until the IR settles, so t
 against it. The interpreter should run the same IR as the compilers, so that a decoder is written once and the ways of
 running a guest cannot drift apart. The cost to watch is that code must be decoded to IR before its first run.
 
+### The engine is a crate of its own
+
+An emulator can bring its own loop, as Greedent64 does. For all others, `dragoon-engine` has one. Whenever the emulator has
+to do something, the engine returns to it instead of calling it. So nothing of the engine is on the stack then, and guest
+threads with stacks of their own and rollback need no special care. The price is entering compiled code again after each
+such event, about 20 ns. Functions that need none of that can be called straight from compiled code.
+
 ### Every test compile is checked twice more
 
 The random tests only see a wrong result if the program happens to use it. So all of them also run two checkers, which

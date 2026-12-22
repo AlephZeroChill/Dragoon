@@ -6,6 +6,7 @@
 mod interpreter;
 #[path = "../../../dragoon-ir/tests/toy/paper.rs"]
 mod paper;
+pub mod programs;
 
 use dragoon_ir::Function;
 use dragoon_ir::guest::*;
@@ -22,7 +23,7 @@ use std::time::{Duration, Instant};
 
 /// Returning here ends a run.
 pub const HALT: u64 = 0xffff_fff0;
-const PAGE: u8 = 12;
+pub const PAGE: u8 = 12;
 const LINE: u8 = 6;
 /// What protects a page: it has compiled code, or it is the last one.
 const CODE: u8 = 1;
@@ -102,7 +103,7 @@ impl Plan {
         ByteMap { offset: self.protect().offset + (1 << (self.bits - PAGE)) + 64, shift: LINE, ..self.protect() }
     }
 
-    fn guest(self) -> Guest {
+    pub fn guest(self) -> Guest {
         let memory = Space {
             name: "memory".into(),
             addr: Type::I32,
@@ -118,7 +119,7 @@ impl Plan {
         guest(OFFSETS, memory)
     }
 
-    fn layout(self) -> Layout {
+    pub fn layout(self) -> Layout {
         Layout {
             cycles: offset_of!(State, cycles) as i32,
             deadline: offset_of!(State, deadline) as i32,
@@ -136,6 +137,27 @@ impl Plan {
 static LAYOUT: LazyLock<Layout> = LazyLock::new(|| Plan { bits: 16, start: 0 }.layout());
 
 impl State {
+    /// Uses another table of links.
+    pub fn use_links(&mut self, links: *mut u64) {
+        self.links = links;
+    }
+
+    /// Pages with compiled code that stores have changed since the last time. They are no longer protected.
+    pub fn changed(&mut self) -> Vec<u32> {
+        let changed = std::mem::take(&mut self.changed);
+        for page in &changed {
+            let last = *page == (1 << (self.plan.bits - PAGE)) - 1;
+            self.entry(self.plan.protect(), (*page as usize) << PAGE).store(if last { LAST } else { 0 }, SeqCst);
+        }
+        changed
+    }
+
+    /// An instruction, for a compiler. From here on, stores to its page have to tell.
+    pub fn code(&self, pc: u32) -> u32 {
+        self.entry(self.plan.protect(), self.at(pc)).store(CODE, SeqCst);
+        self.load(pc, 4) as u32
+    }
+
     fn at(&self, addr: u32) -> usize {
         (addr & ((1 << self.plan.bits) - 1)) as usize
     }
@@ -224,6 +246,11 @@ struct Compiled {
     pages: Vec<u32>,
 }
 
+/// The emulator's functions.
+pub fn handlers() -> Handlers {
+    Handlers { load: slow_load, store: slow_store, helpers: vec![reciprocal, root] }
+}
+
 /// The compiled code of one window.
 pub struct Jit {
     guest: Guest,
@@ -278,9 +305,8 @@ impl Jit {
         assert!(!mode.guard, "every address is plain memory here");
         let mode = mode.possible();
         let (guest, mut memory) = (plan.guest(), Memory::new(64 << 20));
-        let handlers = Handlers { load: slow_load, store: slow_store, helpers: vec![reciprocal, root] };
         let layout = Layout { patch: mode.link == Linking::Patch, ..plan.layout() };
-        let mut compiler = mode.how.compiler(Setup { guest: guest.clone(), layout, handlers });
+        let mut compiler = mode.how.compiler(Setup { guest: guest.clone(), layout, handlers: handlers() });
         Self {
             guest,
             mode,
@@ -413,12 +439,10 @@ impl Jit {
 
     /// Forgets the regions with code in the pages that a store has changed.
     pub fn forget(&mut self, s: &mut State) {
-        for page in std::mem::take(&mut s.changed) {
+        for page in s.changed() {
             self.changed += 1;
             let gone: Vec<_> = self.regions.extract_if(|_, c| c.pages.contains(&page)).collect();
             self.unlink(s, gone);
-            let last = page == (1 << (s.plan.bits - PAGE)) - 1;
-            s.entry(s.plan.protect(), (page as usize) << PAGE).store(if last { LAST } else { 0 }, SeqCst);
         }
     }
 

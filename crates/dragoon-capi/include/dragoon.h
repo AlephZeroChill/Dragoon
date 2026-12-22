@@ -1,0 +1,151 @@
+/* Dragoon for emulators in C and C++. docs/engine.md describes how to use it.
+ *
+ * All functions may be called from any thread, except where they say otherwise. */
+#ifndef DRAGOON_H
+#define DRAGOON_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Compiles, keeps, links and runs guest code. */
+typedef struct dragoon_engine dragoon_engine;
+
+/* Where the emulator's state structure has what the engine needs, as byte offsets. */
+typedef struct dragoon_layout {
+    int32_t cycles;   /* uint64_t: cycles so far, below 2^63 */
+    int32_t deadline; /* uint64_t: the guest stops at the first poll with more cycles than this. Below 2^63 */
+    int32_t pc;       /* uint64_t: exact whenever dragoon_run is not running */
+    int32_t next;     /* uint64_t: DRAGOON_NO_NEXT */
+    int32_t stop;     /* uint8_t: another thread may set it to 1 to make dragoon_run come back */
+    int32_t table;    /* uint64_t*: dragoon_table */
+    int32_t memory;   /* uint8_t*: the host address of guest address 0 */
+} dragoon_layout;
+
+#define DRAGOON_NO_NEXT UINT64_MAX
+
+typedef struct dragoon_options {
+    dragoon_layout layout;
+    /* The first argument of `fetch`. */
+    void *user;
+    /* Reads the instruction at `pc`, on any thread. False if there is none. It must not call any function from here. */
+    bool (*fetch)(void *user, uint64_t pc, uint32_t *word);
+    /* Bytes for machine code, less than 2 GiB. All regions go when they are full. */
+    uint64_t memory;
+    /* How many threads dragoon_precompile has. */
+    uint32_t threads;
+} dragoon_options;
+
+/* Why dragoon_run came back. The state is exact. */
+typedef enum dragoon_event_kind {
+    /* The deadline has passed. */
+    DRAGOON_DEADLINE = 0,
+    /* The stop byte was set, and is clear again. The engine sets it as well now and then, so just go on if nobody else did. */
+    DRAGOON_STOPPED = 1,
+    /* The emulator must run the instruction at the pc. Then it should call dragoon_run again, whatever the deadline says. */
+    DRAGOON_INTERPRET = 2,
+    /* The guest has come to a hook of dragoon_hook_stop. */
+    DRAGOON_HOOK = 3,
+} dragoon_event_kind;
+
+typedef struct dragoon_event {
+    uint32_t kind; /* dragoon_event_kind */
+    uint32_t reason; /* the hook's */
+} dragoon_event;
+
+/* A function that runs in place of guest code. The state is exact. It may change all of it, and gives the pc where the guest
+ * goes on, or DRAGOON_ORIGINAL to have the guest's own code run after all. It must not call dragoon_run, switch stacks,
+ * throw exceptions or jump out. */
+typedef uint64_t (*dragoon_replacement)(void *user, void *state, uint64_t pc);
+
+#define DRAGOON_ORIGINAL UINT64_MAX
+
+/* Computes something from the bits of a number. The first two and the last three arguments mean nothing. */
+typedef uint64_t (*dragoon_compute)(void *, const void *, uint64_t number, uint64_t, uint64_t, uint64_t);
+
+typedef struct dragoon_stats {
+    uint64_t regions;      /* compiled, hooks included */
+    uint64_t instructions; /* guest instructions in them */
+    uint64_t code;         /* bytes of machine code */
+    uint64_t tables;       /* bytes of exit tables */
+    uint64_t wasted;       /* regions that were out of date before they were done */
+    uint64_t changed;      /* regions dropped because their code changed */
+    uint64_t context;      /* regions dropped because a quantization register changed */
+    uint64_t flushes;      /* how often all regions went */
+    uint64_t nanoseconds;  /* spent compiling, on all threads together */
+    uint64_t longest;      /* nanoseconds for the slowest region */
+    uint64_t entered;      /* how often compiled code was entered */
+    uint64_t waiting;      /* regions that dragoon_precompile still has to do */
+} dragoon_stats;
+
+/* Where the state structure has the registers of a 32-bit PowerPC with paired singles, as byte offsets. */
+typedef struct dragoon_ppc_registers {
+    uint32_t gpr;      /* uint32_t[32] */
+    uint32_t fpr;      /* double[32][2] */
+    uint32_t cr;       /* uint64_t[8]: see dragoon_ppc_field */
+    uint32_t lr;       /* uint32_t */
+    uint32_t ctr;      /* uint32_t */
+    uint32_t ca;       /* uint32_t: XER's carry bit, 0 or 1 */
+    uint32_t gqr;      /* uint32_t[8] */
+    uint32_t reserve;  /* uint32_t: the address that lwarx has reserved, or DRAGOON_PPC_NONE */
+    uint32_t reserved; /* uint32_t: what was there */
+} dragoon_ppc_registers;
+
+#define DRAGOON_PPC_NONE 1u
+
+/* An engine for such a processor. Every address is plain memory, in one window of 4 GiB. `estimates` are what fres and
+ * frsqrte give. The host's floating-point unit must round to nearest whenever dragoon_run is called. */
+dragoon_engine *dragoon_ppc_new(const dragoon_options *options, const dragoon_ppc_registers *registers,
+                                const dragoon_compute estimates[2]);
+
+/* A field of the condition register as four bits, from less (8) to summary overflow (1), and the other way round. */
+uint32_t dragoon_ppc_field(uint64_t field);
+uint64_t dragoon_ppc_from_field(uint32_t bits);
+
+/* No thread may use the engine any more. */
+void dragoon_free(dragoon_engine *engine);
+
+/* What the state must have at `layout.table`. */
+uint64_t *dragoon_table(const dragoon_engine *engine);
+
+/* Runs the guest until something happens that the emulator has to see to. Nothing of the engine is on the stack after that,
+ * so the emulator may do anything before it calls this again, or never call it again for this state. */
+dragoon_event dragoon_run(const dragoon_engine *engine, void *state);
+/* The same, but begins with the guest's own code if there is a hook at the pc. For after DRAGOON_HOOK. */
+dragoon_event dragoon_run_original(const dragoon_engine *engine, void *state);
+
+/* Puts a hook at `pc`. dragoon_run then comes back with this reason, which must be neither 0 nor UINT32_MAX. */
+void dragoon_hook_stop(const dragoon_engine *engine, uint64_t pc, uint32_t reason);
+/* Puts a hook at `pc` that calls a function without leaving compiled code. */
+void dragoon_hook_call(const dragoon_engine *engine, uint64_t pc, dragoon_replacement function, void *user);
+/* Takes the hook away. */
+void dragoon_unhook(const dragoon_engine *engine, uint64_t pc);
+
+/* Drops all regions with code from this range, because it has changed. Gives their number. */
+uint64_t dragoon_invalidate(const dragoon_engine *engine, uint64_t start, uint64_t bytes);
+/* Drops only those whose code is not what it was. */
+uint64_t dragoon_check(const dragoon_engine *engine, uint64_t start, uint64_t bytes);
+
+/* Compiles regions at these pcs on other threads. `context` is what the guest will have in the registers that code is compiled
+ * for: the 8 quantization registers. */
+void dragoon_precompile(const dragoon_engine *engine, const uint64_t *pcs, size_t count, const uint32_t context[8]);
+/* Waits until all of that is done. */
+void dragoon_wait(const dragoon_engine *engine);
+
+/* Drops all regions. Waits until no thread is in compiled code. */
+void dragoon_flush(const dragoon_engine *engine);
+
+dragoon_stats dragoon_get_stats(const dragoon_engine *engine);
+
+/* The first pc of the region with this machine code, or UINT64_MAX. For crash reports. */
+uint64_t dragoon_whose(const dragoon_engine *engine, const void *code);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

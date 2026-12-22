@@ -1,0 +1,479 @@
+//! Compiling regions, and keeping what depends on what.
+
+use crate::{Context, Hook, Inner, Kind, ORIGINAL, ORIGINALLY, Replacement, Slot};
+use dragoon_ir::hash::{Map, Set};
+use dragoon_ir::ir::{Cmp, Leave, Type};
+use dragoon_ir::{Builder, Function, Shape};
+use dragoon_runtime::{Arena, Backend, Exit, Layout, Linker, Memory, Region};
+use std::cell::RefCell;
+use std::collections::hash_map::Entry;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU8, Ordering::*};
+use std::sync::{Arc, MutexGuard, TryLockError};
+use std::time::Instant;
+
+/// log2 of the guest bytes for which there is one list of regions.
+const PAGE: u8 = 12;
+/// Bytes that must be left in a compiler's memory. No region is larger.
+const ROOM: usize = 512 << 10;
+/// How often the context may turn out to be wrong at an instruction before that is left to the emulator for good.
+const CHANGES: u32 = 4;
+
+/// Pcs that may only be the first of a region.
+#[derive(Default)]
+pub(crate) struct Alone {
+    pub hooks: Map<u64, Hook>,
+    /// Instructions for which the context changes again and again.
+    pub restless: Set<u64>,
+    /// Changes with either.
+    pub version: u64,
+}
+
+impl Alone {
+    fn has(&self, pc: u64) -> bool {
+        self.hooks.contains_key(&pc) || self.restless.contains(&pc)
+    }
+}
+
+/// A compiler, and the memory for what it compiles. One thread at a time has it.
+pub(crate) struct Compiler {
+    backend: Box<dyn Backend + Send>,
+    memory: Memory,
+    /// Its memory goes with these regions: see [`Shared::age`].
+    age: u64,
+}
+
+/// What a region was made from.
+#[derive(Default)]
+struct Source {
+    /// Pieces of guest code, in order: the first pc and the number of instructions.
+    pieces: Vec<(u64, u32)>,
+    hash: u64,
+}
+
+impl Source {
+    fn new(mut words: Vec<(u64, u32)>) -> Self {
+        words.sort_unstable();
+        words.dedup();
+        let mut s = Self::default();
+        for (pc, word) in words {
+            s.hash = mix(s.hash, word);
+            match s.pieces.last_mut() {
+                Some((first, n)) if *first + u64::from(*n) * 4 == pc => *n += 1,
+                _ => s.pieces.push((pc, 1)),
+            }
+        }
+        s
+    }
+
+    fn pcs(&self) -> impl Iterator<Item = u64> {
+        self.pieces.iter().flat_map(|&(first, n)| (0..u64::from(n)).map(move |i| first + i * 4))
+    }
+
+    fn overlaps(&self, first: u64, last: u64) -> bool {
+        self.pieces.iter().any(|&(at, n)| at <= last && at + u64::from(n) * 4 > first)
+    }
+
+    fn pages(&self) -> Vec<u64> {
+        let pages = |&(at, n): &(u64, u32)| at >> PAGE..=(at + u64::from(n) * 4 - 1) >> PAGE;
+        let mut all: Vec<_> = self.pieces.iter().flat_map(pages).collect();
+        all.dedup();
+        all
+    }
+}
+
+fn mix(hash: u64, word: u32) -> u64 {
+    (hash.rotate_left(5) ^ u64::from(word)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// The function of a [`Hook::Call`], for [`replacement`].
+struct Called {
+    function: Replacement,
+    user: *mut c_void,
+    layout: Layout,
+}
+
+unsafe impl Send for Called {}
+unsafe impl Sync for Called {}
+
+/// What compiled code calls for a [`Hook::Call`].
+pub(crate) unsafe extern "C" fn replacement(s: *mut u8, exit: *const Exit, at: u64, _: u64, _: u64, _: u64) -> u64 {
+    let (called, exit) = unsafe { (&*(at as *const Called), &*exit) };
+    unsafe {
+        exit.apply(s, &called.layout);
+        let to = (called.function)(called.user, s, exit.pc.expect("a hook has one pc"));
+        exit.resume(s, &called.layout);
+        to
+    }
+}
+
+/// A region and what it depends on.
+pub(crate) struct Compiled {
+    region: Region,
+    source: Source,
+    context: Option<Context>,
+    /// Compiled code has its address.
+    _called: Option<Box<Called>>,
+}
+
+/// All regions. One thread at a time changes them.
+pub(crate) struct Shared {
+    arena: Arc<Arena>,
+    /// How often all regions have gone. Those that belong to an earlier time must not come back.
+    age: u64,
+    regions: Map<(u64, Kind), Arc<Compiled>>,
+    /// The regions with code from each page.
+    pages: Map<u64, Vec<Arc<Compiled>>>,
+    linker: Linker,
+    /// Regions that are out of use. Some thread may still be in them, so they stay until none is in any.
+    old: Vec<Arc<Compiled>>,
+    /// Memory without room for more.
+    full: Vec<Memory>,
+    /// How often the context was wrong at an instruction.
+    changes: Map<u64, u32>,
+}
+
+impl Shared {
+    pub(crate) fn new(memory: usize) -> Self {
+        Self {
+            arena: Arena::new(memory),
+            age: 0,
+            regions: Map::default(),
+            pages: Map::default(),
+            linker: Linker::default(),
+            old: vec![],
+            full: vec![],
+            changes: Map::default(),
+        }
+    }
+
+    pub(crate) fn whose(&self, code: usize) -> Option<u64> {
+        let has = |c: &&Arc<Compiled>| (c.region.address..c.region.address + c.region.cost.bytes).contains(&code);
+        self.regions.values().chain(&self.old).find(has).map(|c| c.region.entries[0].0)
+    }
+
+    /// The regions with code from `first` to `last`, both included.
+    fn from(&self, first: u64, last: u64) -> Vec<Arc<Compiled>> {
+        let (from, to) = (first >> PAGE, last >> PAGE);
+        let lists: Vec<_> = if to - from < self.pages.len() as u64 {
+            (from..=to).filter_map(|p| self.pages.get(&p)).collect()
+        } else {
+            self.pages.iter().filter(|p| (from..=to).contains(p.0)).map(|p| p.1).collect()
+        };
+        let mut all: Vec<_> = lists.into_iter().flatten().filter(|c| c.source.overlaps(first, last)).cloned().collect();
+        all.sort_unstable_by_key(Arc::as_ptr);
+        all.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        all
+    }
+}
+
+impl Inner {
+    /// The region for `pc`, compiled now if there is none. This thread counts as inside compiled code then. None if there is
+    /// no code.
+    pub(crate) unsafe fn find(&self, slot: &Slot, state: *mut u8, pc: u64, kind: Kind) -> Option<usize> {
+        loop {
+            {
+                let shared = self.shared.lock().unwrap();
+                if let Some(code) = shared.regions.get(&(pc, kind)).and_then(|c| c.region.at(pc)) {
+                    // Only this lock's owner closes the door.
+                    let open = self.enter(slot, state);
+                    assert!(open);
+                    return Some(code);
+                }
+            }
+            if !self.build(pc, kind, Some(unsafe { self.decoder.context(state) })) {
+                return None;
+            }
+        }
+    }
+
+    /// Compiles a region. False if there is no code.
+    pub(crate) fn build(&self, pc: u64, kind: Kind, context: Option<Context>) -> bool {
+        let start = Instant::now();
+        let mut compiler = self.compiler();
+        let (function, source, context, called, version) = {
+            let alone = self.alone.read().unwrap();
+            let hook = alone.hooks.get(&pc).filter(|_| kind != Kind::Original);
+            if let Some(&hook) = hook {
+                let (function, called) = self.hooked(pc, hook);
+                (function, Source::default(), None, called, alone.version)
+            } else {
+                let context = context.filter(|_| !alone.restless.contains(&pc));
+                let words = RefCell::new(vec![]);
+                let fetch = |at| {
+                    // A region ends where another one starts, or most code would be compiled several times.
+                    if at != pc && (alone.has(at) || self.table.get(at).is_none_or(|code| code != 0)) {
+                        return None;
+                    }
+                    let word = self.fetch(at)?;
+                    words.borrow_mut().push((at, word));
+                    Some(word)
+                };
+                if self.table.get(pc).is_none() || fetch(pc).is_none() {
+                    drop(alone);
+                    self.compilers.lock().unwrap().push(compiler);
+                    return false;
+                }
+                let one = Shape { size: 1, follow: false, entries: false, ..self.config.shape };
+                let shape = if kind == Kind::Original { one } else { self.config.shape };
+                let mut f = self.decoder.lift(&self.setup.guest, &fetch, context.as_ref(), pc, shape);
+                self.check(&f);
+                if kind == Kind::Usual && self.setup.guest.spaces.iter().any(|s| s.piece().is_some() || s.open()) {
+                    dragoon_ir::checks::merge(&self.setup.guest, &mut f, &|_| false);
+                    if let Some(least) = self.config.polls {
+                        dragoon_ir::polls::merge(&mut f, least);
+                    }
+                    self.check(&f);
+                }
+                (f, Source::new(words.into_inner()), context, None, alone.version)
+            }
+        };
+        let region = compiler.backend.compile(&function, &mut compiler.memory);
+        assert!(region.cost.bytes < ROOM, "a region with {} bytes of code", region.cost.bytes);
+        let took = start.elapsed();
+        let (code, tables, instructions) = (region.cost.bytes, region.cost.tables, source.pcs().count());
+        let new = Compiled { region, source, context, _called: called };
+        let good = self.install(pc, kind, new, compiler.age, version);
+        self.compilers.lock().unwrap().push(compiler);
+
+        let mut stats = self.stats.lock().unwrap();
+        stats.regions += 1;
+        stats.instructions += instructions as u64;
+        stats.code += code as u64;
+        stats.tables += tables as u64;
+        stats.wasted += u64::from(!good);
+        stats.time += took;
+        stats.longest = stats.longest.max(took);
+        true
+    }
+
+    fn check(&self, f: &Function) {
+        if cfg!(debug_assertions) {
+            let guest = &self.setup.guest;
+            dragoon_ir::verify::verify(guest, f).unwrap_or_else(|e| panic!("{e}\n{}", f.display(guest)));
+        }
+    }
+
+    fn fetch(&self, pc: u64) -> Option<u32> {
+        let ((fetch, user), mut word) = (self.config.fetch, 0);
+        unsafe { fetch(user, pc, &mut word) }.then_some(word)
+    }
+
+    /// A region that has a hook instead of guest code.
+    fn hooked(&self, pc: u64, hook: Hook) -> (Function, Option<Box<Called>>) {
+        let mut b = Builder::new(&self.setup.guest, pc);
+        b.at(pc);
+        let (function, user) = match hook {
+            Hook::Stop(reason) => {
+                b.leave(Leave::Stop(reason));
+                return (b.finish(), None);
+            }
+            Hook::Call(function, user) => (function, user),
+        };
+        let called = Box::new(Called { function, user, layout: self.setup.layout.clone() });
+        let at = b.iconst(Type::I64, &raw const *called as u64);
+        let to = b.call(self.replace, &[at]).unwrap();
+        let original = b.iconst(Type::I64, ORIGINAL);
+        let stay = b.cmp(Cmp::Eq, to, original);
+        let (yes, no) = (b.block(), b.block());
+        b.branch(stay, yes, no);
+        b.switch(yes);
+        b.leave(Leave::Stop(ORIGINALLY));
+        b.switch(no);
+        b.poll_at(to);
+        b.leave_to(Leave::Return, to);
+        (b.finish(), Some(called))
+    }
+
+    /// A compiler with enough memory.
+    fn compiler(&self) -> Compiler {
+        let mut spare = self.compilers.lock().unwrap().pop();
+        loop {
+            let mut shared = self.shared.lock().unwrap();
+            if let Some(c) = spare.take_if(|c| c.age == shared.age && c.memory.left() >= ROOM) {
+                return c;
+            }
+            let piece = (self.config.memory / 32).clamp(1 << 20, 8 << 20).next_multiple_of(32);
+            let Some(mut memory) = shared.arena.take(piece) else {
+                let age = shared.age;
+                drop(shared);
+                self.flush(Some(age));
+                continue;
+            };
+            let mut backend = match spare.take() {
+                Some(c) => {
+                    if c.age == shared.age {
+                        shared.full.push(c.memory);
+                    }
+                    c.backend
+                }
+                None => (self.config.backend)(self.setup.clone()),
+            };
+            self.entry.store(backend.entry(&mut memory).0 as usize, Release);
+            return Compiler { backend, memory, age: shared.age };
+        }
+    }
+
+    /// Makes a new region known, unless it is of no use any more.
+    fn install(&self, pc: u64, kind: Kind, new: Compiled, age: u64, version: u64) -> bool {
+        let shared = &mut *self.shared.lock().unwrap();
+        // Everything it was made from has to be as it was. Whoever changes any of that from now on finds the region here.
+        let same = shared.age == age
+            && self.alone.read().unwrap().version == version
+            && self.hash(&new.source) == Some(new.source.hash);
+        if !same || shared.regions.contains_key(&(pc, kind)) {
+            return false;
+        }
+        let new = Arc::new(new);
+        unsafe { shared.linker.add(&new.region) };
+        for page in new.source.pages() {
+            shared.pages.entry(page).or_default().push(new.clone());
+        }
+        for &(pc, code) in &new.region.entries {
+            if let Entry::Vacant(place) = shared.regions.entry((pc, kind)) {
+                place.insert(new.clone());
+                if kind == Kind::Usual {
+                    self.table.set(pc, code);
+                    unsafe { shared.linker.link(pc, Some(code)) };
+                }
+            }
+        }
+        true
+    }
+
+    /// The hash of what a region's code is now.
+    fn hash(&self, source: &Source) -> Option<u64> {
+        source.pcs().try_fold(0, |hash, pc| Some(mix(hash, self.fetch(pc)?)))
+    }
+
+    /// Makes sure that nobody goes to these regions any more.
+    fn remove(&self, shared: &mut Shared, gone: Vec<Arc<Compiled>>) {
+        for gone in gone {
+            for &(pc, _) in &gone.region.entries {
+                for kind in [Kind::Usual, Kind::Careful, Kind::Original] {
+                    let Entry::Occupied(place) = shared.regions.entry((pc, kind)) else { continue };
+                    if Arc::ptr_eq(place.get(), &gone) {
+                        place.remove();
+                        if kind == Kind::Usual {
+                            self.table.set(pc, 0);
+                            unsafe { shared.linker.link(pc, None) };
+                        }
+                    }
+                }
+            }
+            for page in gone.source.pages() {
+                if let Entry::Occupied(mut list) = shared.pages.entry(page) {
+                    list.get_mut().retain(|c| !Arc::ptr_eq(c, &gone));
+                    if list.get().is_empty() {
+                        list.remove();
+                    }
+                }
+            }
+            shared.old.push(gone);
+        }
+    }
+
+    /// The regions, for a thread that wants to drop some. A replacement may want that, too. If all of them are about to go,
+    /// that thread must not wait here, because someone is waiting for it. It gets nothing, but leaves compiled code as soon as
+    /// the replacement is done.
+    fn regions(&self) -> Option<MutexGuard<'_, Shared>> {
+        let state = self.slot().inside.load(Relaxed);
+        if state.is_null() {
+            return Some(self.shared.lock().unwrap());
+        }
+        loop {
+            match self.shared.try_lock() {
+                Ok(shared) => return Some(shared),
+                Err(TryLockError::WouldBlock) if self.closed.load(SeqCst) => {
+                    unsafe { self.stop(state) };
+                    return None;
+                }
+                Err(TryLockError::WouldBlock) => std::thread::yield_now(),
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    unsafe fn stop(&self, state: *mut u8) {
+        unsafe { AtomicU8::from_ptr(state.offset(self.stop as isize)) }.store(1, Relaxed);
+    }
+
+    /// Drops the regions with code from this range, or only those whose code is not the same any more.
+    pub(crate) fn invalidate(&self, start: u64, bytes: u64, compare: bool) -> usize {
+        let Some(last) = bytes.checked_sub(1).map(|n| start.saturating_add(n)) else { return 0 };
+        let Some(mut shared) = self.regions() else { return 0 };
+        let mut gone = shared.from(start, last);
+        if compare {
+            gone.retain(|c| self.hash(&c.source) != Some(c.source.hash));
+        }
+        let n = gone.len();
+        self.remove(&mut shared, gone);
+        self.stats.lock().unwrap().changed += n as u64;
+        n
+    }
+
+    pub(crate) fn hook(&self, pc: u64, hook: Option<Hook>) {
+        let mut shared = self.regions();
+        {
+            let mut alone = self.alone.write().unwrap();
+            alone.version += 1;
+            match hook {
+                Some(hook) => alone.hooks.insert(pc, hook),
+                None => alone.hooks.remove(&pc),
+            };
+        }
+        if let Some(shared) = &mut shared {
+            // Those with the guest's code there, and the one for the hook before.
+            let mut gone = shared.from(pc, pc);
+            gone.extend(shared.regions.get(&(pc, Kind::Usual)).filter(|c| c.source.pieces.is_empty()).cloned());
+            self.remove(shared, gone);
+        }
+    }
+
+    /// Drops the regions with the instruction at `pc` that were compiled for another context. False if there are none.
+    pub(crate) fn outdated(&self, pc: u64, context: &Context) -> bool {
+        let shared = &mut *self.shared.lock().unwrap();
+        let mut gone = shared.from(pc, pc);
+        gone.retain(|c| c.context.is_some_and(|c| c != *context));
+        if gone.is_empty() {
+            return false;
+        }
+        let changes = shared.changes.entry(pc).or_default();
+        *changes += 1;
+        if *changes == CHANGES {
+            let mut alone = self.alone.write().unwrap();
+            alone.version += 1;
+            alone.restless.insert(pc);
+            gone = shared.from(pc, pc);
+        }
+        self.stats.lock().unwrap().context += gone.len() as u64;
+        self.remove(shared, gone);
+        true
+    }
+
+    /// Drops all regions and their memory, if they are still those of this age.
+    pub(crate) fn flush(&self, age: Option<u64>) {
+        let shared = &mut *self.shared.lock().unwrap();
+        if age.is_some_and(|age| age != shared.age) {
+            return;
+        }
+        self.closed.store(true, SeqCst);
+        for slot in self.slots.lock().unwrap().iter() {
+            loop {
+                let state = slot.inside.load(SeqCst);
+                if state.is_null() {
+                    break;
+                }
+                // Its thread cannot go on without this lock, so the state is still there.
+                unsafe { self.stop(state) };
+                std::thread::yield_now();
+            }
+        }
+        shared.regions.keys().for_each(|(pc, _)| self.table.set(*pc, 0));
+        let changes = std::mem::take(&mut shared.changes);
+        *shared = Shared { age: shared.age + 1, changes, ..Shared::new(self.config.memory) };
+        self.compilers.lock().unwrap().clear();
+        self.stats.lock().unwrap().flushes += 1;
+        self.closed.store(false, SeqCst);
+    }
+}

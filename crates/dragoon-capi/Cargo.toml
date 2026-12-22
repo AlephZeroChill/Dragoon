@@ -1,0 +1,24 @@
+[package]
+name = "dragoon-capi"
+description = "Dragoon for emulators in C and C++"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# `dragoon.h` belongs to the static library.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+dragoon-engine = { path = "../dragoon-engine" }
+dragoon-ir = { path = "../dragoon-ir" }
+dragoon-ppc = { path = "../dragoon-ppc" }
+dragoon-runtime = { path = "../dragoon-runtime" }
+dragoon-x64 = { path = "../dragoon-x64" }
+
+[dev-dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

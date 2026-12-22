@@ -13,7 +13,7 @@ mod memory;
 use dragoon_ir::ir::{Access, Assumption, Leave};
 use dragoon_ir::{Function, Guest};
 pub use linker::{Jump, Linker};
-pub use memory::Memory;
+pub use memory::{Arena, Memory};
 use std::any::Any;
 use std::mem::MaybeUninit;
 use std::time::Duration;

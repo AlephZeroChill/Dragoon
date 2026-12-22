@@ -4,9 +4,9 @@ A JIT library for emulators, in early development. It aims to give any emulator 
 registers, memory and exits, while the emulator keeps control of its own runtime.
 
 **It is a prototype.** What exists is the IR and its specification, a reference evaluator that defines what every
-operation means, decoders for R4300 and PowerPC code, and an x86-64 backend. A second backend on Cranelift is there to
-test against. An [experimental branch of Greedent64](docs/greedent64.md) runs games with it, in half the CPU time per
-frame of its own JIT.
+operation means, decoders for R4300 and PowerPC code, an x86-64 backend, and an [engine](docs/engine.md) that does
+everything around the compiler, also for C and C++. A second backend on Cranelift is there to test against. An
+[experimental branch of Greedent64](docs/greedent64.md) runs games with it, in half the CPU time per frame of its own JIT.
 
 | Step | State |
 | --- | --- |

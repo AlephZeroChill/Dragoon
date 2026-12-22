@@ -208,7 +208,9 @@ impl Outline {
                 *count.entry(w.to).or_insert(0) += 1;
             }
             let middle = |at| o.around(at).is_some_and(|l| l.1 != at.pc);
-            let mut more: Vec<u64> = count.into_iter().filter(|c| c.1 > 1 && !middle(c.0)).map(|c| c.0.pc).collect();
+            let shared = count.into_iter().filter(|c| c.1 > 1 && !middle(c.0)).map(|c| c.0.pc);
+            // The region must not claim a place whose code it does not have. It would go there from there, forever.
+            let mut more: Vec<u64> = shared.filter(|&pc| next(pc).is_some()).collect();
             more.sort_unstable();
             more.into_iter().for_each(|pc| o.add_entry(pc));
         }

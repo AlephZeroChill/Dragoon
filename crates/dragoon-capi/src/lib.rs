@@ -1,0 +1,224 @@
+//! Dragoon for emulators in C and C++. `include/dragoon.h` describes everything here.
+
+// It takes raw pointers from C.
+#![allow(unsafe_code)]
+
+mod ppc;
+
+use dragoon_engine::{Config, Decoder, Engine, Event, Fetch, Hook, Replacement};
+use dragoon_ir::Shape;
+use dragoon_runtime::{Direct, Exit, Handlers, Layout, Links, Loaded};
+use dragoon_x64::{Compiler, Tuning};
+pub use ppc::*;
+use std::ffi::c_void;
+
+/// `dragoon_layout`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs, reason = "the header has them")]
+pub struct Offsets {
+    pub cycles: i32,
+    pub deadline: i32,
+    pub pc: i32,
+    pub next: i32,
+    pub stop: i32,
+    pub table: i32,
+    pub memory: i32,
+}
+
+/// `dragoon_options`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs, reason = "the header has them")]
+pub struct Options {
+    pub layout: Offsets,
+    pub user: *mut c_void,
+    pub fetch: Fetch,
+    pub memory: u64,
+    pub threads: u32,
+}
+
+/// `dragoon_event`.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[expect(missing_docs, reason = "the header has them")]
+pub struct Happened {
+    pub kind: u32,
+    pub reason: u32,
+}
+
+impl From<Event> for Happened {
+    fn from(event: Event) -> Self {
+        let (kind, reason) = match event {
+            Event::Deadline => (0, 0),
+            Event::Stopped => (1, 0),
+            Event::Interpret => (2, 0),
+            Event::Hook(reason) => (3, reason),
+        };
+        Self { kind, reason }
+    }
+}
+
+/// `dragoon_stats`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs, reason = "the header has them")]
+pub struct Stats {
+    pub regions: u64,
+    pub instructions: u64,
+    pub code: u64,
+    pub tables: u64,
+    pub wasted: u64,
+    pub changed: u64,
+    pub context: u64,
+    pub flushes: u64,
+    pub nanoseconds: u64,
+    pub longest: u64,
+    pub entered: u64,
+    pub waiting: u64,
+}
+
+type Slow = (
+    unsafe extern "C" fn(*mut u8, *const Exit, u64) -> Loaded,
+    unsafe extern "C" fn(*mut u8, *const Exit, u64, u64) -> u64,
+);
+
+/// An engine for code with 32-bit addresses on this machine.
+fn x64(decoder: Box<dyn Decoder>, options: &Options, (load, store): Slow, helpers: Vec<Compute>) -> *mut Engine {
+    let at = options.layout;
+    let layout = Layout {
+        cycles: at.cycles,
+        deadline: at.deadline,
+        pc: at.pc,
+        next: at.next,
+        bases: vec![at.memory],
+        stop: Some(at.stop),
+        links: Some(Links::Direct(Direct { table: at.table, start: 0, count: 1 << 30, shift: 2 })),
+        patch: true,
+    };
+    let config = Config {
+        layout,
+        handlers: Handlers { load, store, helpers },
+        fetch: (options.fetch, options.user),
+        shape: Shape::BEST,
+        polls: None,
+        memory: options.memory as usize,
+        threads: options.threads as usize,
+        backend: Box::new(|setup| Box::new(Compiler::new(setup, Tuning { thorough_registers: true }))),
+    };
+    Box::into_raw(Box::new(Engine::new(decoder, config)))
+}
+
+/// Ends an engine.
+///
+/// # Safety
+/// See `dragoon.h`. That goes for all functions here.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dragoon_free(engine: *mut Engine) {
+    if !engine.is_null() {
+        drop(unsafe { Box::from_raw(engine) });
+    }
+}
+
+/// The table of links.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_table(engine: &Engine) -> *mut u64 {
+    engine.table()
+}
+
+/// Runs the guest.
+///
+/// # Safety
+/// See [`Engine::run`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dragoon_run(engine: &Engine, state: *mut u8) -> Happened {
+    unsafe { engine.run(state) }.into()
+}
+
+/// Runs the guest, but not a hook at its pc.
+///
+/// # Safety
+/// See [`Engine::run`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dragoon_run_original(engine: &Engine, state: *mut u8) -> Happened {
+    unsafe { engine.run_original(state) }.into()
+}
+
+/// Puts a hook at a pc.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_hook_stop(engine: &Engine, pc: u64, reason: u32) {
+    engine.hook(pc, Some(Hook::Stop(reason)));
+}
+
+/// Puts a hook at a pc that calls a function.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_hook_call(engine: &Engine, pc: u64, function: Replacement, user: *mut c_void) {
+    engine.hook(pc, Some(Hook::Call(function, user)));
+}
+
+/// Takes a hook away.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_unhook(engine: &Engine, pc: u64) {
+    engine.hook(pc, None);
+}
+
+/// Drops regions whose code has changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_invalidate(engine: &Engine, start: u64, bytes: u64) -> u64 {
+    engine.invalidate(start, bytes) as u64
+}
+
+/// Drops regions if their code has changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_check(engine: &Engine, start: u64, bytes: u64) -> u64 {
+    engine.check(start, bytes) as u64
+}
+
+/// Compiles regions on other threads.
+///
+/// # Safety
+/// `pcs` must have `count` numbers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dragoon_precompile(engine: &Engine, pcs: *const u64, count: usize, context: &[u32; 8]) {
+    if count > 0 {
+        engine.precompile(unsafe { std::slice::from_raw_parts(pcs, count) }.iter().copied(), *context);
+    }
+}
+
+/// Waits for that.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_wait(engine: &Engine) {
+    engine.wait();
+}
+
+/// Drops all regions.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_flush(engine: &Engine) {
+    engine.flush();
+}
+
+/// What the engine has done so far.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_get_stats(engine: &Engine) -> Stats {
+    let s = engine.stats();
+    Stats {
+        regions: s.regions,
+        instructions: s.instructions,
+        code: s.code,
+        tables: s.tables,
+        wasted: s.wasted,
+        changed: s.changed,
+        context: s.context,
+        flushes: s.flushes,
+        nanoseconds: s.time.as_nanos() as u64,
+        longest: s.longest.as_nanos() as u64,
+        entered: s.entered,
+        waiting: s.waiting,
+    }
+}
+
+/// Whose machine code this is.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_whose(engine: &Engine, code: *const c_void) -> u64 {
+    engine.whose(code as usize).unwrap_or(u64::MAX)
+}

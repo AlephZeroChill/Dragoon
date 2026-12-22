@@ -441,6 +441,29 @@ BUGS = [
     ("x64: guarded: a store with known tables looks again", "x64/lower", "matches!(to.known, Known::Address | Known::Marked) && to.fixed", "matches!(to.known, Known::Marked) && to.fixed"),
     ("x64: guarded: stores that may fault have no exit", "x64/lower", "let exit = mask != 0 || faults || ", "let exit = mask != 0 || "),
     ("faults go on at the next access's slow path", "runtime/faults", "Some(start + sites[i].1 as usize)", "Some(start + sites[(i + 1) % sites.len()].1 as usize)"),
+    ("a region claims a place whose code it does not have", "ir/shape", "shared.filter(|&pc| next(pc).is_some()).collect()", "shared.collect()"),
+    ("pieces of an arena overlap", "runtime/memory", "let start = unsafe { self.start.add(at) };", "let start = unsafe { self.start.add(at * 0) };"),
+    ("engine: a region goes on where a hook is", "engine/regions", "(alone.has(at) || self.table", "(self.table"),
+    ("engine: a hook set while its region was compiled", "engine/regions", "&& self.alone.read().unwrap().version == version", ""),
+    ("engine: code that changed while it was compiled", "engine/regions", "\n            && self.hash(&new.source) == Some(new.source.hash)", ""),
+    ("engine: a region from before the flush", "engine/regions", "let same = shared.age == age", "let same = true"),
+    ("engine: the table keeps what is gone", "engine/regions", "self.table.set(pc, 0);\n                            unsafe", "unsafe"),
+    ("engine: jumps go to what is gone", "engine/regions", "unsafe { shared.linker.link(pc, None) };", ""),
+    ("engine: the flush does not wait", "engine/regions", "if state.is_null() {\n                    break;", "if state.is_null() || true {\n                    break;"),
+    ("engine: nobody looks at the door", "engine/lib", "if self.closed.load(SeqCst) {\n            self.leave(slot);", "if false {\n            self.leave(slot);"),
+    ("engine: a replacement waits for a flush", "engine/regions", "if state.is_null() {\n            return Some", "if state.is_null() || true {\n            return Some"),
+    ("engine: another context changes nothing", "engine/regions", "if gone.is_empty() {\n            return false;", "if gone.is_empty() || true {\n            return false;"),
+    ("engine: a context that keeps changing", "engine/regions", "if *changes == CHANGES", "if *changes == 0"),
+    ("engine: the stop byte stays", "engine/lib", "unsafe { AtomicU8::from_ptr(state.offset(self.stop as isize)) }.store(0, Relaxed);", ""),
+    ("engine: no room left for a region", "engine/regions", "c.memory.left() >= ROOM", "c.memory.left() >= 64"),
+    ("engine: no poll behind a replacement", "engine/regions", "b.poll_at(to);", ""),
+    ("engine: the hook before stays", "engine/regions", "gone.extend(shared.regions.get(&(pc, Kind::Usual)).filter(|c| c.source.pieces.is_empty()).cloned());", ""),
+    ("engine: the guest's own code is the hook", "engine/lib", "Why::Left(Leave::Stop(ORIGINALLY)) => kind = Kind::Original,", "Why::Left(Leave::Stop(ORIGINALLY)) => {}"),
+    ("engine: only the first piece of code counts", "engine/regions", "self.pieces.iter().any(|&(at, n)|", "self.pieces.iter().take(1).any(|&(at, n)|"),
+    ("engine: a page's last byte", "engine/regions", "at <= last && at + u64::from(n) * 4 > first", "at < last && at + u64::from(n) * 4 > first"),
+    ("engine: what is the same is dropped too", "engine/regions", "if compare {", "if false {"),
+    ("C: a stop is a deadline", "capi/lib", "Event::Stopped => (1, 0)", "Event::Stopped => (0, 0)"),
+    ("C: two offsets swapped", "capi/lib", "deadline: at.deadline,", "deadline: at.cycles,"),
     ("faults of a memory that is gone", "runtime/faults", "retain(|m| m.0 != start)", "retain(|_| true)"),
 ]
 
@@ -453,12 +476,15 @@ def attempt(copy, bug):
     if old and old not in text:
         return "OUT OF DATE: text to replace not found"
     # The MIPS programs test the backends too: the toy guest has no delay slots.
-    crates = {"cranelift": [crate, "mips", "ppc"], "x64": [crate, "mips", "ppc"], "runtime": ["cranelift", "x64", "mips", "ppc"], "ir": ["ir", "x64"]}.get(crate, [crate])
+    crates = {"cranelift": [crate, "mips", "ppc"], "x64": [crate, "mips", "ppc"], "runtime": ["cranelift", "x64", "mips", "ppc"], "ir": ["ir", "x64"], "engine": ["ppc"]}.get(crate, [crate])
     if file in ("builder", "checks", "polls", "shape", "signed"):
         crates += ["mips", "ppc"]
-    cargo = ["cargo", "test", "-q", "-j2", "--offline", *(f"-pdragoon-{c}" for c in crates), "--test", "random"]
+    test = {"engine": "engine", "capi": "header"}.get(crate, "random")
+    cargo = ["cargo", "test", "-q", "-j2", "--offline", *(f"-pdragoon-{c}" for c in crates), "--test", test]
     if "ir" in crates:
         cargo += ["--test", "checks", "--test", "rules"]
+    if "claims a place" in name or "pieces of" in name:
+        cargo += ["--test", "engine"]
     if "others can" in name:
         cargo += ["--test", "cores"]
     # Only the tests that run this backend.
