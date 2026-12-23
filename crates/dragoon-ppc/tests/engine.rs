@@ -581,6 +581,27 @@ fn a_hook_that_only_looks() {
     }
 }
 
+/// One on an instruction that goes back to itself is called every time as well.
+#[test]
+fn a_hook_on_a_loop_of_one() {
+    const ROUNDS: u32 = 100;
+    let mut w = shared();
+    let [watch, mut s, mut writer] = std::array::from_fn(|_| w.core());
+    // bdnz to itself
+    writer.store(LOOP, 4, 16 << 26 | 16 << 21);
+    writer.store(LOOP + 4, 4, BLR.into());
+    let code = Code { core: &raw const *watch, range: LOOP..LOOP + 8 };
+    let engine = engine(&code, Shape::BEST, None, 32 << 20, 0);
+    let looked = AtomicU64::new(0);
+    engine.hook(LOOP.into(), Some(Hook::Call(original, (&raw const looked).cast_mut().cast())));
+    s.use_links(engine.table());
+    (s.pc, s.lr, s.ctr, s.deadline) = (LOOP.into(), HALT as u32, ROUNDS, 1 << 40);
+    while s.pc != HALT {
+        assert_ne!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Deadline);
+    }
+    assert_eq!((s.ctr, looked.load(Relaxed)), (0, ROUNDS.into()));
+}
+
 /// Changes the instruction that the function comes back to, which adds how often it was called so far.
 unsafe extern "C" fn change(x: *mut c_void, state: *mut u8, _: u64) -> u64 {
     let (engine, writer, n) = unsafe { &mut *x.cast::<(*const Engine, *mut State, u32)>() };

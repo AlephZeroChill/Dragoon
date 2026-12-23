@@ -489,6 +489,7 @@ BUGS = [
     ("engine: no room left for a region", "engine/regions", "c.memory.left() >= ROOM", "c.memory.left() >= 64"),
     ("engine: no poll behind a replacement", "engine/regions", "b.poll_at(to);", ""),
     ("engine: the hook before stays", "engine/regions", "gone.extend(shared.regions.get(&(pc, Kind::Usual)).filter(|c| c.source.pieces.is_empty()).cloned());", ""),
+    ("region: a hooked instruction that goes to itself does not leave", "ir/shape", "to.into_iter().filter(|_| shape.follow)", "to"),
     ("engine: the guest's own code is the hook", "engine/lib", "-= OWN };\n                    kind = Kind::Original;", "-= OWN };"),
     ("engine: only the first piece of code counts", "engine/regions", "self.pieces.iter().any(|&(at, n)|", "self.pieces.iter().take(1).any(|&(at, n)|"),
     ("engine: a page's last byte", "engine/regions", "at <= last && at + u64::from(n) * 4 > first", "at < last && at + u64::from(n) * 4 > first"),
@@ -623,7 +624,7 @@ def attempt(copy, bug):
         cargo += ["--test", "vectors"]
     if "arm64" in crates:
         cargo += ["--test", "known"]
-    if "claims a place" in name or "pieces of" in name:
+    if any(w in name for w in ["claims a place", "pieces of", "a hooked instruction"]):
         cargo += ["--test", "engine"]
     if "whole table" in name or "x64: margin" in name or " among " in name or "(no bug in x64)" == name:
         crates += ["capi"]

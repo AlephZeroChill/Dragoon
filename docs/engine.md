@@ -40,8 +40,8 @@ A hook puts the emulator in place of guest code, such as a function of the conso
   If it says `ORIGINAL`, the guest's own code runs there, also without leaving. So a function that only looks at some of the
   calls costs little for the others.
 
-A hooked pc is always the start of a region, so no region runs past it. After a `Call` there is a poll: a function that
-wants control back only has to set the stop byte.
+A hooked pc is always the start of a region, so no region runs past it. An instruction that goes back to itself asks its hook
+in every round. After a `Call` there is a poll: a function that wants control back only has to set the stop byte.
 
 ## Code that changes
 

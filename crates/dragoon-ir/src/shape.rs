@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, BinaryHeap};
 pub struct Shape {
     /// The most guest instructions in it.
     pub size: usize,
-    /// Whether to follow branches. If not, a region is one basic block.
+    /// Whether to follow branches. If not, a region is one basic block, and leaves even if it goes to itself.
     pub follow: bool,
     /// Where registers stay in host registers from one block to the next.
     pub live: Live,
@@ -191,12 +191,11 @@ impl Outline {
                     todo.push(from_entry(&o, back));
                 }
             }
-            for to in to {
+            // Without following, one that goes to the region's own entry leaves as well. A hook there wants to see that.
+            for to in to.into_iter().filter(|_| shape.follow) {
                 heads.insert(to);
                 ways.push(Way { to, from: at, last: n.slot.unwrap_or(at.pc) });
-                if shape.follow {
-                    todo.push(from_entry(&o, to));
-                }
+                todo.push(from_entry(&o, to));
             }
         }
 
