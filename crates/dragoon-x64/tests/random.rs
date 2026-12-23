@@ -6,6 +6,7 @@
 mod jit;
 
 use dragoon_x64::*;
+use jit::Linking;
 
 fn programs(tuning: Tuning, seeds: std::ops::Range<u64>) {
     jit::programs(|setup| Box::new(Compiler::new(setup, tuning)), seeds);
@@ -23,8 +24,15 @@ fn thorough() {
 
 #[test]
 fn links() {
-    for patch in [false, true] {
-        jit::links(|setup| Box::new(Compiler::new(setup, Tuning { thorough_registers: false })), patch);
+    for link in [Linking::Table, Linking::Patch, Linking::Calls] {
+        jit::links(|setup| Box::new(Compiler::new(setup, Tuning { thorough_registers: false })), link);
+    }
+}
+
+#[test]
+fn calls() {
+    for thorough_registers in [false, true] {
+        jit::calls(|setup| Box::new(Compiler::new(setup, Tuning { thorough_registers })));
     }
 }
 

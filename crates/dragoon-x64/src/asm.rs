@@ -521,6 +521,12 @@ impl Asm {
         self.b(bit);
     }
 
+    /// Copies one bit of 32 to the carry flag.
+    pub fn test_bit(&mut self, a: u8, bit: u8) {
+        self.op(NONE, false, M0F, 0xba, 4, R(a), false);
+        self.b(bit);
+    }
+
     /// Changes one bit of 64 to the other value.
     pub fn flip_bit(&mut self, a: u8, bit: u8) {
         self.op(NONE, true, M0F, 0xba, 7, R(a), false);
@@ -740,11 +746,21 @@ impl Asm {
 
     /// A jump whose distance can be changed at any time: it does not cross into another group of eight bytes.
     pub fn jmp_later(&mut self) -> usize {
+        self.later();
+        self.jmp()
+    }
+
+    /// The same for a call.
+    pub fn call_later(&mut self) -> usize {
+        self.later();
+        self.call()
+    }
+
+    fn later(&mut self) {
         while (4..7).contains(&(self.here() % 8)) {
             // Prefixes that mean nothing here.
             self.b(0x2e);
         }
-        self.jmp()
     }
 
     /// Fills in a 32-bit distance.

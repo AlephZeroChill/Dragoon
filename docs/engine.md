@@ -72,6 +72,8 @@ drops it and compiles it again. If that happens four times at one instruction, t
   them at the next start, so that play begins with the code it needs.
 - **Links** are one 64-bit entry for each pc, or jumps that are changed with one store. Other threads may run them at the
   same moment, and may go to the old region a moment later. So regions that are dropped stay in memory.
+- **Calls that are still open** when the code they came from is dropped come back to the new code: `Region::retire` changes
+  where they go on. That matters only with [host calls](x64.md#guest-calls-are-host-calls).
 - **A flush** drops everything and starts with new memory. It keeps all threads out of compiled code, asks those inside to
   leave with their stop byte, and waits. This happens when the memory is full, so it should be rare. All of
   [Smash 4](cemu.md) is 193,338 regions with 264 MiB of machine code.

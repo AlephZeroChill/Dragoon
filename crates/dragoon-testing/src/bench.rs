@@ -108,6 +108,7 @@ fn modes() -> Vec<(String, Mode)> {
                 // Leaves wrong addresses to faults.
                 "guard" => guard = true,
                 "table" => link = Linking::Table,
+                "calls" => link = Linking::Calls,
                 "unlinked" => link = Linking::Never,
                 "cl" => cranelift = true,
                 "opt" => optimize = true,

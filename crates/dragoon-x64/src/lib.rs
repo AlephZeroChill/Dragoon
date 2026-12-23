@@ -118,7 +118,21 @@ impl Backend for Compiler {
             checker.run().unwrap_or_else(|e| panic!("wrong registers: {e:?}\n{:?}", self.code));
         }
         let out = emit::emit(&self.setup, f, &self.code, places);
-        let emit::Emitted { mut asm, cold, map, constants, pointer, stub, extra, faults, jumps, entries, .. } = out;
+        let emit::Emitted {
+            mut asm,
+            cold,
+            map,
+            constants,
+            pointer,
+            stub,
+            extra,
+            faults,
+            jumps,
+            landings,
+            own,
+            entries,
+            ..
+        } = out;
 
         let code = memory.next();
         let (calls, sites) = out.calls.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
@@ -140,8 +154,15 @@ impl Backend for Compiler {
         };
         let jump =
             |&(pc, at, exit): &(u64, usize, usize)| Jump { pc, at: code + at, exit: code + exit, set: exits::set_jump };
-        let jumps = jumps.iter().map(jump).collect();
+        let mut jumps: Vec<_> = jumps.iter().map(jump).collect();
+        let search = self.stubs.search;
+        let landing = |&(pc, at): &(u64, usize)| Jump { pc, at: code + at, exit: search, set: exits::set_jump };
+        let landings: Vec<_> = landings.iter().map(landing).collect();
+        // Those without a region yet. Nobody runs this one before all are done.
+        landings[own..].iter().for_each(|l| unsafe { (l.set)(l.at, l.exit) });
+        jumps.extend(&landings[own..]);
+        let landings = landings[..own].to_vec();
         let entries = entries.iter().map(|&(pc, at)| (pc, code + at)).collect();
-        Region { address: code, entries, assumptions: f.assumptions.clone(), cost, jumps, tables }
+        Region { address: code, entries, assumptions: f.assumptions.clone(), cost, jumps, landings, tables }
     }
 }

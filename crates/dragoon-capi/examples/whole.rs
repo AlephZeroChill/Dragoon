@@ -72,7 +72,7 @@ fn main() {
     println!("{} functions, {:.1} million instructions", functions.len(), bytes as f64 / 4e6);
 
     // No guest runs, so any places will do.
-    let layout = Offsets { cycles: 0, deadline: 8, pc: 16, next: 24, stop: 32, table: 40, memory: 0 };
+    let layout = Offsets { cycles: 0, deadline: 8, pc: 16, next: 24, stop: 32, table: 40, memory: 0, calls: 48 };
     let registers = Arm64Registers {
         x: 64,
         sp: 312,

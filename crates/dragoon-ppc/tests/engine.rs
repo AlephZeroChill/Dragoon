@@ -59,7 +59,7 @@ unsafe extern "C" fn fetch(code: *mut c_void, pc: u64, word: *mut u32) -> bool {
 }
 
 fn engine(code: &Code, shape: Shape, polls: Option<f64>, memory: usize, threads: usize) -> Engine {
-    engine_with(Box::new(Decode), code, shape, polls, memory, threads)
+    engine_with(Box::new(Decode), code, shape, polls, memory, threads, true)
 }
 
 fn engine_with(
@@ -69,8 +69,10 @@ fn engine_with(
     polls: Option<f64>,
     memory: usize,
     threads: usize,
+    calls: bool,
 ) -> Engine {
-    let layout = dragoon_runtime::Layout { patch: true, ..PLAN.layout() };
+    let calls = calls.then_some(std::mem::offset_of!(State, calls) as i32);
+    let layout = dragoon_runtime::Layout { patch: true, calls, ..PLAN.layout() };
     let config = Config {
         layout,
         handlers: handlers(),
@@ -178,7 +180,7 @@ fn programs(seeds: std::ops::Range<u64>) {
             want.copy(&start);
             got.copy(&start);
             let code = Code { core: &raw const *got, range: START..end };
-            let engine = engine(&code, shape, polls, 8 << 20, 1);
+            let engine = engine_with(Box::new(Decode), &code, shape, polls, 8 << 20, 1, seed % 4 > 0);
             got.use_links(engine.table());
             let mut hooks = HashMap::new();
             let count = AtomicU64::new(0);
@@ -410,7 +412,7 @@ fn dropped_before_it_is_ready() {
     let code = Code { core: &raw const *watch, range: LOOP..LOOP + LONG * 4 + 4 };
     let place = Arc::new(AtomicPtr::default());
     let decoder = Interrupted { engine: place.clone(), regions: AtomicU32::new(0) };
-    let engine = engine_with(Box::new(decoder), &code, Shape::BEST, None, 32 << 20, 0);
+    let engine = engine_with(Box::new(decoder), &code, Shape::BEST, None, 32 << 20, 0, true);
     place.store((&raw const engine).cast_mut(), Relaxed);
     s.use_links(engine.table());
     (s.pc, s.lr, s.deadline) = (LOOP.into(), HALT as u32, 1 << 40);
@@ -577,6 +579,33 @@ fn a_hook_that_only_looks() {
         assert!(now - entered < 20, "{} times into compiled code", now - entered);
         entered = now;
     }
+}
+
+/// Changes the instruction that the function comes back to, which adds how often it was called so far.
+unsafe extern "C" fn change(x: *mut c_void, state: *mut u8, _: u64) -> u64 {
+    let (engine, writer, n) = unsafe { &mut *x.cast::<(*const Engine, *mut State, u32)>() };
+    *n += 1;
+    unsafe { &mut **writer }.store(LOOP + 8, 4, (14 << 26 | 5 << 21 | 5 << 16 | *n).into());
+    unsafe { &**engine }.invalidate((LOOP + 8).into(), 4);
+    unsafe { (*state.cast::<State>()).lr.into() }
+}
+
+/// A function changes the code that called it, and comes back to the new one.
+#[test]
+fn the_caller_changes_during_a_call() {
+    const ROUNDS: u32 = 100;
+    let mut w = shared();
+    let [watch, mut s, mut writer] = std::array::from_fn(|_| w.core());
+    let code = Code { core: &raw const *watch, range: LOOP..FUNCTION + 12 };
+    let engine = engine(&code, Shape::BEST, None, 32 << 20, 0);
+    let mut x = (&raw const engine, &raw mut *writer, 0u32);
+    engine.hook(FUNCTION.into(), Some(Hook::Call(change, (&raw mut x).cast())));
+    s.use_links(engine.table());
+    (s.pc, s.lr, s.ctr, s.deadline) = (LOOP.into(), HALT as u32, ROUNDS, 1 << 40);
+    while s.pc != HALT {
+        assert_ne!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Deadline);
+    }
+    assert_eq!((x.2, s.gpr[5]), (ROUNDS, ROUNDS * (ROUNDS + 1) / 2));
 }
 
 /// A loop loads numbers in one format and then in another. That must not keep the compiler busy forever.

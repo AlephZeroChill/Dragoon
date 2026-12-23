@@ -407,6 +407,7 @@ impl Inner {
                     }
                 }
             }
+            unsafe { gone.region.retire() };
             for page in gone.source.pages() {
                 if let Entry::Occupied(mut list) = shared.pages.entry(page) {
                     list.get_mut().retain(|c| !Arc::ptr_eq(c, &gone));

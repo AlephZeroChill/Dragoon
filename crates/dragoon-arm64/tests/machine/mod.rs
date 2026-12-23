@@ -57,6 +57,7 @@ pub fn layout() -> Layout {
         stop: None,
         links: None,
         patch: false,
+        calls: None,
     }
 }
 

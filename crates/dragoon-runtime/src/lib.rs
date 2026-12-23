@@ -39,6 +39,10 @@ pub struct Layout {
     /// Whether the emulator links the jumps in [`Region::jumps`]. They are the shortest way from one region to another, but
     /// only for pcs that are always the same, and not every backend has them. The table serves for the rest.
     pub patch: bool,
+    /// Eight bytes for compiled code's own use while it runs. With them, and with [`Self::patch`], a guest call is a call of
+    /// the host and a guest return is a return, which the processor predicts. It needs up to 16 KiB of the caller's stack.
+    /// Whoever takes a region away must then call [`Region::retire`]. Not every backend has this.
+    pub calls: Option<i32>,
 }
 
 /// Where regions look the next pc up. The emulator fills the table. Whatever is in it may run at any time, so an entry
@@ -242,6 +246,8 @@ pub struct Region {
     pub cost: Cost,
     /// The jumps to other regions, if [`Layout::patch`] asked for them. A [`Linker`] takes care of them.
     pub jumps: Vec<Jump>,
+    /// With [`Layout::calls`]: where guest calls come back to if the region itself goes on there.
+    pub landings: Vec<Jump>,
     /// The exit tables. Compiled code points into them.
     pub tables: Box<dyn Any + Send + Sync>,
 }
@@ -250,6 +256,15 @@ impl Region {
     /// The code to enter it at `pc`, if it can be entered there.
     pub fn at(&self, pc: u64) -> Option<usize> {
         self.entries.iter().find(|e| e.0 == pc).map(|e| e.1)
+    }
+
+    /// Has guest calls that this region made come back to whatever region there is at that moment. Needed before the region
+    /// stops being valid, as its links are. Other threads may run it meanwhile.
+    ///
+    /// # Safety
+    /// The [`Memory`] must still exist, and only one thread at a time may change its jumps.
+    pub unsafe fn retire(&self) {
+        self.landings.iter().for_each(|l| unsafe { (l.set)(l.at, l.exit) });
     }
 }
 

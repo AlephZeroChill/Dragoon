@@ -11,7 +11,7 @@ use crate::asm::*;
 use dragoon_ir::guest::NanRule;
 use dragoon_ir::ir::{Access, Lane, Leave, VBin, VUn};
 use dragoon_ir::{Type, sem};
-use dragoon_runtime::{Entry, Exit, Memory, NO_NEXT, Setup, Why};
+use dragoon_runtime::{Entry, Exit, Link, Links, Memory, NO_NEXT, Setup, Why};
 use std::mem::{MaybeUninit, offset_of};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::*};
@@ -29,7 +29,34 @@ pub(crate) const TEMP: u8 = R11;
 pub(crate) const FTEMP: u8 = 15;
 
 /// Stack space for spilled registers that every region has without asking. One that needs more makes room itself.
-pub(crate) const FRAME: i32 = 512;
+pub(crate) fn frame(s: &Setup) -> i32 {
+    if calls(s).is_some() { 0 } else { FRAME }
+}
+const FRAME: i32 = 512;
+
+/// Whether guest calls are calls of the host, and then where the state has the address of [`Base`].
+///
+/// A guest call pushes the pc that the guest should come back to and calls the next region. So whenever a region begins, the
+/// stack has the address of the code to return to, the guest's pc for it, and then the same for the call before. The pc is
+/// what counts: a guest return to any other pc, or after compiled code was left and entered again, looks for its region in
+/// the table, and all calls so far are forgotten.
+pub(crate) fn calls(s: &Setup) -> Option<i32> {
+    s.layout.calls.filter(|_| s.layout.patch && s.layout.links.is_some())
+}
+/// The bit of the stack pointer that is set as long as there is room for another call. That is enough for 255.
+pub(crate) const DEEP: u8 = 12;
+
+/// The end of the stack with [`calls`], where no guest call is open.
+#[repr(C)]
+struct Base {
+    /// Looks for the region of a pc that no call has noted.
+    code: usize,
+    /// No pc.
+    pc: u64,
+    exit: *mut Exit,
+    /// The stack before.
+    stack: usize,
+}
 /// What compiled code keeps for whoever called it. An even number leaves the stack aligned.
 const SAVED: [u8; 6] = [RBP, RBX, R12, R13, R14, R15];
 
@@ -213,8 +240,17 @@ unsafe extern "C" fn slow(frame: *mut Frame) -> usize {
     let next = if c.next == Place::NONE { NO_NEXT } else { get(c.next) };
     // The stack as `entry` left it, where the pointer to the caller's exit is. Writing that one directly matters: a copy
     // would read several fields at once right after they were written one by one, which stalls.
-    let stack = unsafe { frame.add(1).cast::<u8>().offset(if c.done { 0 } else { t.extra as isize }) };
-    let exit = unsafe { &mut *stack.offset(FRAME as isize).cast::<*mut Exit>().read() };
+    let (stack, exit) = match calls(&t.setup) {
+        Some(offset) => unsafe {
+            let base = at(offset).cast::<*mut Base>().read();
+            (base.cast(), (*base).exit)
+        },
+        None => unsafe {
+            let stack = frame.add(1).cast::<u8>().offset(if c.done { 0 } else { t.extra as isize });
+            (stack, stack.offset(FRAME as isize).cast::<*mut Exit>().read())
+        },
+    };
+    let exit = unsafe { &mut *exit };
     exit.why = why;
     exit.pc = Some(get(c.pc));
     exit.next = Some(next);
@@ -342,6 +378,11 @@ unsafe extern "C" fn correct(frame: *mut Frame) {
     f.float[to] = nan.result(f.float[to], nan.from.map(|r| f.float[r as usize]));
 }
 
+/// Leaves for a pc that has no region, after a guest return. The state has everything already.
+unsafe extern "C" fn lost(exit: *mut Exit) {
+    unsafe { *exit = Exit { why: Why::Left(Leave::Return), pc: None, next: None, cycles: 0 } };
+}
+
 /// Makes the jump whose distance is at `at` go to `to`. For [`Jump`](dragoon_runtime::Jump).
 ///
 /// Other threads run it meanwhile. They see the old or the new distance, but nothing in between, because all of it is in
@@ -367,6 +408,9 @@ pub(crate) struct Stubs {
     pub fma: usize,
     /// Corrects a result that is NaN. A [`Nan`] is on the stack, and gone afterwards. Keeps all other registers.
     pub nan: usize,
+    /// With [`calls`]: goes on at the pc in [`TEMP`], for guest returns to where no call has noted. The state has everything
+    /// but that pc.
+    pub search: usize,
 }
 
 /// The way in, and the stubs.
@@ -375,7 +419,22 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
     let state = |offset| Mem { base: RDI, index: None, disp: offset };
     SAVED.iter().for_each(|&r| a.push(r));
     a.push(RDX);
-    a.alu_imm(Alu::Sub, true, Rm::R(RSP), FRAME);
+    // Where the address of a stub goes.
+    let mut search = None;
+    if let Some(offset) = calls(s) {
+        // `DEEP` is right for the numbers from here on, whatever the stack was before.
+        a.mov(true, RAX, RSP);
+        a.alu_imm(Alu::And, true, Rm::R(RSP), -(2 << DEEP));
+        a.push(RAX);
+        a.push(RDX);
+        a.push_imm(-1);
+        a.imm(RAX, u64::MAX / 3);
+        search = Some(a.here() - 8);
+        a.push(RAX);
+        a.store(8, state(offset), RSP);
+    } else {
+        a.alu_imm(Alu::Sub, true, Rm::R(RSP), FRAME);
+    }
     if let Some(&offset) = s.layout.bases.first() {
         a.imm(TEMP, bias as u64);
         a.load(true, RAM, state(offset));
@@ -409,7 +468,13 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
     let here = a.here();
     a.patch(leave, here);
     a.load(true, RSP, int(RSP));
-    a.alu_imm(Alu::Add, true, Rm::R(RSP), FRAME + 8);
+    let out = a.here();
+    if calls(s).is_some() {
+        a.load(true, RSP, frame(offset_of!(Base, stack)));
+        a.alu_imm(Alu::Add, true, Rm::R(RSP), 8);
+    } else {
+        a.alu_imm(Alu::Add, true, Rm::R(RSP), FRAME + 8);
+    }
     SAVED.iter().rev().for_each(|&r| a.pop(r));
     a.imm(RAX, 0);
     a.ret();
@@ -490,11 +555,61 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
     a.alu_imm(Alu::Add, true, Rm::R(RSP), size - 8);
     a.ret_pop();
 
+    a.code.resize(a.code.len().next_multiple_of(32), 0xcc);
+    let start = a.here();
+    if let (Some(place), Some(offset)) = (search, calls(s)) {
+        let address = (memory.next() + start) as u64;
+        a.code[place..place + 8].copy_from_slice(&address.to_le_bytes());
+        find(&mut a, s, offset, out);
+    }
+
     let at = memory.add(&a.code);
     // What the code above does with its arguments is what `Entry` says.
     let entry = unsafe {
         std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut u8, usize, *mut MaybeUninit<Exit>) -> usize>(at)
     };
-    let [leave, cut, fma, nan] = [stub, cut, fma, nan].map(|x| at as usize + x);
-    (Entry(entry), Stubs { leave, cut, fma, nan })
+    let [leave, cut, fma, nan, search] = [stub, cut, fma, nan, start].map(|x| at as usize + x);
+    (Entry(entry), Stubs { leave, cut, fma, nan, search })
+}
+
+/// [`Stubs::search`]. `out` is the way back to whoever ran compiled code.
+fn find(a: &mut Asm, s: &Setup, calls: i32, out: usize) {
+    let state = |offset| Mem { base: STATE, index: None, disp: offset - STATE_BIAS };
+    let at = |base, disp| Mem { base, index: None, disp };
+    a.load(true, RSP, state(calls));
+    let none = match s.layout.links.expect("there are no calls without links") {
+        Links::Direct(links) => {
+            a.imm(RAX, links.start.wrapping_neg());
+            a.alu(Alu::Add, true, RAX, TEMP);
+            a.rorx(true, RAX, Rm::R(RAX), links.shift);
+            a.alu_imm(Alu::Cmp, true, Rm::R(RAX), links.count as i32);
+            let beyond = a.skip(Some(Cc::AE));
+            a.load(true, RCX, state(links.table));
+            a.load(true, RAX, Mem { index: Some((RAX, 3)), ..at(RCX, 0) });
+            a.test(true, RAX, RAX);
+            let empty = a.skip(Some(Cc::E));
+            a.jmp_rm(Rm::R(RAX));
+            [Some(beyond), Some(empty)]
+        }
+        Links::Hashed(links) => {
+            a.rorx(true, RAX, Rm::R(TEMP), links.shift);
+            a.alu_imm(Alu::And, false, Rm::R(RAX), (1 << links.bits) - 1);
+            a.shift_imm(Shift::Shl, false, RAX, 4);
+            a.alu_rm(Alu::Add, true, RAX, Rm::M(state(links.table)));
+            a.alu_rm(Alu::Cmp, true, TEMP, Rm::M(at(RAX, offset_of!(Link, pc) as i32)));
+            let other = a.skip(Some(Cc::NE));
+            a.jmp_rm(Rm::M(at(RAX, offset_of!(Link, code) as i32)));
+            [Some(other), None]
+        }
+    };
+    none.into_iter().flatten().for_each(|from| a.land(from));
+    a.store(8, state(s.layout.pc), TEMP);
+    a.imm(RAX, NO_NEXT);
+    a.store(8, state(s.layout.next), RAX);
+    a.alu_rm(Alu::Add, true, COUNT, Rm::M(state(s.layout.deadline)));
+    a.store(8, state(s.layout.cycles), COUNT);
+    a.load(true, RDI, at(RSP, offset_of!(Base, exit) as i32));
+    a.imm(RAX, lost as *const () as u64);
+    a.call_rm(Rm::R(RAX));
+    a.back(None, out);
 }

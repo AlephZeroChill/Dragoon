@@ -6,7 +6,6 @@
   measurements in Cemu-Poyo decide whether it is worth building. See
   [memory-ordering.md](memory-ordering.md#rounds-parallel-cores-with-rollback).
 - **How to keep guest memory order on AArch64** if cores run freely instead.
-- **Tail calls or host return prediction.** See [below](#one-entry-convention).
 - **Whether an AArch64 host can keep x86-64's rule for NaN cheaply.** The other way round costs a comparison for every
   result, see the [IR](ir.md#floating-point).
 
@@ -127,13 +126,14 @@ calling convention per host, so that changing level costs one jump.
   looking every pc up.
 - **A computed pc is looked up in a table.** Without links, game code runs [4.7 times slower](registers.md).
 
-**Open question:** jumping everywhere gives up the host's return prediction, which Poyo gets from real calls and
-returns. `leave call` and `leave return` keep both choices open. It matters little on a modern x86-64 CPU, which mispredicts
-less than 2% of these jumps when the benchmark repeats the same code. Smaller cores may be worse at it.
+**Jumps or real calls** is up to the emulator. Jumping everywhere gives up the host's return prediction. The benchmark hid
+that: it repeats the same code, and a modern x86-64 CPU mispredicts less than 2% of these jumps then. In a real game it was 41% of all
+returns. [Host calls and returns](x64.md#guest-calls-are-host-calls) bring that to 0.4%. On the test CPU it gained no time that could
+be measured, and it needs some of the caller's stack, so it is an option.
 
-**A list of return addresses did not help.** Calls noted where they return to, and returns compared that with the pc before
-looking it up. [Smash 4](cemu.md) took 3.25 to 3.32 ms per frame with it and 3.17 to 3.27 without, because its code grew by
-13%.
+**A list of return addresses beside the stack did not help.** Calls noted where they return to, and returns compared that with
+the pc before looking it up. [Smash 4](cemu.md) took 3.25 to 3.32 ms per frame with it and 3.17 to 3.27 without, because its
+code grew by 13%.
 
 ### The cycle counter lives in a host register
 

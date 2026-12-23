@@ -28,7 +28,10 @@ fn mixed() {
 
 #[test]
 fn links() {
-    jit::links(|setup| Box::new(Compiler::new(setup, Tuning { optimize: false, thorough_registers: true })), false);
+    jit::links(
+        |setup| Box::new(Compiler::new(setup, Tuning { optimize: false, thorough_registers: true })),
+        jit::Linking::Table,
+    );
 }
 
 #[test]

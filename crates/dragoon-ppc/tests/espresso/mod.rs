@@ -51,6 +51,8 @@ pub struct State {
     window: *mut u8,
     /// Shared, too.
     links: *mut u64,
+    /// Compiled code's own.
+    pub calls: u64,
     pub stop: AtomicU8,
     plan: Plan,
     /// Pages with compiled code that a store has changed.
@@ -130,6 +132,7 @@ impl Plan {
             stop: Some(offset_of!(State, stop) as i32),
             links: Some(Links::Direct(self.links())),
             patch: false,
+            calls: None,
         }
     }
 }
@@ -306,7 +309,8 @@ impl Jit {
         assert!(!mode.guard, "every address is plain memory here");
         let mode = mode.possible();
         let (guest, mut memory) = (plan.guest(), Memory::new(64 << 20));
-        let layout = Layout { patch: mode.link == Linking::Patch, ..plan.layout() };
+        let calls = (mode.link == Linking::Calls).then_some(offset_of!(State, calls) as i32);
+        let layout = Layout { patch: mode.link >= Linking::Patch, calls, ..plan.layout() };
         let mut compiler = mode.how.compiler(Setup { guest: guest.clone(), layout, handlers: handlers() });
         Self {
             guest,
@@ -458,6 +462,7 @@ impl Jit {
             if !careful {
                 self.link(s, pc, None);
             }
+            unsafe { c.region.retire() };
             self.old.push(c);
         }
     }
@@ -571,6 +576,7 @@ impl Window {
             stop: AtomicU8::new(0),
             plan: self.plan,
             changed: vec![],
+            calls: 0,
             device: Duration::ZERO,
         })
     }

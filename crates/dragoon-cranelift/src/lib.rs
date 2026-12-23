@@ -99,6 +99,7 @@ impl Backend for Compiler {
             assumptions: f.assumptions.clone(),
             cost,
             jumps: vec![],
+            landings: vec![],
             tables: Box::new(exits),
         }
     }

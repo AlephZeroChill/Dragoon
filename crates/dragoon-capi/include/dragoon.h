@@ -24,6 +24,9 @@ typedef struct dragoon_layout {
     int32_t stop;     /* uint8_t: another thread may set it to 1 to make dragoon_run come back */
     int32_t table;    /* uint64_t*: dragoon_table */
     int32_t memory;   /* uint8_t*: the host address of guest address 0. Not for 64-bit Arm */
+    /* uint64_t, for compiled code's own use, or 0 if there is none. With it guest calls and returns become calls and returns
+     * of the processor, which knows then where each one goes. dragoon_run then needs up to 16 KiB more of the stack. */
+    int32_t calls;
 } dragoon_layout;
 
 #define DRAGOON_NO_NEXT UINT64_MAX

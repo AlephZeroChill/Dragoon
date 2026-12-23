@@ -1,7 +1,8 @@
 //! Machine instructions with allocated registers to bytes, and exits to tables.
 
 use crate::asm::*;
-use crate::exits::{COUNT, Cold, EXTENDED, FRAME, FTEMP, Kind, Nan, NanOp, Place, RAM, STATE, STATE_BIAS, Stubs, TEMP};
+use crate::exits::{COUNT, Cold, DEEP, EXTENDED, FTEMP, Kind, Nan, NanOp, Place, RAM, STATE, STATE_BIAS, Stubs, TEMP};
+use crate::exits::{calls, frame};
 use crate::lower::{Code, Cond, M, Plan, Range, Stored, Target, Test, bias, host_order, needs, plan, range, simm};
 use dragoon_ir::guest::{Base, ByteMap, NanRule, Reg};
 use dragoon_ir::ir::{Access, Ask, Bin, Function, Leave, Op, Pc, Snap, Type, Value};
@@ -27,6 +28,11 @@ pub(crate) struct Emitted {
     pub faults: Vec<(usize, usize)>,
     /// Jumps to other regions: the pc, where the distance is, and where the exit is.
     pub jumps: Vec<(u64, usize, usize)>,
+    /// Jumps to where the guest comes back to from calls: the pc and where the distance is. Those that the region has an
+    /// entry for go there already, and come first.
+    pub landings: Vec<(u64, usize)>,
+    /// How many those are.
+    pub own: usize,
     /// The region's entries: the pc and where the code is.
     pub entries: Vec<(u64, usize)>,
     /// What helpers get to see, and where the code has its address.
@@ -38,6 +44,8 @@ pub(crate) struct Emitted {
 /// Rare parts of instructions, which come after everything else.
 #[derive(Clone, Copy, Debug)]
 enum Rare {
+    /// There is no room for another guest call, so those before are forgotten.
+    Deep,
     /// [`M::FWiden`] for a NaN: the result and the operand.
     Widen(u8, u8),
     /// [`M::FCut`] for a small number.
@@ -61,6 +69,8 @@ struct Emit<'a> {
     blocks: Vec<usize>,
     /// Jumps to rare parts, and where those go on.
     rare: Vec<(usize, Rare, usize)>,
+    /// Constants that [`Emit::write`] still has to write, and whether each is a vector.
+    large: Vec<(Mem, bool, u128)>,
     /// Added to a guest address to make up for the first space's moved pointer.
     unbias: i32,
     /// Whether the instruction before, in the same block, counted cycles: the flags then compare the counter with the
@@ -72,7 +82,7 @@ const UNKNOWN: usize = usize::MAX;
 
 pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
     // Spill slots beyond what every region has. The stack stays aligned to 16 bytes.
-    let extra = (o.num_spillslots * 8).saturating_sub(FRAME as usize).next_multiple_of(16) as i32;
+    let extra = (o.num_spillslots * 8).saturating_sub(frame(s) as usize).next_multiple_of(16) as i32;
     let unbias = bias(s).map_or(0, |b| -b as i32);
     let out = Emitted { extra, ..Emitted::default() };
     let mut e = Emit {
@@ -84,6 +94,7 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
         exits: vec![],
         jumps: vec![],
         rare: vec![],
+        large: vec![],
         blocks: vec![UNKNOWN; c.blocks.len()],
         unbias,
         ticked: false,
@@ -149,6 +160,7 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
         entries = pcs.iter().zip(c.succs(0)).map(|(&pc, to)| (pc, e.blocks[target[to.index()]])).collect();
     }
     e.out.entries = entries;
+    e.land();
     e.finish()
 }
 
@@ -322,9 +334,13 @@ impl Emit<'_> {
         (from, part)
     }
 
-    /// Writes an exit's registers to the state. Changes only the vector temporary.
-    fn write(&mut self, s: Snap, regs: &[Allocation]) {
+    /// Writes an exit's registers to the state. Changes the vector temporary and `free`, but that only when it has read all
+    /// of `regs`.
+    ///
+    /// `free` has the constant `last` afterwards, if there is one.
+    fn write(&mut self, s: Snap, regs: &[Allocation], free: u8, last: Option<u64>) {
         let (snap, map) = self.f.snap(s);
+        let mut large = std::mem::take(&mut self.large);
         let pcs = [Some(snap.pc), snap.next].iter().filter(|pc| matches!(pc, Some(Pc::Value(_)))).count();
         let mut regs = regs[pcs..].iter();
         let mut map = map.iter().peekable();
@@ -337,7 +353,7 @@ impl Emit<'_> {
                     let (from, _) = self.source(v);
                     let known = self.constant(from).is_some() || self.vector(from).is_some();
                     let reg = if known { None } else { regs.next().copied() };
-                    self.write_wide(to, from, reg);
+                    large.extend(self.write_wide(to, from, reg).map(|x| (to, true, x)));
                     continue;
                 }
                 Type::I64 => 8,
@@ -356,7 +372,10 @@ impl Emit<'_> {
                     (bytes, x) = (8, both);
                     map.next();
                 }
-                self.write_constant(bytes, to, x);
+                match (bytes, simm(x)) {
+                    (8, None) => large.push((to, false, x.into())),
+                    _ => self.asm().store_imm(bytes, to, x as i32),
+                }
                 continue;
             }
             if second == Some(0) && self.c.clean[v.0 as usize] {
@@ -378,10 +397,39 @@ impl Emit<'_> {
                 }
             }
         }
+        // One store each. Whoever reads the register next, such as a function its return address, would have to wait for
+        // two halves to reach the cache.
+        if let Some(i) = large.iter().position(|&(_, wide, x)| !wide && last == Some(x as u64)) {
+            large[i..].rotate_left(1);
+        }
+        let a = &mut self.out.asm;
+        let mut has = None;
+        for (to, wide, x) in large.drain(..) {
+            let (low, high) = (x as u64, (x >> 64) as u64);
+            a.imm(free, low);
+            has = (!wide).then_some(low);
+            if !wide {
+                a.store(8, to, free);
+                continue;
+            }
+            a.mov_to_vector(true, FTEMP, free);
+            if high == low {
+                a.v(v::ZIP_LOW[3], FTEMP, FTEMP, Rm::R(FTEMP));
+            } else if high != 0 {
+                a.imm(free, high);
+                a.v_imm(v::INSERT[3], FTEMP, FTEMP, Rm::R(free), 1);
+            }
+            a.v_store(to, FTEMP);
+        }
+        if let Some(x) = last.filter(|_| has != last) {
+            a.imm(free, x);
+        }
+        self.large = large;
     }
 
-    /// Writes a vector, or something smaller with zeros above it. That is a constant if it has no place.
-    fn write_wide(&mut self, to: Mem, v: Value, from: Option<Allocation>) {
+    /// Writes a vector, or something smaller with zeros above it. That is a constant if it has no place, and given back
+    /// unless it is 0.
+    fn write_wide(&mut self, to: Mem, v: Value, from: Option<Allocation>) -> Option<u128> {
         let wide = self.f.inst(v).ty != Some(Type::I32);
         let whole = self.f.inst(v).ty == Some(Type::V128);
         let constant = self.vector(v).or(self.constant(v).map(u128::from));
@@ -390,13 +438,8 @@ impl Emit<'_> {
         let mut reg = FTEMP;
         match (constant, from) {
             (Some(0), _) => a.fzero(FTEMP),
-            (Some(x), _) => {
-                // Like the exit's own constants, this one is not among those that `lower` knows.
-                for (i, half) in [x as u64, (x >> 64) as u64].into_iter().enumerate() {
-                    self.write_constant(8, Mem { disp: to.disp + 8 * i as i32, ..to }, half);
-                }
-                return;
-            }
+            // Like the exit's own constants, this one is not among those that `lower` knows.
+            (Some(x), _) => return Some(x),
             (_, Some(from)) => match from.as_reg() {
                 Some(r) if r.class() == RegClass::Int => a.mov_to_vector(wide, FTEMP, int(from)),
                 Some(_) if whole || zero => reg = float(from),
@@ -408,17 +451,7 @@ impl Emit<'_> {
             (None, None) => unreachable!(),
         }
         a.v_store(to, reg);
-    }
-
-    fn write_constant(&mut self, bytes: u8, to: Mem, x: u64) {
-        let a = &mut self.out.asm;
-        match (bytes, simm(x)) {
-            (8, None) => {
-                a.store_imm(4, to, x as i32);
-                a.store_imm(4, Mem { disp: to.disp + 4, ..to }, (x >> 32) as i32);
-            }
-            _ => a.store_imm(bytes, to, x as i32),
-        }
+        None
     }
 
     /// The end of a region: straight to the next one if the emulator's table has it.
@@ -437,12 +470,33 @@ impl Emit<'_> {
             }
         };
         let stop = matches!(how, Leave::Stop(_));
-        if let (true, Pc::Const(to), None, false) = (self.s.layout.patch, snap.pc, snap.next, stop) {
-            // The exit comes last, when there is nothing left to save.
-            self.write(s, regs);
+        let calls = calls(self.s).is_some();
+        // The engine uses a call that returns nowhere as a jump.
+        let back = if let Leave::Call(to) = how { Some(to).filter(|&to| calls && to != NO_NEXT) } else { None };
+        if let (Leave::Return, true, Pc::Value(_), None) = (how, calls, snap.pc, snap.next) {
+            self.write(s, regs, TEMP, None);
             self.tick(snap.cycles);
             give_back(self.asm());
-            let at = self.asm().jmp_later();
+            let a = &mut self.out.asm;
+            a.mov(true, TEMP, int(regs[0]));
+            a.alu_rm(Alu::Cmp, true, TEMP, Rm::M(Mem { base: RSP, index: None, disp: 8 }));
+            self.out.shared.push((a.jcc(Cc::NE), |s| s.search));
+            return a.ret();
+        }
+        if let (true, Pc::Const(to), None, false) = (self.s.layout.patch, snap.pc, snap.next, stop) {
+            // The exit comes last, when there is nothing left to save.
+            self.write(s, regs, TEMP, back);
+            self.tick(snap.cycles);
+            give_back(self.asm());
+            let at = match back {
+                Some(back) => {
+                    self.note(TEMP);
+                    let at = self.asm().call_later();
+                    self.come_back(back);
+                    at
+                }
+                None => self.asm().jmp_later(),
+            };
             let exit = self.out.cold.len();
             self.exits.push((at, exit as u32));
             self.out.jumps.push((to, at, exit));
@@ -465,10 +519,45 @@ impl Emit<'_> {
             },
         };
         self.exit(s, kind, regs);
-        self.write(s, regs);
+        // `to` may need the temporary. Nobody needs the other registers any more.
+        self.write(s, regs, RAX, back);
         self.tick(snap.cycles);
         give_back(self.asm());
-        self.asm().jmp_rm(to);
+        if let Some(back) = back {
+            self.note(RAX);
+            self.asm().call_rm(to);
+            self.come_back(back);
+        } else {
+            self.asm().jmp_rm(to);
+        }
+    }
+
+    /// Before a guest call: notes the pc in this register as the one to come back to.
+    fn note(&mut self, pc: u8) {
+        let a = &mut self.out.asm;
+        a.test_bit(RSP, DEEP);
+        let at = a.jcc(Cc::AE);
+        self.rare.push((at, Rare::Deep, a.here()));
+        a.push(pc);
+    }
+
+    /// After a guest call: goes on at the pc it has come back to.
+    fn come_back(&mut self, pc: u64) {
+        let a = &mut self.out.asm;
+        // For the stub, if there is no region.
+        a.pop(TEMP);
+        let at = a.jmp_later();
+        self.out.landings.push((pc, at));
+    }
+
+    /// Has guest calls come back to the region's own entries, where it has them.
+    fn land(&mut self) {
+        let own = |&(pc, at): &(u64, usize)| Some((at, self.out.entries.iter().find(|e| e.0 == pc)?.1));
+        let linked: Vec<_> = self.out.landings.iter().filter_map(own).collect();
+        linked.iter().for_each(|&(at, to)| self.out.asm.patch(at, to));
+        let entries = &self.out.entries;
+        self.out.landings.sort_by_key(|&(pc, _)| !entries.iter().any(|e| e.0 == pc));
+        self.out.own = linked.len();
     }
 
     /// Finds the region for a pc, which is in the first register if it is not constant, or goes to the exit made next.
@@ -1213,7 +1302,7 @@ impl Emit<'_> {
                 self.late(cycles);
                 self.exit(exit, Kind::Check, regs);
             }
-            M::Sync(exit) => self.write(exit, regs),
+            M::Sync(exit) => self.write(exit, regs, TEMP, None),
             M::Call { helper, n, ret, exit } => self.call(helper, exit, &regs[usize::from(ret) + n as usize..]),
             M::Compute(helper) => {
                 a.imm(RDI, 0);
@@ -1229,7 +1318,7 @@ impl Emit<'_> {
     /// Calls a helper with the state up to date but for what the exit says. Its arguments are where they belong. `regs` are
     /// the exit's.
     fn call(&mut self, helper: u16, s: Snap, regs: &[Allocation]) {
-        self.write(s, regs);
+        self.write(s, regs, TEMP, None);
         let (snap, _) = self.f.snap(s);
         let layout = &self.s.layout;
         let mut computed = regs.iter();
@@ -1351,6 +1440,7 @@ impl Emit<'_> {
             let start = a.here();
             a.patch(at, start);
             match rare {
+                Rare::Deep => a.load(true, RSP, state(calls(self.s).unwrap())),
                 Rare::Widen(to, from) => {
                     a.mov_from_vector(false, TEMP, from);
                     a.convert(true, to, from);

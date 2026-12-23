@@ -30,6 +30,8 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
             (99, 0, Live::Nowhere, true, Linking::Table),
             (99, 9, Live::Nowhere, true, Linking::Never),
             (200, 20, Live::Loops, false, Linking::Patch),
+            (some, 0, Live::Loops, true, Linking::Calls),
+            (200, 3, Live::Nowhere, true, Linking::Calls),
         ]
         .into_iter()
         .enumerate()

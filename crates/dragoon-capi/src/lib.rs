@@ -26,6 +26,7 @@ pub struct Offsets {
     pub stop: i32,
     pub table: i32,
     pub memory: i32,
+    pub calls: i32,
 }
 
 /// `dragoon_options`.
@@ -104,6 +105,7 @@ fn x64(decoder: Box<dyn Decoder>, options: &Options, start: u64, helpers: Vec<Co
         stop: Some(at.stop),
         links: Some(Links::Direct(Direct { table: at.table, start, count: 1 << 30, shift: 2 })),
         patch: true,
+        calls: (at.calls != 0).then_some(at.calls),
     };
     let config = Config {
         layout,

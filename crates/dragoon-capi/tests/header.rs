@@ -24,7 +24,7 @@ macro_rules! layout {
 #[test]
 fn the_header_matches() {
     let (rust, c) = layout! {
-        dragoon_layout = Offsets { cycles deadline pc next stop table memory }
+        dragoon_layout = Offsets { cycles deadline pc next stop table memory calls }
         dragoon_options = Options { layout user fetch memory threads margin }
         dragoon_event = Happened { kind reason }
         dragoon_stats = Stats {
@@ -87,6 +87,7 @@ struct State {
     next: u64,
     table: *mut u64,
     memory: *mut u8,
+    calls: u64,
     stop: u8,
 }
 
@@ -114,6 +115,7 @@ const LAYOUT: Offsets = Offsets {
     stop: offset_of!(State, stop) as i32,
     table: offset_of!(State, table) as i32,
     memory: offset_of!(State, memory) as i32,
+    calls: offset_of!(State, calls) as i32,
 };
 
 const REGISTERS: Registers = Registers {
@@ -306,13 +308,19 @@ unsafe extern "C" fn behind(_: *mut c_void, s: *mut u8, _: u64) -> u64 {
 /// A computed pc is looked up in the table, whatever it is.
 #[test]
 fn computed_jumps_find_their_region() {
+    for layout in [LAYOUT, Offsets { calls: 0, ..LAYOUT }] {
+        computed_jumps(layout);
+    }
+}
+
+fn computed_jumps(layout: Offsets) {
     let space = Memory::new();
     let put = |at: usize, words: &[u32]| {
         for (i, w) in words.iter().enumerate() {
             unsafe { space.0.byte_add(at + i * 4).cast::<u32>().write_unaligned(w.to_be()) };
         }
     };
-    let options = Options { layout: LAYOUT, user: space.0, fetch, memory: 32 << 20, threads: 0, margin: false };
+    let options = Options { layout, user: space.0, fetch, memory: 32 << 20, threads: 0, margin: false };
     let mut s = unsafe { std::mem::zeroed::<State>() };
     (s.next, s.deadline, s.reserve, s.memory) = (u64::MAX, 100_000, 1, space.0.cast());
     let made = unsafe { &mut *dragoon_ppc_new(&options, &REGISTERS, &[estimate; 2]) };
@@ -357,6 +365,7 @@ struct Arm {
     pc: u64,
     next: u64,
     table: *mut u64,
+    calls: u64,
     stop: u8,
 }
 
@@ -368,6 +377,7 @@ const ARM_LAYOUT: Offsets = Offsets {
     stop: offset_of!(Arm, stop) as i32,
     table: offset_of!(Arm, table) as i32,
     memory: i32::MIN,
+    calls: offset_of!(Arm, calls) as i32,
 };
 
 const ARM_REGISTERS: Arm64Registers = Arm64Registers {

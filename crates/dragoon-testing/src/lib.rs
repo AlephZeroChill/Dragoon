@@ -55,7 +55,7 @@ impl How {
 }
 
 /// How regions may jump to each other.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Debug)]
 pub enum Linking {
     /// Not at all.
     Never,
@@ -63,6 +63,8 @@ pub enum Linking {
     Table,
     /// Directly, or through the table if the pc is computed.
     Patch,
+    /// The same, but guest calls and returns are calls and returns of the host.
+    Calls,
 }
 
 /// How to compile.

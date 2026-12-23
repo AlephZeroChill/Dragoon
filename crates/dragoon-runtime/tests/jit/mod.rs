@@ -27,11 +27,25 @@ struct State {
     stop: u8,
     /// To the table of links, if they are direct.
     links: *mut u64,
-    pad: [u64; 6],
+    /// Compiled code's own, with calls.
+    calls: u64,
+    pad: [u64; 5],
     protect: [u8; 16],
 }
 
 const _: () = assert!(std::mem::offset_of!(State, regs) == 0 && std::mem::offset_of!(State, protect) == 0x100);
+
+/// How regions may go to each other.
+#[allow(dead_code, reason = "not every backend can do all of it")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Linking {
+    /// Through a table, if at all.
+    Table,
+    /// Also with jumps that a linker changes.
+    Patch,
+    /// And guest calls are calls of the host.
+    Calls,
+}
 
 /// What handlers need beyond the state.
 struct Outside {
@@ -47,6 +61,7 @@ static LAYOUT: LazyLock<Layout> = LazyLock::new(|| Layout {
     stop: Some(std::mem::offset_of!(State, stop) as i32),
     links: None,
     patch: false,
+    calls: None,
 });
 
 /// Guest byte order to host words and back.
@@ -205,10 +220,12 @@ struct Runner {
 }
 
 impl Runner {
-    fn new(backend: impl FnOnce(Setup) -> Box<dyn Backend>, links: Option<Links>, patch: bool) -> Self {
+    fn new(backend: impl FnOnce(Setup) -> Box<dyn Backend>, links: Option<Links>, link: Linking) -> Self {
         let handlers = Handlers { load, store, helpers: vec![mix, blend64, blend32] };
+        let patch = link != Linking::Table;
+        let calls = (link == Linking::Calls).then_some(std::mem::offset_of!(State, calls) as i32);
         let mut compiler =
-            backend(Setup { guest: guest(), layout: Layout { links, patch, ..LAYOUT.clone() }, handlers });
+            backend(Setup { guest: guest(), layout: Layout { links, patch, calls, ..LAYOUT.clone() }, handlers });
         let mut spaces = [vec![0u64; 512 + 8], vec![0u64; 32], vec![0u64; 0x1100 / 8]];
         let mut out = Box::new(Outside { world: World::default() });
         let mut state = Box::new(State {
@@ -221,7 +238,8 @@ impl Runner {
             outside: &raw mut *out,
             stop: 0,
             links: std::ptr::null_mut(),
-            pad: [0; 6],
+            calls: 0,
+            pad: [0; 5],
             protect: [0; 16],
         });
         let mut memory = Memory::new(1 << 20);
@@ -261,7 +279,7 @@ impl Runner {
 /// Runs the programs of these seeds.
 pub fn programs(backend: impl FnOnce(Setup) -> Box<dyn Backend>, seeds: std::ops::Range<u64>) {
     let g = guest();
-    let mut runner = Runner::new(backend, None, false);
+    let mut runner = Runner::new(backend, None, Linking::Table);
     let mut seen = Seen::default();
     for seed in seeds.clone() {
         let mut rng = Rng(seed);
@@ -301,8 +319,11 @@ pub fn programs(backend: impl FnOnce(Setup) -> Box<dyn Backend>, seeds: std::ops
 }
 
 /// Leaves regions for pcs that have a link and for others: beyond the table, misaligned, with an empty entry, or with
-/// another pc's. With `patch`, also through jumps that are linked before or after there is a region, and unlinked.
-pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>, patch: bool) {
+/// another pc's. Unless only by table, also through jumps that are linked before or after there is a region, and unlinked.
+/// With calls, those by table are returns that belong to no call.
+pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>, link: Linking) {
+    let patch = link != Linking::Table;
+    let how = if link == Linking::Calls { Leave::Return } else { Leave::Jump };
     const MADE: Leave = Leave::Stop(9);
     let g = guest();
     // The hashed table is in the memory of the second space, whose pointer then serves for it.
@@ -313,7 +334,7 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>, patch: bool) {
     let hashed = Links::Hashed(Hashed { table, bits: 4, shift: 2 });
     let starts = [0, 0x8000_1000, 0xffff_ffff_8000_1000];
     for (start, links) in starts.into_iter().flat_map(|s| [(s, direct(s)), (s, hashed)]) {
-        let mut r = Runner::new(&mut backend, Some(links), patch);
+        let mut r = Runner::new(&mut backend, Some(links), link);
         let mut b = Builder::new(&g, 0x40);
         let v = b.iconst(Type::I32, 77);
         b.write(Reg(3), v);
@@ -353,10 +374,10 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>, patch: bool) {
                 let v = b.read(Reg(if wide { 8 } else { 0 }));
                 b.cycles(5);
                 if computed {
-                    b.leave_to(Leave::Jump, v);
+                    b.leave_to(how, v);
                 } else {
                     b.at(to);
-                    b.leave(Leave::Jump);
+                    b.leave(how);
                 }
                 let region = r.compile(&b.finish());
                 let place = (0..16).find(|&i| pc(i) == to);
@@ -366,7 +387,7 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>, patch: bool) {
                     (r.state.regs[0], r.state.regs[8]) = (to, to);
                     r.state.cycles = 0;
                     let why = unsafe { r.entry.run(&region, (&raw mut *r.state).cast(), &LAYOUT) };
-                    let want = if linked { (Why::Left(MADE), 0x40, 77) } else { (Why::Left(Leave::Jump), to, 0) };
+                    let want = if linked { (Why::Left(MADE), 0x40, 77) } else { (Why::Left(how), to, 0) };
                     let got = (why, r.state.pc, r.state.regs[3]);
                     assert_eq!(got, want, "{links:?}, {start:x} to {to:x}, computed {computed}, wide {wide}, {when}");
                     assert_eq!(r.state.cycles, 5, "{when}");
@@ -394,11 +415,163 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>, patch: bool) {
     }
 }
 
+/// Guest calls as calls of the host. The table is empty, so a return that goes on has found its way without it.
+#[allow(dead_code, reason = "not every backend has them")]
+pub fn calls(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
+    const CALLER: u64 = 0x100;
+    const BACK: u64 = 0x110;
+    const FUNCTION: u64 = 0x200;
+    const ELSEWHERE: u64 = 0x300;
+    const DEEP: u64 = 0x400;
+    const DONE: Leave = Leave::Stop(9);
+    let g = guest();
+    let mut places = [0u64; 0x200];
+    let table = std::mem::offset_of!(State, links) as i32;
+    let links = Links::Direct(Direct { table, start: 0, count: 0x200, shift: 2 });
+    let mut r = Runner::new(backend, Some(links), Linking::Calls);
+    r.state.links = places.as_mut_ptr();
+    // How often each piece ran is in a register of its own.
+    let count = |b: &mut Builder, n: u16| {
+        let v = b.read(Reg(n));
+        let v = b.bin_imm(Bin::Add, v, 1);
+        b.write(Reg(n), v);
+        b.cycles(1);
+    };
+    // Goes to where the ninth register says.
+    let mut b = Builder::new(&g, FUNCTION);
+    count(&mut b, 1);
+    let v = b.read(Reg(9));
+    b.leave_to(Leave::Return, v);
+    let function = r.compile(&b.finish());
+    let caller = |to: Option<Reg>, back: bool| {
+        let mut b = Builder::new(&g, CALLER);
+        let (first, second) = (b.block(), b.block());
+        b.enter(&[(CALLER, first), (if back { BACK } else { ELSEWHERE }, second)]);
+        b.switch(first);
+        count(&mut b, 0);
+        match to {
+            Some(to) => {
+                let to = b.read(to);
+                b.leave_to(Leave::Call(BACK), to);
+            }
+            None => {
+                b.at(FUNCTION);
+                b.leave(Leave::Call(BACK));
+            }
+        }
+        b.switch(second);
+        count(&mut b, 2);
+        b.at(if back { BACK } else { ELSEWHERE });
+        b.leave(DONE);
+        b.finish()
+    };
+    let mut linker = Linker::default();
+    unsafe { linker.link(FUNCTION, Some(function.address)) };
+    let run = |r: &mut Runner, region: &Region, to: u64| {
+        r.state.regs = [0; 16];
+        (r.state.regs[8], r.state.regs[9], r.state.cycles) = (FUNCTION, to, 0);
+        let why = unsafe { r.entry.run(region, (&raw mut *r.state).cast(), &LAYOUT) };
+        let times = [0, 1, 2].map(|i| r.state.regs[i]);
+        assert_eq!(r.state.cycles, times.iter().sum());
+        assert_eq!(r.state.next, NO_NEXT);
+        (why, r.state.pc, times)
+    };
+    // First one that the linker knows, then one that only the table does.
+    for to in [None, Some(Reg(8))] {
+        if to.is_some() {
+            places[FUNCTION as usize / 4] = function.address as u64;
+        }
+        let region = r.compile(&caller(to, true));
+        assert_eq!((region.jumps.len(), region.landings.len()), (usize::from(to.is_none()), 1));
+        let left = Why::Left(Leave::Call(BACK));
+        if to.is_none() {
+            assert_eq!(run(&mut r, &region, BACK), (left, FUNCTION, [1, 0, 0]), "not linked");
+        }
+        unsafe { linker.add(&region) };
+        let good = (Why::Left(DONE), BACK, [1, 1, 1]);
+        assert_eq!(run(&mut r, &region, BACK), good);
+        let lost = |pc| (Why::Left(Leave::Return), pc, [1, 1, 0]);
+        for wrong in [ELSEWHERE, BACK + 4, BACK ^ 1 << 32, 0, u64::MAX] {
+            assert_eq!(run(&mut r, &region, wrong), lost(wrong), "back to somewhere else");
+        }
+        assert_eq!(run(&mut r, &region, BACK), good, "after that");
+        places[ELSEWHERE as usize / 4] = region.at(BACK).unwrap() as u64;
+        assert_eq!(run(&mut r, &region, ELSEWHERE), good, "there is a region somewhere else");
+        places[ELSEWHERE as usize / 4] = 0;
+        unsafe { region.retire() };
+        assert_eq!(run(&mut r, &region, BACK), lost(BACK), "not valid any more");
+        // Without a place of its own to come back to, it goes where the linker says.
+        let region = r.compile(&caller(to, false));
+        assert_eq!((region.jumps.len(), region.landings.len()), (1 + usize::from(to.is_none()), 0));
+        unsafe { linker.add(&region) };
+        assert_eq!(run(&mut r, &region, BACK), lost(BACK), "nothing to come back to");
+        unsafe { linker.link(BACK, region.at(ELSEWHERE)) };
+        assert_eq!(run(&mut r, &region, BACK), (Why::Left(DONE), ELSEWHERE, [1, 1, 1]), "it is there now");
+        unsafe { linker.link(BACK, None) };
+        assert_eq!(run(&mut r, &region, BACK), lost(BACK), "gone again");
+    }
+    // Two calls one after the other. After the first the region goes on itself, after the second another one has to.
+    for order in [[CALLER, BACK], [BACK, CALLER]] {
+        let mut b = Builder::new(&g, order[0]);
+        let blocks = order.map(|pc| (pc, b.block()));
+        b.enter(&blocks);
+        for (pc, block) in blocks {
+            let back = if pc == CALLER { BACK } else { ELSEWHERE };
+            b.switch(block);
+            count(&mut b, 0);
+            let to = b.iconst(Type::I64, back);
+            b.write(Reg(9), to);
+            b.at(FUNCTION);
+            b.leave(Leave::Call(back));
+        }
+        let region = r.compile(&b.finish());
+        assert_eq!((region.jumps.len(), region.landings.len()), (3, 1));
+        unsafe { linker.add(&region) };
+        r.state.regs = [0; 16];
+        r.state.cycles = 0;
+        let why = unsafe { r.entry.run_at(region.at(CALLER).unwrap(), (&raw mut *r.state).cast(), &LAYOUT) };
+        assert_eq!((why, r.state.pc), (Why::Left(Leave::Return), ELSEWHERE));
+        assert_eq!((r.state.regs[0], r.state.regs[1], r.state.cycles), (2, 2, 4), "{order:x?}");
+    }
+    // A function that calls itself. When there is no room for more calls, those so far are forgotten.
+    let mut b = Builder::new(&g, DEEP);
+    let (first, second) = (b.block(), b.block());
+    b.enter(&[(DEEP, first), (BACK, second)]);
+    b.switch(first);
+    let (more, end) = (b.block(), b.block());
+    let left = b.read(Reg(3));
+    let zero = b.iconst(Type::I32, 0);
+    let any = b.cmp(Cmp::Ne, left, zero);
+    b.branch(any, more, end);
+    b.switch(more);
+    let left = b.bin_imm(Bin::Sub, left, 1);
+    b.write(Reg(3), left);
+    b.at(DEEP);
+    b.leave(Leave::Call(BACK));
+    for (block, n) in [(end, 1), (second, 2)] {
+        b.switch(block);
+        count(&mut b, n);
+        let v = b.read(Reg(9));
+        b.leave_to(Leave::Return, v);
+    }
+    let region = r.compile(&b.finish());
+    unsafe { linker.add(&region) };
+    unsafe { linker.link(DEEP, Some(region.address)) };
+    for n in [0, 1, 2, 100, 254, 255, 256, 257, 510, 511, 10_000] {
+        r.state.regs = [0; 16];
+        (r.state.regs[3], r.state.regs[9], r.state.cycles) = (n, BACK, 0);
+        let why = unsafe { r.entry.run_at(region.at(DEEP).unwrap(), (&raw mut *r.state).cast(), &LAYOUT) };
+        let known = if n == 0 { 0 } else { (n - 1) % 255 + 1 };
+        assert_eq!((why, r.state.pc), (Why::Left(Leave::Return), BACK));
+        assert_eq!([1, 2, 3].map(|i| r.state.regs[i]), [1, known, 0], "{n} deep");
+    }
+}
+
 /// Runs small regions that together have every operation, on every pair of [`AWKWARD`] values, in registers and as
 /// constants, against the evaluator.
 pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
     let g = guest();
-    let mut r = Runner::new(backend, None, false);
+    let mut r = Runner::new(backend, None, Linking::Table);
     let (narrow, wide) = AWKWARD;
     let wide_values = wide;
     let pairs = || (0..26).flat_map(|i| (0..26).map(move |j| (i, j)));

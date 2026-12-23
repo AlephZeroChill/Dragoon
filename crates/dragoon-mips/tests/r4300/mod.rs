@@ -39,6 +39,8 @@ pub struct State {
     pub next: u64,
     ram: *mut u8,
     links: *const Link,
+    /// Compiled code's own.
+    calls: u64,
     /// The pcs of accesses with a check of their own, if the others may fault.
     own: *const HashSet<u64>,
     /// The pc of one that should have a check of its own, or 0.
@@ -85,6 +87,7 @@ static LAYOUT: LazyLock<Layout> = LazyLock::new(|| Layout {
     stop: None,
     links: Some(Links::Hashed(LINKS)),
     patch: false,
+    calls: None,
 });
 
 impl State {
@@ -624,7 +627,11 @@ impl Jit {
         }
         let setup = Setup {
             guest: guest.clone(),
-            layout: Layout { patch: mode.link == Linking::Patch, ..LAYOUT.clone() },
+            layout: Layout {
+                patch: mode.link >= Linking::Patch,
+                calls: (mode.link == Linking::Calls).then_some(offset_of!(State, calls) as i32),
+                ..LAYOUT.clone()
+            },
             handlers,
         };
         let (mut compiler, mut memory) = (mode.how.compiler(setup), Memory::new(16 << 20));
@@ -754,6 +761,7 @@ impl Jit {
             }
         }
         known.linker.forget(&region);
+        unsafe { region.retire() };
     }
 
     /// Runs until the deadline passes or the pc is [`HALT`].

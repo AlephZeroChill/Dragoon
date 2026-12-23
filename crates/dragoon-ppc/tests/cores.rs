@@ -186,7 +186,7 @@ const MODE: Mode = Mode {
     how: X64,
 };
 
-fn cores(how: How) {
+fn cores(how: How, link: Linking) {
     let (mut together, mut alone) = (Window::new(PLAN), Window::new(PLAN));
     code(&mut together);
     code(&mut alone);
@@ -199,7 +199,7 @@ fn cores(how: How) {
     };
     let mut got: Vec<_> = (0..4).map(|i| core(&mut together, i)).collect();
     let stops = got.iter().map(|s| unsafe { AtomicU8::from_ptr(s.stop.as_ptr()) }).collect();
-    let mut jit = Jit::new(Mode { how, ..MODE }, PLAN, WRITER..READER + 0x1000);
+    let mut jit = Jit::new(Mode { how, link, ..MODE }, PLAN, WRITER..READER + 0x1000);
     jit.several = true;
     let jit = Mutex::new(jit);
     let all = Shared { jit, inside: RwLock::new(()), stops, cycles: Default::default(), calls: 0.into() };
@@ -286,12 +286,13 @@ const CRANELIFT: How = How::Cranelift(dragoon_cranelift::Tuning { optimize: fals
 
 #[test]
 fn x64() {
-    cores(X64);
+    cores(X64, Linking::Patch);
+    cores(X64, Linking::Calls);
 }
 
 #[test]
 fn cranelift() {
-    cores(CRANELIFT);
+    cores(CRANELIFT, Linking::Patch);
 }
 
 #[test]
