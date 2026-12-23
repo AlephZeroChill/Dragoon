@@ -7,7 +7,7 @@
 mod machine;
 mod words;
 
-use dragoon_arm64::{INTERPRET, NOTHING, Step};
+use dragoon_arm64::{FlagsAt, INTERPRET, NOTHING, Step};
 use dragoon_ir::eval;
 use dragoon_ir::hash::Map;
 use dragoon_ir::ir::Leave;
@@ -146,9 +146,9 @@ fn near(pc: u64) -> bool {
     pc.wrapping_sub(CODE - 0x100) < 0x400 && pc.is_multiple_of(4)
 }
 
-/// A program that runs from this state without surprises, or nothing if there was one. Unless `exact`, no function gets flags
+/// A program that runs from this state without surprises, or nothing if there was one. Unless they may, no function gets flags
 /// from its caller or the other way round.
-fn program(rng: &mut Rng, ram: &Ram, start: &State, exact: bool) -> Option<Map<u64, u32>> {
+fn program(rng: &mut Rng, ram: &Ram, start: &State, flags: FlagsAt) -> Option<Map<u64, u32>> {
     let mut code = Map::default();
     let mut r = Reference { s: *start, memory: Copy::new(ram).into() };
     let length = 1 + rng.below(24) as usize;
@@ -186,7 +186,7 @@ fn program(rng: &mut Rng, ram: &Ram, start: &State, exact: bool) -> Option<Map<u
             },
         };
         code.insert(pc, w);
-        compare = !exact && drops_flags(w);
+        compare = flags == FlagsAt::Functions && drops_flags(w);
         let more = r.step(w);
         if r.memory.outside.get() || !near(r.s.pc) {
             // A loop has changed its address or its target.
@@ -226,11 +226,11 @@ fn shape(rng: &mut Rng) -> Shape {
 /// Runs a random program in all ways. `show` prints it.
 fn check(seed: u64, runner: &mut Runner, pristine: &[u8], seen: &mut Seen, show: bool) {
     let mut rng = Rng(seed);
-    let exact = rng.below(2) == 0;
+    let flags = [FlagsAt::Functions, FlagsAt::Calls, FlagsAt::Ends][rng.below(3) as usize];
     let (start, code) = loop {
         runner.ram.0.copy_from_slice(pristine);
         let start = state(&mut rng, &runner.ram);
-        if let Some(code) = program(&mut rng, &runner.ram, &start, exact) {
+        if let Some(code) = program(&mut rng, &runner.ram, &start, flags) {
             break (start, code);
         }
     };
@@ -240,13 +240,13 @@ fn check(seed: u64, runner: &mut Runner, pristine: &[u8], seen: &mut Seen, show:
         all.iter().map(|(pc, w)| format!("{pc:x}: {w:08x}\n")).collect::<String>()
     };
     if show {
-        println!("exact: {exact}, {start:x?}\n{}", listing());
+        println!("{flags:?}, {start:x?}\n{}", listing());
     }
     let shape = shape(&mut rng);
     let mut reference = Reference { s: start, memory: Copy::new(&runner.ram).into() };
     let mut s = start;
     loop {
-        let f = runner.lift(&code, s.pc, shape, exact);
+        let f = runner.lift(&code, s.pc, shape, flags);
         if show {
             println!("{}", f.display(&runner.guest));
         }
@@ -263,7 +263,7 @@ fn check(seed: u64, runner: &mut Runner, pristine: &[u8], seen: &mut Seen, show:
                 format!("[{at:#x}]: {:#x}, evaluated {:#x}, compiled {:#x}", there[i], bytes[i], runner.ram.0[i])
             });
             panic!(
-                "SEED={seed} {what}, {how:?} and {why:?}, exact: {exact}, {shape:?}\n{}\n{}\nfrom {:x?}\n{}\n{}",
+                "SEED={seed} {what}, {how:?} and {why:?}, {flags:?}, {shape:?}\n{}\n{}\nfrom {:x?}\n{}\n{}",
                 differences(want, got),
                 differ.unwrap_or_default(),
                 from,
@@ -280,7 +280,7 @@ fn check(seed: u64, runner: &mut Runner, pristine: &[u8], seen: &mut Seen, show:
             seen.instructions += 1;
         }
         let mut want = reference.s;
-        if !exact {
+        if flags != FlagsAt::Ends {
             want.flags = evaluated.flags;
         }
         if want != evaluated || bytes != *reference.memory.bytes.borrow() {

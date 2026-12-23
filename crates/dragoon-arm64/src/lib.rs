@@ -30,7 +30,7 @@ use dragoon_ir::ir::Type;
 #[cfg(target_arch = "x86_64")]
 pub use host::Host;
 pub use interpreter::{Memory, Registers, Step, step};
-pub use lift::lift;
+pub use lift::{FlagsAt, lift};
 
 /// The reason in `Leave::Stop` when the emulator must run the next instruction.
 pub const INTERPRET: u32 = 0;

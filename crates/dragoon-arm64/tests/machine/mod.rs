@@ -273,8 +273,8 @@ impl Runner {
         Self { guest, ram, marks, compiler, memory, entry }
     }
 
-    pub fn lift(&self, code: &Map<u64, u32>, pc: u64, shape: Shape, exact: bool) -> Function {
-        let mut f = lift(&self.guest, &|pc| code.get(&pc).copied(), pc, shape, exact);
+    pub fn lift(&self, code: &Map<u64, u32>, pc: u64, shape: Shape, flags: FlagsAt) -> Function {
+        let mut f = lift(&self.guest, &|pc| code.get(&pc).copied(), pc, shape, flags);
         if self.marks.is_some() && shape.follow {
             dragoon_ir::checks::merge(&self.guest, &mut f, &|_| false);
         }

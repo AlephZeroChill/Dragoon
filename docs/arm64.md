@@ -22,8 +22,15 @@ Almost every AArch64 compare is followed by one branch that uses it. So the deco
 compared, and a branch, selection or addition with carry makes the condition it needs from that.
 
 The flags are only written where somebody may read them later. The decoder looks up to 32 instructions ahead to find out.
-**They count as lost at calls and returns,** which is what the calling convention says and all compilers rely on. Code
-written by hand may not. `exact` turns this off, and then the flags are right wherever a region ends.
+How far they have to be right is the emulator's choice, `FlagsAt`:
+
+- **`Functions`: they count as lost at calls and returns.** That is what the calling convention says, and the fastest.
+- **`Calls`: they pass through calls and returns.** Compilers may do that inside of one program. One that makes code small
+  moves instructions that several places share to a function of their own, and that may be a comparison without the branch
+  that uses it. A large plugin for a Switch game had this in about 2,000 places.
+- **`Ends`: they are right wherever a region ends.** For comparing with something else, such as an interpreter.
+
+From C, `passes` says for an address whether its code is of the second kind.
 
 ## What is left to the emulator
 

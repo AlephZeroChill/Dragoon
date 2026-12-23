@@ -1,13 +1,26 @@
 use crate::{Compute, Options, x64};
-use dragoon_arm64::{HELPERS, Host, Memory, Offsets, Step};
+use dragoon_arm64::{FlagsAt, HELPERS, Host, Memory, Offsets, Step};
 use dragoon_engine::{Context, Decoder, Engine};
 use dragoon_ir::guest::{Base, ByteMap, Space, Storage};
 use dragoon_ir::{Function, Guest, Shape, Type};
 use dragoon_runtime::Exit;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicU8, Ordering::Release};
 
+/// Whether functions may pass the flags to each other in the code at an address.
+pub type Passes = unsafe extern "C" fn(user: *mut c_void, pc: u64) -> bool;
+
 /// 64-bit Arm code whose addresses are those of this process, for the engine.
-struct Decode(Offsets, Option<ByteMap>);
+struct Decode {
+    at: Offsets,
+    marks: Option<ByteMap>,
+    passes: Option<Passes>,
+    user: *mut c_void,
+}
+
+// What belongs to the emulator may be used on any thread: see `dragoon.h`.
+unsafe impl Send for Decode {}
+unsafe impl Sync for Decode {}
 
 impl Decoder for Decode {
     fn guest(&self) -> Guest {
@@ -21,10 +34,10 @@ impl Decoder for Decode {
             unaligned: true,
             margin: false,
             guarded: false,
-            dirty: self.1,
+            dirty: self.marks,
             protect: None,
         };
-        dragoon_arm64::guest(self.0, memory)
+        dragoon_arm64::guest(self.at, memory)
     }
 
     unsafe fn context(&self, _: *const u8) -> Context {
@@ -39,7 +52,8 @@ impl Decoder for Decode {
         pc: u64,
         shape: Shape,
     ) -> Function {
-        dragoon_arm64::lift(guest, fetch, pc, shape, false)
+        let passes = self.passes.is_some_and(|passes| unsafe { passes(self.user, pc) });
+        dragoon_arm64::lift(guest, fetch, pc, shape, if passes { FlagsAt::Calls } else { FlagsAt::Functions })
     }
 }
 
@@ -151,10 +165,12 @@ pub unsafe extern "C" fn dragoon_arm64_new(
     registers: *const Arm64Registers,
     marks: *const Marks,
     code: u64,
+    passes: Option<Passes>,
 ) -> *mut Engine {
     let (options, at, marks) = unsafe { (&*options, Offsets::from(&*registers), marks.as_ref()) };
     let helpers: [Compute; 3] = [helper::<0>, helper::<1>, helper::<2>];
-    x64(Box::new(Decode(at, marks.map(Into::into))), options, code, helpers.into())
+    let decode = Decode { at, marks: marks.map(Into::into), passes, user: options.user };
+    x64(Box::new(decode), options, code, helpers.into())
 }
 
 /// Runs one instruction without the engine.

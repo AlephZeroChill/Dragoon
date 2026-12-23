@@ -449,6 +449,11 @@ const ARM_REGISTERS: Arm64Registers = Arm64Registers {
     value: offset_of!(Arm, value) as u32,
 };
 
+/// Where functions pass the flags to each other.
+unsafe extern "C" fn second_page(_: *mut c_void, pc: u64) -> bool {
+    pc & !0xfff == WINDOW + 0x2000
+}
+
 /// Where compiled code may be, and how much memory there is at both ends of that.
 const WINDOW: u64 = 0x31_0000_0000;
 const END: u64 = WINDOW + (4 << 30);
@@ -529,7 +534,7 @@ fn an_arm_program_runs() {
     put(END - 8, &[0x9100_0400, 0xd61f_0120]);
     s.pc = WINDOW + 0x1000;
     unsafe {
-        let made = dragoon_arm64_new(&options, &ARM_REGISTERS, &marks, WINDOW);
+        let made = dragoon_arm64_new(&options, &ARM_REGISTERS, &marks, WINDOW, Some(second_page));
         let e = &*made;
         s.table = dragoon_table(e);
         let interpret = || {
@@ -576,6 +581,17 @@ fn an_arm_program_runs() {
             s.x[9] = to;
             assert_eq!(dragoon_run(e, p), Happened { kind: 2, reason: 0 });
             assert_eq!((s.pc, s.x[0]), (to, 2), "{to:x}");
+        }
+
+        // cmp x0,#5; ret. Its caller goes on with b.eq +8; add x1,x1,#1; svc #0. These are two regions, since the first begins
+        // in the function, so the flags have to be in the state.
+        put(WINDOW + 0x2004, &[0x5400_0040, 0x9100_0421, 0xd400_0001]);
+        put(WINDOW + 0x2020, &[0xf100_141f, 0xd65f_03c0]);
+        for (x, adds) in [(5, 0), (6, 1), (5, 0)] {
+            (s.pc, s.x[0], s.x[1]) = (WINDOW + 0x2020, x, 0);
+            s.x[30] = WINDOW + 0x2004;
+            assert_eq!(dragoon_run(e, p), Happened { kind: 2, reason: 0 });
+            assert_eq!((s.pc, s.x[1]), (WINDOW + 0x200c, adds), "{x}");
         }
         dragoon_free(made);
     }

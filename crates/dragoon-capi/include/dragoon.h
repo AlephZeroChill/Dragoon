@@ -146,10 +146,13 @@ typedef struct dragoon_marks {
 
 /* An engine for such a processor. Its addresses are those of this process, and nothing checks them. Code is only compiled in
  * the 4 GiB from `code` on: dragoon_run comes back with DRAGOON_INTERPRET everywhere else. The host's floating-point unit must
- * round to nearest whenever it is called. The flags are only right where code that Clang or GCC makes could look at them,
- * so not at a function's start or after it has returned. `marks` may be NULL: then nothing is noted. */
+ * round to nearest whenever it is called. `marks` may be NULL: then nothing is noted.
+ * The flags are only right where code that follows the calling convention could look at them, so not at a function's start or
+ * after it has returned. Code that was made small may break that rule. `passes` tells whether the code at `pc` does, and there
+ * the flags are right in both places as well. Its first argument is the options' `user`, any thread may call it, and it
+ * must always say the same. NULL if no code does. */
 dragoon_engine *dragoon_arm64_new(const dragoon_options *options, const dragoon_arm64_registers *registers,
-                                  const dragoon_marks *marks, uint64_t code);
+                                  const dragoon_marks *marks, uint64_t code, bool (*passes)(void *user, uint64_t pc));
 
 /* What dragoon_arm64_interpret has found. */
 typedef enum dragoon_arm64_kind {

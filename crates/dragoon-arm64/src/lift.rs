@@ -13,11 +13,23 @@ use std::cell::RefCell;
 /// How far to look for an instruction that needs the flags or sets them.
 const AHEAD: u32 = 32;
 
+/// Where the flags in the guest state are right.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FlagsAt {
+    /// Where a later instruction of the same function may need them. Functions do not get flags from their callers and do not
+    /// return any, as the calling convention has it.
+    Functions,
+    /// Where any later instruction may need them. Functions may get flags and return them. Some compilers make code smaller by
+    /// moving what several places have in common into functions of their own, even between a comparison and its branch.
+    Calls,
+    /// Wherever a region ends.
+    Ends,
+}
+
 /// Decodes the code at `pc`. `fetch` gives the instruction at an address, or nothing if it must not be compiled.
 ///
-/// The flags in the guest state are only right where a later instruction may need them, unless `exact` is set. Functions do
-/// not get flags from their callers and do not return any.
-pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, pc: u64, shape: Shape, exact: bool) -> Function {
+/// `flags` says where the flags in the guest state are right.
+pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, pc: u64, shape: Shape, flags: FlagsAt) -> Function {
     let decoded = RefCell::new(Map::default());
     let insn = |pc: u64| *decoded.borrow_mut().entry(pc).or_insert_with(|| fetch(pc).map(|w| decode(w, pc)));
     let next = |pc: u64| {
@@ -37,7 +49,7 @@ pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, pc: u64, shape: Shape
         })
     };
     let out = Outline::new(shape, pc, &next);
-    let ahead = Ahead { insn: &insn, known: RefCell::default(), exact };
+    let ahead = Ahead { insn: &insn, known: RefCell::default(), right: flags };
 
     let mut b = Builder::new(g, pc);
     let blocks = out.blocks(&mut b);
@@ -116,13 +128,13 @@ fn writes_link(insn: Insn) -> bool {
 struct Ahead<'a> {
     insn: &'a dyn Fn(u64) -> Option<Insn>,
     known: RefCell<Map<u64, bool>>,
-    exact: bool,
+    right: FlagsAt,
 }
 
 impl Ahead<'_> {
     /// Whether an instruction from `pc` on may need the flags that are there now.
     fn needs(&self, pc: u64, left: &mut u32) -> bool {
-        if self.exact {
+        if self.right == FlagsAt::Ends {
             return true;
         }
         let (mut at, mut on_the_way) = (pc, vec![]);
@@ -149,9 +161,11 @@ impl Ahead<'_> {
                     break false;
                 }
                 Some(Insn::Simd(Simd::Compare { .. } | Simd::CompareIf { .. })) => break false,
-                Some(Insn::Jump { .. }) => break false,
+                Some(Insn::Jump { .. }) => break self.right != FlagsAt::Functions,
                 // Nobody knows who gets them after another computed jump.
-                Some(Insn::JumpTo { link, returns, .. }) => break !link && !returns,
+                Some(Insn::JumpTo { link, returns, .. }) => {
+                    break self.right != FlagsAt::Functions || !link && !returns;
+                }
                 Some(Insn::If { to, .. }) => {
                     if self.needs(to, left) {
                         break true;
@@ -521,7 +535,7 @@ impl Lift<'_> {
             self.b.switch(other);
             self.flags = flags;
         }
-        if !link && !returns || self.ahead.exact {
+        if !link && !returns || self.ahead.right != FlagsAt::Functions {
             self.write_flags();
         }
         self.b.poll_at(v);

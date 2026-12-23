@@ -5,7 +5,7 @@
 mod machine;
 mod words;
 
-use dragoon_arm64::{HELPERS, Host, INTERPRET, Memory, NOTHING, Step};
+use dragoon_arm64::{FlagsAt, HELPERS, Host, INTERPRET, Memory, NOTHING, Step};
 use dragoon_ir::Shape;
 use dragoon_ir::hash::Map;
 use dragoon_ir::ir::{Leave, Term};
@@ -134,7 +134,7 @@ fn unusual_numbers() {
             continue;
         }
         known += 1;
-        let f = runner.lift(&Map::from_iter([(0x1000, w)]), 0x1000, Shape::BEST, true);
+        let f = runner.lift(&Map::from_iter([(0x1000, w)]), 0x1000, Shape::BEST, FlagsAt::Ends);
         let region = runner.compile(&f);
         for (i, j) in (0..n).flat_map(|i| (0..n).map(move |j| (i, j))) {
             let number = |i: usize| match w >> 22 & 1 {
@@ -167,7 +167,7 @@ fn unknown_instructions() {
         let mut s = state(runner.ram.start() + 0x8000);
         let step = s.step(&memory, w);
         memory.undo();
-        let f = runner.lift(&Map::from_iter([(0x1000, w)]), 0x1000, Shape::BEST, true);
+        let f = runner.lift(&Map::from_iter([(0x1000, w)]), 0x1000, Shape::BEST, FlagsAt::Ends);
         let left = matches!(f.blocks[0].term, Term::Leave(Leave::Stop(INTERPRET), _)) && f.blocks[0].insts.is_empty();
         if step == Step::Done {
             known += u32::from(!left);
