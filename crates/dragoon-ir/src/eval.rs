@@ -183,8 +183,10 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                         let marks = g.spaces[acc.space.0 as usize].dirty;
                         let at = at.unwrap_or_else(|| panic!("v{} stores to protected memory", id.0));
                         let dirty = &m.spaces[acc.space.0 as usize].dirty;
-                        let marked = |d: ByteMap| dirty[entries(d, at, acc)].iter().all(|&x| x == 1);
+                        let marked = |d: ByteMap| (at..at + acc.bytes as usize).all(|b| covered(d, dirty, b));
                         assert!(marks.is_none_or(marked), "v{} stores to memory that is not marked", id.0);
+                    } else if let Some(at) = at {
+                        mark(g, m, acc, at);
                     }
                     if acc.bytes == 16 {
                         let Some(at) = at else {
@@ -193,11 +195,11 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                         };
                         for (i, half) in [value, (whole >> 64) as u64].into_iter().enumerate() {
                             let acc = Access { bytes: 8, ..acc };
-                            put(g, m, acc, at + 8 * i, half);
+                            put(m, acc, at + 8 * i, half);
                             host.stored(acc, addr.wrapping_add(8 * i as u64), half);
                         }
                     } else if let Some(at) = at {
-                        put(g, m, acc, at, value);
+                        put(m, acc, at, value);
                         host.stored(acc, addr, value);
                     } else if slow(f, &v, m, exit, |m| host.store(m, acc, addr, value)).is_none() {
                         return Exit::Slow;
@@ -218,7 +220,8 @@ pub fn run(g: &Guest, f: &Function, m: &mut Machine, host: &mut impl Host) -> Ex
                         host.stored(acc, addr, cut(new));
                     }
                     // Its entry is marked in any case.
-                    put(g, m, acc, at, if found == cut(old) { cut(new) } else { found });
+                    mark(g, m, acc, at);
+                    put(m, acc, at, if found == cut(old) { cut(new) } else { found });
                     found.into()
                 }
                 Op::Check { space, base, lo, hi, align, ask, exit } => {
@@ -367,7 +370,13 @@ fn entries(t: ByteMap, at: usize, acc: Access) -> std::ops::RangeInclusive<usize
     at >> t.shift..=(at + acc.bytes as usize - 1) >> t.shift
 }
 
-/// The same, if it takes the fast path.
+/// Whether a mark stands for the byte at `at`.
+fn covered(t: ByteMap, dirty: &[u8], at: usize) -> bool {
+    let entry = at >> t.shift;
+    dirty[entry] == 1 || at - (entry << t.shift) < t.beyond.into() && entry != 0 && dirty[entry - 1] == 1
+}
+
+/// The offset in plain memory of an access that takes the fast path.
 fn fast(g: &Guest, m: &Machine, acc: Access, addr: u64, store: bool) -> Option<usize> {
     let SpaceId(i) = acc.space;
     let at = plain(g, acc, addr)?;
@@ -378,11 +387,16 @@ fn fast(g: &Guest, m: &Machine, acc: Access, addr: u64, store: bool) -> Option<u
 }
 
 /// Stores to plain memory and marks it dirty.
-fn put(g: &Guest, m: &mut Machine, acc: Access, at: usize, value: u64) {
-    let space = &mut m.spaces[acc.space.0 as usize];
-    write(&mut space.bytes, acc, at, value);
-    if let Some(d) = g.spaces[acc.space.0 as usize].dirty {
-        space.dirty[entries(d, at, acc)].fill(1);
+fn put(m: &mut Machine, acc: Access, at: usize, value: u64) {
+    write(&mut m.spaces[acc.space.0 as usize].bytes, acc, at, value);
+}
+
+/// What a store that no check covers does to the dirty table.
+fn mark(g: &Guest, m: &mut Machine, acc: Access, at: usize) {
+    let s = &g.spaces[acc.space.0 as usize];
+    if let Some(d) = s.dirty {
+        let dirty = &mut m.spaces[acc.space.0 as usize].dirty;
+        d.points(0, acc.bytes.into(), s.align(acc.bytes)).for_each(|o| dirty[(at + o as usize) >> d.shift] = 1);
     }
 }
 
@@ -405,14 +419,14 @@ fn check(g: &Guest, m: &mut Machine, id: SpaceId, base: u64, (lo, hi): (i32, i32
         let at = if s.guarded {
             at(o).wrapping_sub(s.check_value) as u32 as usize
         } else {
-            (at(o) & s.offset_mask) as usize
+            (at(o) & s.offset_mask).wrapping_sub(if s.flat() { memory.start } else { 0 }) as usize
         };
         at >> t.shift
     };
     let zero = |x: Option<&u8>| if s.guarded { x.is_none_or(|&x| x == 0) } else { *x.unwrap() == 0 };
     let ok = s.protect.is_none_or(|t| (lo..hi).all(|o| zero(memory.protect.get(entry(t, o)))));
     if let (true, Some(t)) = (ok, s.dirty) {
-        for o in lo..hi {
+        for o in t.points(lo, hi, align) {
             match memory.dirty.get_mut(entry(t, o)) {
                 Some(x) => *x = 1,
                 None => assert!(s.guarded, "a check marks memory that is not there"),

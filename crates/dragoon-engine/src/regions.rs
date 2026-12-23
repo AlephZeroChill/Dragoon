@@ -1,6 +1,7 @@
 //! Compiling regions, and keeping what depends on what.
 
 use crate::{Context, Hook, Inner, Kind, ORIGINAL, ORIGINALLY, OWN, Replacement, Slot};
+use dragoon_ir::guest::Space;
 use dragoon_ir::hash::{Map, Set};
 use dragoon_ir::ir::{Cmp, Leave, Type};
 use dragoon_ir::{Builder, Function, Guest, Shape};
@@ -249,7 +250,8 @@ impl Inner {
                 let mut f = self.decoder.lift(&self.setup.guest, &fetch, context.as_ref(), pc, shape);
                 self.check(&f);
                 if kind == Kind::Usual {
-                    if self.setup.guest.spaces.iter().any(|s| s.piece().is_some() || s.open() && !s.flat()) {
+                    let merges = |s: &Space| s.piece().is_some() || s.open() && (!s.flat() || s.dirty.is_some());
+                    if self.setup.guest.spaces.iter().any(merges) {
                         dragoon_ir::checks::merge(&self.setup.guest, &mut f, &|_| false);
                     }
                     if let Some(least) = self.config.polls {

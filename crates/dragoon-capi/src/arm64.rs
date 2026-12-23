@@ -1,12 +1,13 @@
 use crate::{Compute, Options, x64};
-use dragoon_arm64::{HELPERS, Host, Offsets, Step};
+use dragoon_arm64::{HELPERS, Host, Memory, Offsets, Step};
 use dragoon_engine::{Context, Decoder, Engine};
-use dragoon_ir::guest::{Space, Storage};
+use dragoon_ir::guest::{Base, ByteMap, Space, Storage};
 use dragoon_ir::{Function, Guest, Shape, Type};
 use dragoon_runtime::Exit;
+use std::sync::atomic::{AtomicU8, Ordering::Release};
 
 /// 64-bit Arm code whose addresses are those of this process, for the engine.
-struct Decode(Offsets);
+struct Decode(Offsets, Option<ByteMap>);
 
 impl Decoder for Decode {
     fn guest(&self) -> Guest {
@@ -20,7 +21,7 @@ impl Decoder for Decode {
             unaligned: true,
             margin: false,
             guarded: false,
-            dirty: None,
+            dirty: self.1,
             protect: None,
         };
         dragoon_arm64::guest(self.0, memory)
@@ -76,6 +77,55 @@ impl From<&Arm64Registers> for Offsets {
     }
 }
 
+/// `dragoon_marks`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs, reason = "the header has them")]
+pub struct Marks {
+    pub table: i32,
+    pub shift: u32,
+    pub beyond: u32,
+}
+
+impl From<&Marks> for ByteMap {
+    fn from(m: &Marks) -> Self {
+        let (shift, beyond) = (m.shift.try_into().unwrap(), m.beyond.try_into().unwrap());
+        Self { base: Base::Zero, offset: m.table, shift, beyond }
+    }
+}
+
+/// This process's memory, for the interpreter.
+struct Marked(Host, Option<ByteMap>);
+
+impl Marked {
+    /// Marks what has been written.
+    fn mark(&self, addr: u64, bytes: u32) {
+        if let Some(t) = self.1 {
+            for o in t.points(0, bytes as i32, 1) {
+                let entry = i64::from(t.offset) + (addr.wrapping_add(o as u64) >> t.shift) as i64;
+                unsafe { AtomicU8::from_ptr(entry as *mut u8).store(1, Release) };
+            }
+        }
+    }
+}
+
+impl Memory for Marked {
+    fn load(&self, addr: u64, bytes: u32) -> u128 {
+        self.0.load(addr, bytes)
+    }
+
+    fn store(&self, addr: u64, bytes: u32, value: u128) {
+        self.0.store(addr, bytes, value);
+        self.mark(addr, bytes);
+    }
+
+    fn exchange(&self, addr: u64, bytes: u32, old: u128, new: u128) -> u128 {
+        let was = self.0.exchange(addr, bytes, old, new);
+        self.mark(addr, bytes);
+        was
+    }
+}
+
 /// `dragoon_arm64_step`.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -99,11 +149,12 @@ unsafe extern "C" fn helper<const N: usize>(_: *mut u8, _: *const Exit, a: u64, 
 pub unsafe extern "C" fn dragoon_arm64_new(
     options: *const Options,
     registers: *const Arm64Registers,
+    marks: *const Marks,
     code: u64,
 ) -> *mut Engine {
-    let (options, at) = unsafe { (&*options, Offsets::from(&*registers)) };
+    let (options, at, marks) = unsafe { (&*options, Offsets::from(&*registers), marks.as_ref()) };
     let helpers: [Compute; 3] = [helper::<0>, helper::<1>, helper::<2>];
-    x64(Box::new(Decode(at)), options, code, helpers.into())
+    x64(Box::new(Decode(at, marks.map(Into::into))), options, code, helpers.into())
 }
 
 /// Runs one instruction without the engine.
@@ -113,6 +164,7 @@ pub unsafe extern "C" fn dragoon_arm64_new(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dragoon_arm64_interpret(
     registers: *const Arm64Registers,
+    marks: *const Marks,
     state: *mut u8,
     pc: *mut u64,
     word: u32,
@@ -120,7 +172,7 @@ pub unsafe extern "C" fn dragoon_arm64_interpret(
     let at = Offsets::from(unsafe { &*registers });
     let step = unsafe {
         let r = dragoon_arm64::Registers::new(state, &at);
-        dragoon_arm64::step(&r, &Host::new(), &mut *pc, word)
+        dragoon_arm64::step(&r, &Marked(Host::new(), marks.as_ref().map(Into::into)), &mut *pc, word)
     };
     let (kind, number, line) = match step {
         Step::Done => (0, 0, 0),

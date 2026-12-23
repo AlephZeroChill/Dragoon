@@ -421,6 +421,7 @@ impl Lower<'_, '_> {
         match t.base {
             Base::State => self.state,
             Base::Memory => self.bases[space].unwrap(),
+            Base::Zero => unreachable!("this backend has no flat memory"),
         }
     }
 
@@ -732,6 +733,7 @@ impl Lower<'_, '_> {
     fn mark(&mut self, acc: Access, at: clif::Value, last: u8) {
         if let Some(d) = self.g.spaces[acc.space.0 as usize].dirty {
             let one = self.fb.ins().iconst(types::I8, 1);
+            let last = if u16::from(last) <= d.beyond { 0 } else { last };
             for e in self.entries(acc, d, at, last) {
                 self.fb.ins().store(TRUSTED, one, e, d.offset);
             }

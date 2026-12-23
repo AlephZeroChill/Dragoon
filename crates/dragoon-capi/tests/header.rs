@@ -491,10 +491,18 @@ fn an_arm_program_runs() {
     let mut s = unsafe { std::mem::zeroed::<Arm>() };
     (s.next, s.deadline, s.exclusive) = (u64::MAX, 1000, u64::MAX);
     let data = [0x1111_2222u64, 0x3333].map(u64::to_le);
-    #[repr(align(16))]
-    struct Data([u64; 2]);
-    let mut memory = Data(data);
-    s.x[1] = (&raw mut memory) as u64;
+    let memory = (WINDOW + 0x8000) as *mut [u64; 2];
+    unsafe { memory.write(data) };
+    s.x[1] = memory as u64;
+    // A mark for every 256 bytes, in the lower 2 GiB.
+    let table = Reserved::at(0x1000_0000, PART as usize).expect("something is there");
+    table.allow(0..PART as usize, Rights::Write);
+    let marks = Marks { table: (table.start() as i64 - (WINDOW >> 8) as i64) as i32, shift: 8, beyond: 128 };
+    let marked = || {
+        let all = unsafe { std::slice::from_raw_parts_mut(table.start(), 0x100) };
+        let found: Vec<usize> = (0..0x100).filter(|&i| std::mem::take(&mut all[i]) != 0).collect();
+        found
+    };
     s.v[1] = [2.5f64.to_bits(); 2];
     let p = (&raw mut s).cast::<u8>();
 
@@ -521,7 +529,7 @@ fn an_arm_program_runs() {
     put(END - 8, &[0x9100_0400, 0xd61f_0120]);
     s.pc = WINDOW + 0x1000;
     unsafe {
-        let made = dragoon_arm64_new(&options, &ARM_REGISTERS, WINDOW);
+        let made = dragoon_arm64_new(&options, &ARM_REGISTERS, &marks, WINDOW);
         let e = &*made;
         s.table = dragoon_table(e);
         let interpret = || {
@@ -529,7 +537,7 @@ fn an_arm_program_runs() {
             // Only now, since the engine changes it too.
             let s = &mut *p.cast::<Arm>();
             let word = (s.pc as *const u32).read();
-            let step = dragoon_arm64_interpret(&ARM_REGISTERS, p, &mut s.pc, word);
+            let step = dragoon_arm64_interpret(&ARM_REGISTERS, &marks, p, &mut s.pc, word);
             (step.kind, step.number, step.line, s.pc - WINDOW)
         };
         dragoon_hook_call(e, WINDOW + 0x3000, twice, 78 as *mut c_void);
@@ -544,15 +552,20 @@ fn an_arm_program_runs() {
         // Pairs are the interpreter's.
         assert_eq!(interpret(), (0, 0, 0, 0x1014));
         assert_eq!((s.x[3], s.x[4], s.exclusive), (data[0], data[1], s.x[1]));
+        assert_eq!(marked(), []);
         (s.x[3], s.x[4]) = (7, 8);
         assert_eq!(interpret(), (0, 0, 0, 0x1018));
-        assert_eq!((s.x[5], memory.0), (0, [7, 8]));
+        assert_eq!((s.x[5], memory.read(), marked()), (0, [7, 8], vec![0x80]));
+        // One store is compiled.
         assert_eq!(interpret(), (1, 7, 0, 0x1020));
-        assert_eq!((s.x[0], memory.0), (11, [11, 8]));
+        assert_eq!((s.x[0], memory.read(), marked()), (11, [11, 8], vec![0x80]));
         assert_eq!(interpret(), (2, 9, 0, 0x1020));
         s.pc += 4;
         assert_eq!(interpret(), (3, 0, s.x[1] & !63, 0x1028));
         assert_eq!(interpret(), (4, 0, 0, 0x1028));
+        // That store again, interpreted.
+        dragoon_arm64_interpret(&ARM_REGISTERS, &marks, p, &mut s.pc, 0xf900_0020);
+        assert_eq!((memory.read(), marked()), ([s.x[0], 8], vec![0x80]));
 
         // From one end to the other, until nothing is compiled any more: beyond the end, before the start, and at 0.
         for to in [END, WINDOW - 4, 0, u64::MAX - 3, WINDOW + 2] {

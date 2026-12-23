@@ -325,8 +325,10 @@ pub(crate) fn plan(s: &Setup, to: &Target, store: Option<bool>, float: bool) -> 
     let tables = [space.protect, space.dirty].map(|t| t.filter(|_| looks));
     let shifts = tables.map(|t| t.map(|t| t.shift));
     let same = shifts[0].is_none() || shifts[1].is_none() || shifts[0] == shifts[1];
-    let last = if align == 1 { i32::from(acc.bytes) - 1 } else { 0 };
-    if shifts != [None, None] && !(direct && same && last == 0) {
+    // One mark is enough if it stands for the last byte as well.
+    let near = space.protect.is_none() && space.dirty.is_some_and(|t| u16::from(acc.bytes) - 1 <= t.beyond);
+    let last = if align == 1 && !near { i32::from(acc.bytes) - 1 } else { 0 };
+    if shifts != [None, None] && !flat && !(direct && same && last == 0) {
         temps = 1;
     }
     if halves && store == Some(false) && !float {
@@ -346,11 +348,16 @@ pub(crate) fn needs(s: &Setup, r: &Range) -> [bool; 2] {
     }
     if r.ask == Ask::Tables {
         let tables = || [space.protect, space.dirty].into_iter().flatten();
-        let two = |t: ByteMap| t.points(r.lo, r.hi, r.align).nth(1).is_some();
+        let two = |t: ByteMap| !space.flat() && t.points(r.lo, r.hi, r.align).nth(1).is_some();
         return [r.space != 0 && tables().any(|t| t.base == Base::Memory), r.at.is_none() && tables().any(two)];
     }
     let large = |x| simm(x).is_none();
     [false, space.addr == Type::I64 && (large(space.check_value) || large(space.piece().unwrap()))]
+}
+
+/// Whether a check can find something wrong. If not, it only makes marks, and has no exit.
+pub(crate) fn fails(s: &Setup, r: &Range) -> bool {
+    r.ask != Ask::Tables || s.guest.spaces[r.space as usize].protect.is_some()
 }
 
 /// `x`, a value of this many bytes, as it is in host memory; or the other way round.
@@ -1418,7 +1425,9 @@ impl Lower<'_> {
                     let t = self.fresh(RegClass::Int);
                     ops.push(Operand::reg_temp(t));
                 }
-                self.exit(exit, &mut ops, false);
+                if fails(self.s, &range) {
+                    self.exit(exit, &mut ops, false);
+                }
                 self.push(M::Check(range, exit), &ops);
                 return;
             }

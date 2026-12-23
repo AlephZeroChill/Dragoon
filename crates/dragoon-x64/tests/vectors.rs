@@ -87,7 +87,8 @@ fn guest(flat: bool, nan: NanRule) -> Guest {
         },
         _ => (format!("v{i}"), Type::V128, i * 16),
     };
-    let table = |at: usize, shift| (!flat).then_some(ByteMap { base: Base::State, offset: at as i32, shift });
+    let table =
+        |at: usize, shift| (!flat).then_some(ByteMap { base: Base::State, offset: at as i32, shift, beyond: 0 });
     let space = Space {
         name: "ram".into(),
         addr: Type::I64,

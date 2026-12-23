@@ -206,8 +206,8 @@ pub fn guest() -> Guest {
                 unaligned: false,
                 margin: false,
                 guarded: false,
-                dirty: Some(ByteMap { base: Base::Memory, offset: 0x1000, shift: 6 }),
-                protect: Some(ByteMap { base: Base::State, offset: 0x100, shift: 8 }),
+                dirty: Some(ByteMap { base: Base::Memory, offset: 0x1000, shift: 6, beyond: 0 }),
+                protect: Some(ByteMap { base: Base::State, offset: 0x100, shift: 8, beyond: 0 }),
             },
             Space {
                 name: "pad".into(),
@@ -232,8 +232,8 @@ pub fn guest() -> Guest {
                 unaligned: true,
                 margin: false,
                 guarded: false,
-                dirty: Some(ByteMap { base: Base::Memory, offset: 0x1040, shift: 6 }),
-                protect: Some(ByteMap { base: Base::Memory, offset: -0x40, shift: 8 }),
+                dirty: Some(ByteMap { base: Base::Memory, offset: 0x1040, shift: 6, beyond: 0 }),
+                protect: Some(ByteMap { base: Base::Memory, offset: -0x40, shift: 8, beyond: 0 }),
             },
         ],
         helpers: vec![

@@ -17,7 +17,7 @@
 //! through this pass, which has the ordinary slow paths.
 
 use crate::cfg::Cfg;
-use crate::guest::{ByteMap, Guest, SpaceId};
+use crate::guest::{ByteMap, Guest, Space, SpaceId};
 use crate::ir::*;
 use crate::sem;
 use crate::signed::signed;
@@ -258,9 +258,11 @@ impl Pass<'_> {
     ) {
         let space = acc.space.0 as usize;
         let s = &self.g.spaces[space];
-        // If all addresses are good, the check of a whole range needs an entry that stops it from going past the end.
-        let open = s.open() && s.protect.is_some();
-        if s.piece().is_none() && !open {
+        // If all addresses are good, the check of a whole range needs an entry that stops it from going past the end. With the
+        // emulator's own addresses there is no end.
+        let open = s.open() && (s.protect.is_some() || s.flat() && s.dirty.is_some());
+        let store = matches!(f.inst(inst).op, Op::Store { .. });
+        if s.piece().is_none() && !open || s.flat() && !store {
             return;
         }
         let (bytes, align, offset) = (i64::from(acc.bytes), s.align(acc.bytes), i64::from(offset));
@@ -304,7 +306,7 @@ impl Pass<'_> {
             phase: start,
             near: 0,
             far: 0,
-            looks: if fixed.is_none() && bytes > align.into() { 2 } else { 1 },
+            looks: tables(s).map(|t| if fixed.is_some() { 1 } else { t.points(0, bytes as i32, align).count() }).sum(),
             before: None,
         };
         let address = (fixed.is_none() && !open).then(|| {
@@ -315,19 +317,18 @@ impl Pass<'_> {
                 (start - g.phase) % new.align.min(g.align) == 0 && (new.align <= g.align || g.block == block)
             })
         });
-        let tables =
-            (matches!(f.inst(inst).op, Op::Store { .. }) && (s.protect.is_some() || s.dirty.is_some())).then(|| {
-                (new.tables, new.lo, new.hi) = (true, start, start + bytes);
-                // A longer range would need more entries, and may not pay any more.
-                let span = s.protect.map_or(SPAN, |t| 1 << t.shift);
-                // There are entries for plain memory only, so the addresses must have been checked by then.
-                self.join(new, span, |p, g| {
-                    address.is_none_or(|a| {
-                        let a = &p.groups[a];
-                        if a.block == g.block { a.at <= g.at } else { p.cfg.dominates(a.block, g.block) }
-                    })
+        let tables = (store && tables(s).next().is_some()).then(|| {
+            (new.tables, new.lo, new.hi) = (true, start, start + bytes);
+            // A longer range would need more entries, and may not pay any more.
+            let span = s.protect.or(s.dirty.filter(|_| open)).map_or(SPAN, |t| 1 << t.shift);
+            // There are entries for plain memory only, so the addresses must have been checked by then.
+            self.join(new, span, |p, g| {
+                address.is_none_or(|a| {
+                    let a = &p.groups[a];
+                    if a.block == g.block { a.at <= g.at } else { p.cfg.dominates(a.block, g.block) }
                 })
-            });
+            })
+        });
         self.accesses.push(Covered { inst, address, tables });
     }
 
@@ -367,12 +368,13 @@ impl Pass<'_> {
     /// Whether one look at the tables for the whole group costs less than one for every access.
     fn pays(&self, g: &Group) -> bool {
         let s = &self.g.spaces[g.space];
-        let tables: Vec<ByteMap> = [s.protect, s.dirty].into_iter().flatten().collect();
-        let entries = |t: &ByteMap| match g.root {
-            FIXED => ((g.hi - 1) >> t.shift) - (g.lo >> t.shift) + 1,
-            _ => t.points(g.lo as i32, g.hi as i32, g.known_align()).count() as i64,
+        let entries = |t: ByteMap| match g.root {
+            FIXED if !s.flat() => (((g.hi - 1) >> t.shift) - (g.lo >> t.shift) + 1) as usize,
+            _ => t.points(0, (g.hi - g.lo) as i32, g.known_align()).count(),
         };
-        tables.iter().map(entries).sum::<i64>() < (g.looks * tables.len()) as i64
+        let all = tables(s).map(entries).sum::<usize>();
+        // Marks alone have no exit, so the group's own cost nothing more than those of its first access.
+        all < g.looks || all == g.looks && g.far > 0 && s.protect.is_none()
     }
 
     /// Puts the checks in, and notes at each access what they establish.
@@ -446,6 +448,11 @@ impl Pass<'_> {
     fn guarded(&self, g: &Group) -> bool {
         self.g.spaces[g.space].guarded
     }
+}
+
+/// The tables a store has to look at.
+fn tables(s: &Space) -> impl Iterator<Item = ByteMap> {
+    [s.protect, s.dirty].into_iter().flatten()
 }
 
 impl Group {

@@ -210,7 +210,10 @@ emulator. The first three are hints for prediction. Treating all of them as `jum
 An access takes the fast path if it is naturally aligned and `address & check_mask == check_value`. It then touches host
 memory at `address & offset_mask`. A store also needs a zero protection entry, and sets its dirty entry to 1. Byte order
 belongs to the access, so one guest may use both. The two tables are in the emulator's state structure or, if several
-cores share the memory, at a fixed distance from it.
+cores share the memory, at a fixed distance from it. [Flat memory](#flat-memory) has its dirty table at a place of its own.
+
+A dirty entry can stand for some more bytes behind its own (`beyond`). Then a small store needs one mark, wherever it starts,
+and so do several stores close together. Whoever reads the marks has to look at that part of the next entry's memory too.
 
 Everything else goes to the emulator's **slow path**, which receives the exact state from the snapshot and either:
 
@@ -232,8 +235,8 @@ is not plain, so the emulator runs the instruction.
 
 ### Open spaces
 
-A space can let accesses start anywhere (`unaligned`). A store then looks at and marks the entries of both its first and
-its last byte. Such an access reads on in host memory, even where the guest's addresses go round to the start. So the
+A space can let accesses start anywhere (`unaligned`). A store then looks at the entries of both its first and its last
+byte, and marks them, unless the first one stands for all of it. Such an access reads on in host memory, even where the guest's addresses go round to the start. So the
 emulator must have 7 more bytes behind plain memory, and one more entry behind each table.
 
 If in addition no address needs a check, the space is **open**: `address & offset_mask` is always somewhere in its window.
@@ -248,10 +251,16 @@ does this. Only an open space with all 32-bit addresses can have one.
 ### Flat memory
 
 An emulator may give the guest its own addresses, as some do for a 64-bit guest whose programs can lie anywhere. That is an
-open space where `offset_mask` has all bits set. An access is then a single instruction, without checks or tables. An
-address like `base + (index << 3) + 16` is part of it.
+open space where `offset_mask` has all bits set. An access is then a single instruction, without checks. An address like
+`base + (index << 3) + 16` is part of it.
 
-Wrong addresses fault, and changed code must be noticed in another way, such as the guest's own instructions for that.
+Wrong addresses fault. There is no protection table, so changed code must be noticed in another way, such as the guest's own
+instructions for that.
+
+**It can have dirty marks,** for savestates. As addresses may be anywhere, the table has a fixed place in the lower 2 GiB of
+the emulator's memory (`Base::Zero`): the entry is at `offset + (address >> shift)`. The entry for address 0 may lie below
+that, where nothing is. The emulator must have entries for all addresses the guest writes to and one more on each side, as a
+merged check can mark an entry that only a neighboring store would need. A mark costs a store three more instructions.
 
 ### Fences
 
@@ -264,7 +273,8 @@ Most accesses go through few registers with small offsets, so one `check` can st
 if the emulator asks for it:
 
 - **`check.address`** says that a range around a register is plain memory and starts at a multiple of the alignment.
-- **`check.tables`** says that such a range is unprotected, and marks it dirty.
+- **`check.tables`** says that such a range is unprotected, and marks it dirty. In flat memory it only marks, and never
+  leaves.
 
 An access that a check covers is *known*. It has no check of its own, and no exit either once both are established. The
 accesses themselves stay where they are. Offsets of 1 GiB and more never share a check.
@@ -278,13 +288,15 @@ This needs three promises from the emulator, because a check speaks for later ac
 - **Plain memory stays plain** while a region runs.
 - **Nothing becomes protected** while a region runs. Protect code before compiling it, outside of any region. With
   several cores this takes [more care](#what-the-emulator-must-do).
-- **No handler or helper that returns to the region takes back a dirty mark.**
+- **Nobody takes back a dirty mark while a region runs.** This includes handlers and helpers that return to the region. If
+  another thread wants to take marks back while the guest runs, it clears them, waits until every guest thread has been
+  outside of its region since, and only then reads the memory.
 
 Dirty marks may come a little early, and may cover a little more than was written. That is safe for rollback and for
 finding changed code, which both only need every written page to be marked.
 
 Only a space whose plain memory is one piece without mirrors, of a power-of-two size up to 4 GiB, can have checks. An open
-space needs only `check.tables`. **The last protection entry of an open space must never be 0,** because that is what stops
+space needs only `check.tables`, for a range no longer than an entry. **The last protection entry of an open space must never be 0,** because that is what stops
 a range from going past the window's end.
 
 ### Guarded spaces
@@ -317,7 +329,7 @@ This takes more from the emulator:
 - **Tables for all 4 GiB of addresses,** plus one more entry. A check of the tables may look at and mark the entries of
   wrong addresses before the access faults. What those say does not matter. With lines of 1 KiB that is 4 MiB per table,
   of which only the touched pages take memory.
-- **A handler for faults.** `dragoon_runtime::faults::catch` installs one on x86-64 Linux, and `Guarded` reserves the
+- **A handler for faults.** `dragoon_runtime::faults::catch` installs one on x86-64 Linux and Windows, and `Guarded` reserves the
   memory. An emulator with a handler of its own asks `faults::recover` where to go on.
 - **Learning from faults.** A fault takes about 50 times as long as an ordinary slow path. So once an access has faulted,
   the emulator should compile its region again and tell `merge` that this pc needs a check of its own. After that the

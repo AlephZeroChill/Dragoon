@@ -130,11 +130,26 @@ typedef struct dragoon_arm64_registers {
 
 #define DRAGOON_ARM64_NOTHING UINT64_MAX
 
+/* Where to note what the guest has written, for savestates: every store sets the byte at `table + (address >> shift)` to 1.
+ * That stands for the 1 << shift bytes of memory whose entry it is, and also for `beyond` bytes after them, less than one
+ * entry has. The table is in the lower 2 GiB of this process, where its entry for address 0 may be left out and even have a
+ * negative address. It needs one for every address the guest writes to, and one more on each side of those: a store whose
+ * entry is missing faults.
+ *
+ * A store's mark may come before the store. So to take marks back, the emulator clears them, waits until every guest thread
+ * has been outside of compiled code since, and only then reads the memory. What it writes itself it has to mark itself. */
+typedef struct dragoon_marks {
+    int32_t table;
+    uint32_t shift;
+    uint32_t beyond;
+} dragoon_marks;
+
 /* An engine for such a processor. Its addresses are those of this process, and nothing checks them. Code is only compiled in
  * the 4 GiB from `code` on: dragoon_run comes back with DRAGOON_INTERPRET everywhere else. The host's floating-point unit must
  * round to nearest whenever it is called. The flags are only right where code that Clang or GCC makes could look at them,
- * so not at a function's start or after it has returned. */
-dragoon_engine *dragoon_arm64_new(const dragoon_options *options, const dragoon_arm64_registers *registers, uint64_t code);
+ * so not at a function's start or after it has returned. `marks` may be NULL: then nothing is noted. */
+dragoon_engine *dragoon_arm64_new(const dragoon_options *options, const dragoon_arm64_registers *registers,
+                                  const dragoon_marks *marks, uint64_t code);
 
 /* What dragoon_arm64_interpret has found. */
 typedef enum dragoon_arm64_kind {
@@ -155,9 +170,9 @@ typedef struct dragoon_arm64_step {
     uint64_t line;
 } dragoon_arm64_step;
 
-/* Runs the instruction `word` at `*pc`, for DRAGOON_INTERPRET. */
-dragoon_arm64_step dragoon_arm64_interpret(const dragoon_arm64_registers *registers, void *state, uint64_t *pc,
-                                           uint32_t word);
+/* Runs the instruction `word` at `*pc`, for DRAGOON_INTERPRET. `marks` is as for the engine. */
+dragoon_arm64_step dragoon_arm64_interpret(const dragoon_arm64_registers *registers, const dragoon_marks *marks, void *state,
+                                           uint64_t *pc, uint32_t word);
 
 /* No thread may use the engine any more. */
 void dragoon_free(dragoon_engine *engine);

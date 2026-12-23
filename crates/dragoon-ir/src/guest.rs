@@ -43,6 +43,9 @@ pub enum Base {
     State,
     /// The memory space's first byte in host memory, for tables that several guest cores share.
     Memory,
+    /// Address 0 of the emulator: the table always has the same place. Only for a [`flat`](Space::flat) space, whose addresses
+    /// are too large for the others. Entry 0 may then lie below address 0, where nothing is.
+    Zero,
 }
 
 /// A byte table with one entry per `1 << shift` bytes of a memory space.
@@ -54,13 +57,16 @@ pub struct ByteMap {
     pub offset: i32,
     /// log2 of the bytes each entry covers.
     pub shift: u8,
+    /// How many bytes after its own an entry stands for as well. Only for dirty marks, and less than an entry's own bytes. A
+    /// small access or a group of them then has one mark, wherever it starts.
+    pub beyond: u16,
 }
 
 impl ByteMap {
-    /// Offsets in `lo..hi` that together lie in every entry the range touches, if `lo` is where a multiple of `align` is.
+    /// Offsets in `lo..hi` whose entries together stand for the whole range, if `lo` is where a multiple of `align` is.
     pub fn points(self, lo: i32, hi: i32, align: u8) -> impl Iterator<Item = i32> {
         // A range no longer than its alignment lies in one entry.
-        let end = if hi - lo <= i32::from(align) { lo } else { hi - 1 };
+        let end = if hi - lo <= i32::from(align) { lo } else { (hi - 1 - i32::from(self.beyond)).max(lo) };
         (lo..end).step_by(1 << self.shift).chain([end])
     }
 }
@@ -108,7 +114,8 @@ pub struct Space {
     /// many after it, touching anything else in host memory faults, and the emulator sends such faults to the slow path.
     /// Merged checks then leave wrong addresses to the processor. Only for some spaces: see [`Self::guardable`].
     pub guarded: bool,
-    /// Entries set to 1 by every fast store.
+    /// Entries set to 1 by every fast store. In a [`flat`](Self::flat) space, the emulator has to have one for every address
+    /// the guest may write to.
     pub dirty: Option<ByteMap>,
     /// Entries that send a store to the slow path when nonzero.
     pub protect: Option<ByteMap>,

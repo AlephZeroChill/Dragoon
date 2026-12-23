@@ -89,7 +89,7 @@ fn main() {
     let options =
         Options { layout, user, fetch, memory: megabytes << 20, threads: threads as u32, margin: false, begin: None };
     let begin = Instant::now();
-    let engine = unsafe { &*dragoon_arm64_new(&options, &registers, BASE) };
+    let engine = unsafe { &*dragoon_arm64_new(&options, &registers, std::ptr::null(), BASE) };
     unsafe { dragoon_precompile(engine, functions.as_ptr(), functions.len(), None) };
     dragoon_wait(engine);
     let took = begin.elapsed();

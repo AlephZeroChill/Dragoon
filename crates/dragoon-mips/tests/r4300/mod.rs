@@ -74,8 +74,8 @@ pub const OFFSETS: Offsets = Offsets {
     lo: offset_of!(State, regs) as u32 + LO as u32 * 8,
     fpr: offset_of!(State, fpr) as u32,
     fcr31: offset_of!(State, fcr31) as u32,
-    dirty: ByteMap { base: Base::State, offset: offset_of!(State, dirty) as i32, shift: LINE },
-    protect: ByteMap { base: Base::State, offset: offset_of!(State, protect) as i32, shift: LINE },
+    dirty: ByteMap { base: Base::State, offset: offset_of!(State, dirty) as i32, shift: LINE, beyond: 0 },
+    protect: ByteMap { base: Base::State, offset: offset_of!(State, protect) as i32, shift: LINE, beyond: 0 },
 };
 const EMPTY: Link = Link { pc: 1, code: 0 };
 
@@ -619,7 +619,8 @@ impl Jit {
         let handlers = Handlers { load: slow_load, store: slow_store, helpers: vec![] };
         let mut guest = guest(OFFSETS, RDRAM_SIZE);
         if near {
-            guest.spaces[0].dirty = Some(ByteMap { base: Base::Memory, offset: RDRAM_SIZE as i32, shift: LINE });
+            guest.spaces[0].dirty =
+                Some(ByteMap { base: Base::Memory, offset: RDRAM_SIZE as i32, shift: LINE, beyond: 0 });
         }
         if mode.guard {
             assert!(!near, "a table next to guarded memory");

@@ -39,6 +39,12 @@ Everything that the decoder does not know ends the region, and the emulator runs
 Three more things are simpler than the hardware. Rounding is always to nearest, exceptions do not show up in FPSR, and an
 exclusive store succeeds if memory still has the value that the load found, even if it changed in between.
 
+## Marks for savestates
+
+`dragoon_marks` gives compiled code and the interpreter a table with one byte for some memory, such as 256 bytes. Every store
+sets the byte for where it writes. A savestate then has to look only at what is marked, and nothing has to be protected
+from writes. See [flat memory](ir.md#flat-memory) for the rules.
+
 ## How it was tested
 
 - **The interpreter against another emulator.** [Unicorn](https://www.unicorn-engine.org) ran 400,000 random instructions
@@ -46,7 +52,8 @@ exclusive store succeeds if memory still has the value that the load found, even
   `tools/arm64/judge.py` does that. This matters because an interpreter that was only read from the manual, by the author
   of the decoder, can be wrong in the same way.
 - **Random programs** run in the evaluator, compiled and in the interpreter: 20,000 in every test run, and 12 million
-  once. They call, return, loop, jump to computed addresses, and are stopped at any point.
+  once. They call, return, loop, jump to computed addresses, and are stopped at any point. Half of them run with marks:
+  whatever the interpreter writes must be marked, and compiled code must mark the same as the evaluator.
 - **Numbers from elsewhere** for what the decoder and the interpreter share: checksums, half precision and estimates.
 - **Four threads that count in the same place** with exclusives of one register and of two.
 - **All 46 operations on two or three floating-point numbers,** in both precisions, with every pair of 26 unusual ones.

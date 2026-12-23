@@ -1,7 +1,7 @@
 //! The rules every region obeys (`docs/ir.md`, "Rules"). Run after building and after every pass.
 
 use crate::cfg::Cfg;
-use crate::guest::{Guest, Reg, Storage};
+use crate::guest::{Base, ByteMap, Guest, Reg, Storage};
 use crate::ir::*;
 
 /// Checks `f`, returning the first broken rule.
@@ -243,6 +243,7 @@ impl<'a> Verifier<'a> {
                     (Some(size), _) => size,
                     // The emulator only promises that its last entry is protected.
                     (None, Some(t)) if s.open() && ask == Ask::Tables => 1 << t.shift,
+                    (None, None) if s.flat() && ask == Ask::Tables => s.dirty.map_or(0, |t| 1 << t.shift),
                     _ => return Err(format!("{} cannot have this check", s.name)),
                 };
                 let n = i64::from(hi) - i64::from(lo);
@@ -281,8 +282,19 @@ impl<'a> Verifier<'a> {
         check!(addr == s.addr, "wrong address type for {}", s.name);
         check!(!s.guarded || s.guardable(), "{} cannot be guarded", s.name);
         check!(known != Known::Marked || s.guarded, "{} is not guarded", s.name);
-        let tables = s.margin || s.dirty.is_some() || s.protect.is_some();
-        check!(!s.flat() || s.addr == Type::I64 && !tables, "{} cannot be flat", s.name);
+        let far = s.dirty.is_none_or(|t| t.base == Base::Zero);
+        check!(
+            !s.flat() || s.addr == Type::I64 && !s.margin && s.protect.is_none() && far,
+            "{} cannot be flat",
+            s.name
+        );
+        check!(
+            s.flat() || [s.dirty, s.protect].iter().flatten().all(|t| t.base != Base::Zero),
+            "{} is not flat",
+            s.name
+        );
+        let beyond = |t: ByteMap| u32::from(t.beyond) < 1 << t.shift;
+        check!(s.dirty.is_none_or(beyond) && s.protect.is_none_or(|t| t.beyond == 0), "{} has bad tables", s.name);
         check!(matches!(acc.bytes, 1 | 2 | 4 | 8 | 16), "bad access size");
         let vector = acc.bytes == 16;
         check!(vector == (value == Some(Type::V128)), "only vectors have 16 bytes, and always");

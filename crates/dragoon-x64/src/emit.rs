@@ -3,7 +3,9 @@
 use crate::asm::*;
 use crate::exits::{COUNT, Cold, DEEP, EXTENDED, FTEMP, Kind, Nan, NanOp, Place, RAM, STATE, STATE_BIAS, Stubs, TEMP};
 use crate::exits::{calls, frame, probe};
-use crate::lower::{Code, Cond, M, Plan, Range, Stored, Target, Test, bias, host_order, needs, plan, range, simm};
+use crate::lower::{
+    Code, Cond, M, Plan, Range, Stored, Target, Test, bias, fails, host_order, needs, plan, range, simm,
+};
 use dragoon_ir::guest::{Base, ByteMap, NanRule, Reg};
 use dragoon_ir::ir::{Access, Ask, Bin, Function, Leave, Op, Pc, Snap, Type, Value};
 use dragoon_runtime::{Direct, Exit, Hashed, Links, NO_NEXT, Setup, Why};
@@ -768,8 +770,16 @@ impl Emit<'_> {
                 let disp = i64::from(t.offset) + i64::from(self.unbias(space));
                 (pointer, disp.try_into().expect("a table is too far from its memory"))
             }
+            Base::Zero => unreachable!("only flat memory has its tables there"),
         };
         Mem { base, index: None, disp }
+    }
+
+    /// Marks the entry for an address, whose table always has the same place.
+    fn mark(&mut self, t: ByteMap, to: Mem) {
+        self.asm().lea(true, TEMP, to);
+        self.asm().shift_imm(Shift::Shr, true, TEMP, t.shift);
+        self.asm().store_imm(1, Mem { base: TEMP, index: None, disp: t.offset }, 1);
     }
 
     /// Where the access goes in host memory. May change the temporary, which has the offset.
@@ -904,7 +914,7 @@ impl Emit<'_> {
         let pointer = take(usize::from(acc.space.0 != 0)).first().map_or(RAM, |&r| int(r));
         let temps = take(p.temps);
         let temp = temps.first().map(|&r| int(r));
-        if self.locate(&to, &p, base, temp, p.tables != [None, None]) {
+        if self.locate(&to, &p, base, temp, p.tables != [None, None] && !p.flat) {
             self.write_memory(&to, &p, (value, from), (base, index), pointer, temps);
         } else {
             self.cold(None);
@@ -930,7 +940,7 @@ impl Emit<'_> {
         let (temps, rest) = regs.split_at(p.temps);
         let base = address.first().map(|&r| int(r));
         let pointer = pointer.first().map_or(RAM, |&r| int(r));
-        if self.locate(&to, &p, base, temps.first().map(|&r| int(r)), p.tables != [None, None]) {
+        if self.locate(&to, &p, base, temps.first().map(|&r| int(r)), p.tables != [None, None] && !p.flat) {
             self.write_memory(&to, &p, (Stored::Exchange, Some(new)), (base, None), pointer, temps);
         } else {
             self.cold(None);
@@ -1008,8 +1018,12 @@ impl Emit<'_> {
             }
         }
         for (t, byte) in dirty.into_iter().flat_map(|t| ends(t).map(move |b| (t, b))) {
-            let at = entry(self, t, byte);
-            self.asm().store_imm(1, at, 1);
+            if p.flat {
+                self.mark(t, Mem { disp: to.disp.wrapping_add(byte), ..to });
+            } else {
+                let at = entry(self, t, byte);
+                self.asm().store_imm(1, at, 1);
+            }
         }
     }
 
@@ -1023,6 +1037,9 @@ impl Emit<'_> {
         let [base, pointer, temp] = [base, pointer, temp].map(|r| r.first().map(|&r| int(r)));
         if r.ask == Ask::Tables {
             self.check_tables(r, base, pointer.unwrap_or(RAM), temp.unwrap_or(TEMP));
+            if !fails(self.s, &r) {
+                return;
+            }
         } else if matches!(r.ask, Ask::Align | Ask::Near) {
             let (base, low) = (base.unwrap(), i32::from(r.align) - 1);
             let a = self.asm();
@@ -1061,6 +1078,12 @@ impl Emit<'_> {
     /// more. The one of the last goes in the temporary.
     fn check_tables(&mut self, r: Range, base: Option<u8>, pointer: u8, first: u8) {
         let space = &self.s.guest.spaces[r.space as usize];
+        if let (true, Some(t)) = (space.flat(), space.dirty) {
+            for disp in t.points(r.lo, r.hi, r.align) {
+                self.mark(t, Mem { base: base.unwrap(), index: None, disp });
+            }
+            return;
+        }
         let mut shifted = None;
         // Nothing may be marked before everything is known to be unprotected.
         for (t, mark) in [(space.protect, false), (space.dirty, true)].into_iter().filter_map(|(t, m)| Some((t?, m))) {

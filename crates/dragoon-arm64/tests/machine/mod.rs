@@ -62,8 +62,8 @@ pub fn layout() -> Layout {
     }
 }
 
-/// Memory at the emulator's own addresses.
-pub fn flat() -> Space {
+/// Memory at the emulator's own addresses, with or without marks for what is written.
+pub fn flat(dirty: Option<ByteMap>) -> Space {
     Space {
         name: "ram".into(),
         addr: Type::I64,
@@ -74,7 +74,7 @@ pub fn flat() -> Space {
         unaligned: true,
         margin: false,
         guarded: false,
-        dirty: None,
+        dirty,
         protect: None,
     }
 }
@@ -94,6 +94,41 @@ impl Ram {
 
     pub fn start(&self) -> u64 {
         self.0.as_ptr() as u64
+    }
+}
+
+/// Marks for what is written to a [`Ram`]. They also have their fixed place, in the lower 2 GiB.
+pub struct Marks {
+    pub map: ByteMap,
+    /// Only for the memory, and [`Marks::MORE`] entries on both sides.
+    pub table: &'static mut [u8],
+    _space: Reserved,
+}
+
+impl Marks {
+    /// A check that several stores share may mark a little more than they write.
+    const MORE: usize = 1;
+
+    /// Different ones for different numbers, and none at all for some.
+    pub fn new(number: u64, ram: &Ram) -> Option<Self> {
+        let (shift, beyond) = [(8, 128), (8, 0), (9, 15), (12, 255), (10, 1023)][(number / 2 % 5) as usize];
+        if number.is_multiple_of(2) {
+            return None;
+        }
+        let entries = (SIZE >> shift) + 2 * Self::MORE;
+        let space =
+            Reserved::at(0x1000_0000 + ((number as usize % 0x4000) << 16), 1 << 16).expect("something is there");
+        space.allow(0..1 << 16, Rights::Write);
+        let offset = (space.start() as i64 + Self::MORE as i64 - (ram.start() >> shift) as i64).try_into().unwrap();
+        let table = unsafe { std::slice::from_raw_parts_mut(space.start(), entries) };
+        Some(Self { map: ByteMap { base: Base::Zero, offset, shift, beyond }, table, _space: space })
+    }
+
+    /// Whether they stand for this byte of the memory.
+    pub fn cover(&self, at: usize) -> bool {
+        let entry = at >> self.map.shift;
+        let after = at - (entry << self.map.shift);
+        self.table[entry + Self::MORE] == 1 || after < self.map.beyond.into() && self.table[entry + Self::MORE - 1] == 1
     }
 }
 
@@ -219,6 +254,7 @@ unsafe extern "C" fn helper<const N: usize>(_: *mut u8, _: *const Exit, a: u64, 
 pub struct Runner {
     pub guest: Guest,
     pub ram: Ram,
+    pub marks: Option<Marks>,
     compiler: Compiler,
     memory: dragoon_runtime::Memory,
     entry: Entry,
@@ -226,17 +262,22 @@ pub struct Runner {
 
 impl Runner {
     pub fn new(number: u64, thorough_registers: bool) -> Self {
-        let guest = guest(AT, flat());
+        let ram = Ram::new(number);
+        let marks = Marks::new(number, &ram);
+        let guest = guest(AT, flat(marks.as_ref().map(|m| m.map)));
         let handlers = Handlers { load, store, helpers: vec![helper::<0>, helper::<1>, helper::<2>] };
         let setup = Setup { guest: guest.clone(), layout: layout(), handlers };
         let mut compiler = Compiler::new(setup, Tuning { thorough_registers });
         let mut memory = dragoon_runtime::Memory::new(1 << 24);
         let entry = compiler.entry(&mut memory);
-        Self { guest, ram: Ram::new(number), compiler, memory, entry }
+        Self { guest, ram, marks, compiler, memory, entry }
     }
 
     pub fn lift(&self, code: &Map<u64, u32>, pc: u64, shape: Shape, exact: bool) -> Function {
-        let f = lift(&self.guest, &|pc| code.get(&pc).copied(), pc, shape, exact);
+        let mut f = lift(&self.guest, &|pc| code.get(&pc).copied(), pc, shape, exact);
+        if self.marks.is_some() && shape.follow {
+            dragoon_ir::checks::merge(&self.guest, &mut f, &|_| false);
+        }
         verify(&self.guest, &f).unwrap_or_else(|e| panic!("{e}\n{}", f.display(&self.guest)));
         f
     }
@@ -249,16 +290,19 @@ impl Runner {
         self.compiler.compile(f, &mut self.memory)
     }
 
-    /// Runs a region on memory.
+    /// Runs a region on memory. Marks are those of this run.
     pub fn run(&mut self, region: &Region, s: &mut State) -> Why {
+        if let Some(m) = &mut self.marks {
+            m.table.fill(0);
+        }
         let why = unsafe { self.entry.run(region, (&raw mut *s).cast(), &layout()) };
         // Only guests with delay slots need this.
         s.next = 0;
         why
     }
 
-    /// The same with the evaluator, on a copy of memory.
-    pub fn evaluate(&self, f: &Function, s: &State) -> (eval::Exit, State, Vec<u8>) {
+    /// The same with the evaluator, on a copy of memory. It gives that and the marks.
+    pub fn evaluate(&self, f: &Function, s: &State) -> (eval::Exit, State, eval::Memory) {
         let mut m = Evaluated {
             regs: vec![0; self.guest.regs.len()],
             high: vec![0; self.guest.regs.len()],
@@ -266,7 +310,12 @@ impl Runner {
             next: None,
             cycles: s.cycles,
             deadline: s.deadline,
-            spaces: vec![eval::Memory { bytes: self.ram.0.to_vec(), start: self.ram.start(), ..Default::default() }],
+            spaces: vec![eval::Memory {
+                bytes: self.ram.0.to_vec(),
+                start: self.ram.start(),
+                dirty: vec![0; self.marks.as_ref().map_or(0, |m| m.table.len() - Marks::MORE)],
+                ..Default::default()
+            }],
         };
         let mut s = *s;
         let state = (&raw mut s).cast::<u8>();
@@ -296,7 +345,7 @@ impl Runner {
             }
         }
         (s.pc, s.cycles) = (m.pc, m.cycles);
-        (exit, s, m.spaces.swap_remove(0).bytes)
+        (exit, s, m.spaces.swap_remove(0))
     }
 }
 

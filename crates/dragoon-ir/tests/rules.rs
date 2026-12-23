@@ -313,6 +313,43 @@ fn the_verifier_rejects_broken_regions() {
     }
 }
 
+/// A store of a word, with one of these tables for marks and one for protection.
+#[test]
+fn the_verifier_rejects_tables_that_do_not_work() {
+    let table = |base, beyond| Some(ByteMap { base, offset: 0, shift: 6, beyond });
+    let (near, far) = (|beyond| table(Base::Memory, beyond), |beyond| table(Base::Zero, beyond));
+    let whole =
+        |s: Space| Space { addr: Type::I64, check_mask: 0, check_value: 0, offset_mask: !0, unaligned: true, ..s };
+    let try_one = |flat: bool, dirty, protect| {
+        let mut g = guest();
+        g.spaces[0] = Space { dirty, protect, ..g.spaces[0].clone() };
+        if flat {
+            (g.spaces[0], g.regs[0].ty) = (whole(g.spaces[0].clone()), Type::I64);
+        }
+        let mut b = Builder::new(&g, 0);
+        let (to, x) = (b.read(Reg(0)), b.read(Reg(1)));
+        b.store(Access { space: SpaceId(0), bytes: 4, big: false, signed: false }, to, 0, x);
+        b.leave(Leave::Jump);
+        verify(&g, &b.finish()).err().unwrap_or_default()
+    };
+    for (flat, dirty, protect, want) in [
+        (false, near(0), near(0), ""),
+        (false, near(63), None, ""),
+        (false, near(64), None, "ram has bad tables"),
+        (false, None, near(1), "ram has bad tables"),
+        (false, far(0), None, "ram is not flat"),
+        (false, None, far(0), "ram is not flat"),
+        (true, None, None, ""),
+        (true, far(63), None, ""),
+        (true, far(64), None, "ram has bad tables"),
+        (true, near(0), None, "ram cannot be flat"),
+        (true, far(0), far(0), "ram cannot be flat"),
+    ] {
+        let got = try_one(flat, dirty, protect);
+        assert!(got.contains(want) && got.is_empty() == want.is_empty(), "wanted {want:?}, got {got:?}");
+    }
+}
+
 #[test]
 fn margins_end() {
     let mut space = guest().spaces[0].clone();

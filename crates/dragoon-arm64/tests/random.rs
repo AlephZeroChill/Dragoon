@@ -251,7 +251,7 @@ fn check(seed: u64, runner: &mut Runner, pristine: &[u8], seen: &mut Seen, show:
             println!("{}", f.display(&runner.guest));
         }
         let from = s;
-        let (how, evaluated, bytes) = runner.evaluate(&f, &s);
+        let (how, evaluated, eval::Memory { bytes, dirty, .. }) = runner.evaluate(&f, &s);
         let region = runner.compile(&f);
         let why = runner.run(&region, &mut s);
         seen.regions += 1;
@@ -288,6 +288,15 @@ fn check(seed: u64, runner: &mut Runner, pristine: &[u8], seen: &mut Seen, show:
         }
         if evaluated != s || bytes != runner.ram.0 {
             fail("wrong machine code", &evaluated, &s);
+        }
+        if let Some(m) = &runner.marks {
+            let missing = memory.written().into_iter().flatten().find(|&at| !m.cover(at));
+            if let Some(at) = missing {
+                fail(&format!("no mark for {:#x}", memory.start + at as u64), &want, &s);
+            }
+            if dirty != m.table[1..] {
+                fail(&format!("marked {:?}, but evaluated {dirty:?}", &m.table[1..]), &evaluated, &s);
+            }
         }
         match (how, why) {
             (eval::Exit::Deadline, Why::Deadline) if !more => return,
@@ -350,7 +359,10 @@ fn random_programs() {
         let mut rng = Rng(7);
         let pristine: Vec<u8> = (0..SIZE / 16).flat_map(|_| vector(&mut rng).to_le_bytes()).collect();
         let mut seen = Seen { left: BTreeMap::new(), instructions: 0, regions: 0 };
-        return check(seed, &mut Runner::new(900_000, seed & 1 != 0), &pristine, &mut seen, true);
+        // With all kinds of marks and none.
+        return (0..10).for_each(|n| {
+            check(seed, &mut Runner::new(20_010 + n, n & 4 != 0), &pristine, &mut seen, n == 0);
+        });
     }
     let count = from_environment("COUNT").unwrap_or(20_000);
     let seen = programs(count, from_environment("FIRST").unwrap_or(0));

@@ -98,7 +98,7 @@ impl Plan {
     }
 
     fn protect(self) -> ByteMap {
-        ByteMap { base: Base::Memory, offset: (1 << self.bits) + 4096, shift: PAGE }
+        ByteMap { base: Base::Memory, offset: (1 << self.bits) + 4096, shift: PAGE, beyond: 0 }
     }
 
     fn dirty(self) -> ByteMap {

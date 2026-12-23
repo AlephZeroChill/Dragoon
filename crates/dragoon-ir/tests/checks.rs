@@ -38,7 +38,7 @@ const OPEN: usize = 2;
 fn guest(guarded: bool) -> Guest {
     let ty = |i| if matches!(i, 3..6 | 10) { Type::I64 } else { Type::I32 };
     let reg = |i: u32| RegDesc { name: format!("r{i}"), ty: ty(i), offset: i * 8 };
-    let table = |shift| Some(ByteMap { base: Base::State, offset: 0, shift });
+    let table = |shift| Some(ByteMap { base: Base::State, offset: 0, shift, beyond: 0 });
     let space = |i: usize, addr: Type| Space {
         name: format!("m{i}"),
         addr,
