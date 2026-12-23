@@ -9,6 +9,7 @@
 pub mod faults;
 mod linker;
 mod memory;
+pub mod os;
 
 use dragoon_ir::ir::{Access, Assumption, Leave};
 use dragoon_ir::{Function, Guest};
@@ -268,12 +269,20 @@ impl Region {
     }
 }
 
+/// The function of an [`Entry`]. On x86-64 it has Linux's calling convention on all systems, so compiled code need not save
+/// what only Windows wants back. The emulator's own functions ([`Handlers`]) have the system's.
+#[cfg(target_arch = "x86_64")]
+pub type Enter = unsafe extern "sysv64" fn(*mut u8, usize, *mut MaybeUninit<Exit>) -> usize;
+/// The function of an [`Entry`].
+#[cfg(not(target_arch = "x86_64"))]
+pub type Enter = unsafe extern "C" fn(*mut u8, usize, *mut MaybeUninit<Exit>) -> usize;
+
 /// The way into compiled code. Regions use a calling convention of their backend's, which Rust does not know.
 ///
 /// Its function gets the state, the region's code and room for an exit. It returns 0 if the state is exact and the exit
 /// written. Otherwise the result points to the exit, which still has to be applied unless the lowest bit is set.
 #[derive(Clone, Copy, Debug)]
-pub struct Entry(pub unsafe extern "C" fn(*mut u8, usize, *mut MaybeUninit<Exit>) -> usize);
+pub struct Entry(pub Enter);
 
 impl Entry {
     /// Runs a region, and those it links to. The state is exact afterwards. Tells why it came back, which may be another

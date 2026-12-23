@@ -86,7 +86,8 @@ fn main() {
         value: 872,
     };
     let user = (&raw mut library).cast();
-    let options = Options { layout, user, fetch, memory: megabytes << 20, threads: threads as u32, margin: false };
+    let options =
+        Options { layout, user, fetch, memory: megabytes << 20, threads: threads as u32, margin: false, begin: None };
     let begin = Instant::now();
     let engine = unsafe { &*dragoon_arm64_new(&options, &registers, BASE) };
     unsafe { dragoon_precompile(engine, functions.as_ptr(), functions.len(), None) };

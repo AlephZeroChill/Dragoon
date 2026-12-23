@@ -1,4 +1,5 @@
 use crate::faults::{self, Sites};
+use crate::os::{PAGE, Reserved, Rights};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -7,17 +8,13 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 /// It is writable and executable at once, which is fine for a prototype but not for macOS or a careful emulator.
 #[derive(Debug)]
 pub struct Arena {
-    start: *mut u8,
+    space: Reserved,
+    /// Where the first huge page is in there.
+    first: usize,
     size: usize,
     /// Bytes that belong to pieces.
     taken: AtomicUsize,
-    /// What the operating system gave, from which `start` is the first huge page.
-    given: *mut libc::c_void,
 }
-
-// All threads may use what is in there. Who may change it is up to the pieces.
-unsafe impl Send for Arena {}
-unsafe impl Sync for Arena {}
 
 /// A piece of an [`Arena`]. Code is only ever added. The arena goes when all pieces have.
 #[derive(Debug)]
@@ -39,17 +36,14 @@ impl Arena {
     /// Reserves `size` bytes, less than 2 GiB because regions jump to each other with 32-bit distances.
     pub fn new(size: usize) -> Arc<Self> {
         assert!(size < 2 << 30, "too much executable memory");
-        let access = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
-        let kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
-        let given = unsafe { libc::mmap(std::ptr::null_mut(), size + HUGE, access, kind, -1, 0) };
-        assert_ne!(given, libc::MAP_FAILED, "no executable memory: {}", std::io::Error::last_os_error());
-        let start = unsafe { given.byte_add(given.cast::<u8>().align_offset(HUGE)) };
-        // Only a hint: small pages work as well.
-        #[cfg(target_os = "linux")]
-        unsafe {
-            libc::madvise(start, size, libc::MADV_HUGEPAGE)
-        };
-        Arc::new(Self { start: start.cast(), size, taken: AtomicUsize::new(0), given })
+        let whole = size.next_multiple_of(PAGE);
+        let space = Reserved::new(whole + HUGE);
+        let first = space.start().align_offset(HUGE);
+        if cfg!(unix) {
+            space.allow(first..first + whole, Rights::Execute);
+        }
+        space.prefer_large(first..first + whole);
+        Arc::new(Self { space, first, size, taken: AtomicUsize::new(0) })
     }
 
     /// Takes a piece of `size` bytes, a multiple of 32, if there is as much left.
@@ -57,16 +51,15 @@ impl Arena {
         assert_eq!(size % 32, 0);
         let more = |taken: usize| taken.checked_add(size).filter(|&t| t <= self.size);
         let at = self.taken.try_update(Relaxed, Relaxed, more).ok()?;
-        let start = unsafe { self.start.add(at) };
+        if cfg!(windows) {
+            // Memory only for what is in use: Windows counts all that could be touched.
+            let pages = at / PAGE * PAGE..(at + size).next_multiple_of(PAGE);
+            self.space.allow(self.first + pages.start..self.first + pages.end, Rights::Execute);
+        }
+        let start = unsafe { self.space.start().add(self.first + at) };
         let sites = Sites::default();
         faults::add(start as usize, &sites);
         Some(Memory { arena: self.clone(), start, size, used: 0, sites })
-    }
-}
-
-impl Drop for Arena {
-    fn drop(&mut self) {
-        unsafe { libc::munmap(self.given, self.size + HUGE) };
     }
 }
 

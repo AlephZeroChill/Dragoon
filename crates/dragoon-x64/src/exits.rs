@@ -11,8 +11,8 @@ use crate::asm::*;
 use dragoon_ir::guest::NanRule;
 use dragoon_ir::ir::{Access, Lane, Leave, VBin, VUn};
 use dragoon_ir::{Type, sem};
-use dragoon_runtime::{Entry, Exit, Link, Links, Memory, NO_NEXT, Setup, Why};
-use std::mem::{MaybeUninit, offset_of};
+use dragoon_runtime::{Enter, Entry, Exit, Link, Links, Memory, NO_NEXT, Setup, Why};
+use std::mem::offset_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::*};
 
@@ -199,7 +199,7 @@ impl Frame {
 }
 
 /// Does what an exit is for. Gives the address where the region goes on, or 0. The region's tables are in [`TEMP`].
-unsafe extern "C" fn slow(frame: *mut Frame) -> usize {
+unsafe extern "sysv64" fn slow(frame: *mut Frame) -> usize {
     let f = unsafe { &mut *frame };
     let t = unsafe { &*(f.int[TEMP as usize] as *const Tables) };
     let Setup { guest, layout, handlers } = &*t.setup;
@@ -371,7 +371,7 @@ impl Nan {
 }
 
 /// Does what the stub for NaN is for.
-unsafe extern "C" fn correct(frame: *mut Frame) {
+unsafe extern "sysv64" fn correct(frame: *mut Frame) {
     let f = unsafe { &mut *frame };
     let nan = Nan::new(f.exit as i32);
     let to = nan.to as usize;
@@ -379,7 +379,7 @@ unsafe extern "C" fn correct(frame: *mut Frame) {
 }
 
 /// Leaves for a pc that has no region, after a guest return. The state has everything already.
-unsafe extern "C" fn lost(exit: *mut Exit) {
+unsafe extern "sysv64" fn lost(exit: *mut Exit) {
     unsafe { *exit = Exit { why: Why::Left(Leave::Return), pc: None, next: None, cycles: 0 } };
 }
 
@@ -413,6 +413,14 @@ pub(crate) struct Stubs {
     pub search: usize,
 }
 
+/// Before the stack grows by this many bytes at once. Windows adds one page at a time, when the next one is touched. Beyond
+/// that an access faults, as if the stack had overflowed.
+pub(crate) fn probe(a: &mut Asm, bytes: i32) {
+    if cfg!(windows) {
+        (1..=bytes / 4096).for_each(|i| a.cmp_byte(Mem { base: RSP, index: None, disp: -i * 4096 }, 0));
+    }
+}
+
 /// The way in, and the stubs.
 pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs) {
     let mut a = Asm::default();
@@ -422,6 +430,7 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
     // Where the address of a stub goes.
     let mut search = None;
     if let Some(offset) = calls(s) {
+        probe(&mut a, 2 * (2 << DEEP));
         // `DEEP` is right for the numbers from here on, whatever the stack was before.
         a.mov(true, RAX, RSP);
         a.alu_imm(Alu::And, true, Rm::R(RSP), -(2 << DEEP));
@@ -565,9 +574,7 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
 
     let at = memory.add(&a.code);
     // What the code above does with its arguments is what `Entry` says.
-    let entry = unsafe {
-        std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut u8, usize, *mut MaybeUninit<Exit>) -> usize>(at)
-    };
+    let entry = unsafe { std::mem::transmute::<*const u8, Enter>(at) };
     let [leave, cut, fma, nan, search] = [stub, cut, fma, nan, start].map(|x| at as usize + x);
     (Entry(entry), Stubs { leave, cut, fma, nan, search })
 }

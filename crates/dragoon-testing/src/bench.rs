@@ -64,8 +64,10 @@ pub fn build(guest: &str, flags: &str) -> (Vec<u8>, u32) {
 }
 
 /// Counts the CPU cycles of this thread. Unlike time, they do not depend on the clock speed of the moment.
+#[cfg(unix)]
 struct Cycles(i32);
 
+#[cfg(unix)]
 impl Cycles {
     fn new() -> Self {
         // `perf_event_attr`: hardware event 0, counting only user code.
@@ -80,6 +82,24 @@ impl Cycles {
     fn now(&self) -> u64 {
         let mut n = 0u64;
         assert_eq!(unsafe { libc::read(self.0, (&raw mut n).cast(), 8) }, 8);
+        n
+    }
+}
+
+/// The same. Windows also counts what the system does for this thread.
+#[cfg(windows)]
+struct Cycles;
+
+#[cfg(windows)]
+impl Cycles {
+    fn new() -> Self {
+        Self
+    }
+
+    fn now(&self) -> u64 {
+        use windows_sys::Win32::System::{Threading::GetCurrentThread, WindowsProgramming::QueryThreadCycleTime};
+        let mut n = 0;
+        assert_ne!(unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut n) }, 0);
         n
     }
 }

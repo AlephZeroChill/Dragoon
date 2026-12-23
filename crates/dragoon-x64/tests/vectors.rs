@@ -103,7 +103,8 @@ fn guest(flat: bool, nan: NanRule) -> Guest {
     };
     let helper = |name: &str, writes| Helper {
         name: name.into(),
-        params: vec![Type::I64, Type::I32],
+        // As many as a helper can have.
+        params: vec![Type::I64, Type::I32, Type::I64, Type::I32],
         ret: Some(Type::I64),
         writes,
     };
@@ -130,18 +131,18 @@ impl Host for World {
         m.set(Reg(V + 1), sum);
         m.set(Reg(X + 3), (sum >> 64) as u64 as u128);
         m.set(Reg(C + 2), sum & 1);
-        blend(a[0], a[1])
+        blend(a)
     }
     fn compute(&mut self, _: HelperId, a: &[u64]) -> u64 {
-        blend(a[0], a[1])
+        blend(a)
     }
     fn assumed(&mut self, key: u64) -> u64 {
         key.wrapping_mul(0x9e37_79b9_7f4a_7c15)
     }
 }
 
-fn blend(a: u64, b: u64) -> u64 {
-    a.rotate_left(b as u32 & 63) ^ b
+fn blend(a: &[u64]) -> u64 {
+    a.iter().fold(0, |r: u64, &x| r.rotate_left(x as u32 & 63).wrapping_mul(5) ^ x)
 }
 
 fn to_state(m: &Machine, s: &mut State) {
@@ -182,13 +183,13 @@ unsafe extern "C" fn store(state: *mut u8, exit: *const Exit, _: u64, _: u64) ->
     1
 }
 
-unsafe extern "C" fn mix(state: *mut u8, exit: *const Exit, a: u64, b: u64, _: u64, _: u64) -> u64 {
+unsafe extern "C" fn mix(state: *mut u8, exit: *const Exit, a: u64, b: u64, c: u64, d: u64) -> u64 {
     unsafe {
         (*exit).apply(state, &layout(true));
         let s = &mut *state.cast::<State>();
         let mut m = Machine::default();
         to_machine(s, &mut m);
-        let r = World.call(&mut m, HelperId(0), &[a, b & 0xffff_ffff]);
+        let r = World.call(&mut m, HelperId(0), &[a, b & 0xffff_ffff, c, d & 0xffff_ffff]);
         to_state(&m, s);
         (*exit).resume(state, &layout(true));
         use_registers();
@@ -196,9 +197,9 @@ unsafe extern "C" fn mix(state: *mut u8, exit: *const Exit, a: u64, b: u64, _: u
     }
 }
 
-unsafe extern "C" fn just_blend(_: *mut u8, _: *const Exit, a: u64, b: u64, _: u64, _: u64) -> u64 {
+unsafe extern "C" fn just_blend(_: *mut u8, _: *const Exit, a: u64, b: u64, c: u64, d: u64) -> u64 {
     use_registers();
-    blend(a, b & 0xffff_ffff)
+    blend(&[a, b & 0xffff_ffff, c, d & 0xffff_ffff])
 }
 
 /// Overwrites all vector registers, as any function may.
@@ -929,10 +930,10 @@ impl Maker<'_, '_> {
                 if self.rng.one_in(2) { x } else { self.b.cast(Cast::ZExt, V128, x) }
             }
             41 => {
-                let (x, y) = (self.any(I64), self.any(I32));
+                let args = [I64, I32, I64, I32].map(|t| self.any(t));
                 match self.rng.below(3) {
-                    0 => self.b.call(HelperId(0), &[x, y]).unwrap(),
-                    _ => self.b.compute(HelperId(1), &[x, y]),
+                    0 => self.b.call(HelperId(0), &args).unwrap(),
+                    _ => self.b.compute(HelperId(1), &args),
                 }
             }
             42 => {

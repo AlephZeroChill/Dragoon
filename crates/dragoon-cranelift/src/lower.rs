@@ -9,7 +9,7 @@ use dragoon_ir::guest::{Base, ByteMap, Reg, Space, Storage};
 use dragoon_ir::ir::{
     Access, Ask, Bin, Block, Cast, Cmp, Edge, Function, Known, Leave, Op, Pc, Snap, Term, Type, Un, Value,
 };
-use dragoon_runtime::{Direct, Exit, Handlers, Hashed, Layout, Links, Setup};
+use dragoon_runtime::{Direct, Exit, Handlers, Hashed, Layout, Links, Loaded, Setup};
 
 struct Lower<'a, 'b> {
     fb: FunctionBuilder<'b>,
@@ -46,7 +46,9 @@ fn region() -> clif::Signature {
 
 /// `fn(state, code)`: calls the region at `code`.
 pub(crate) fn entry(func: &mut clif::Function, ctx: &mut FunctionBuilderContext, isa: &dyn TargetIsa) {
-    func.signature = signature(isa.default_call_conv(), 2, 1);
+    // As `Enter` has it.
+    let cc = if cfg!(target_arch = "x86_64") { CallConv::SystemV } else { isa.default_call_conv() };
+    func.signature = signature(cc, 2, 1);
     let mut fb = FunctionBuilder::new(func, ctx);
     let sig = fb.import_signature(region());
     let b = fb.create_block();
@@ -72,7 +74,9 @@ pub(crate) fn lower(
     let cc = isa.default_call_conv();
     func.signature = region();
     let mut fb = FunctionBuilder::new(func, ctx);
-    let sigs = [(3, 2), (4, 1), (6, 1)].map(|(p, r)| fb.import_signature(signature(cc, p, r)));
+    // Windows gives a `Loaded` back through a pointer in front of the arguments.
+    let load = if cfg!(windows) { (4, 0) } else { (3, 2) };
+    let sigs = [load, (4, 1), (6, 1)].map(|(p, r)| fb.import_signature(signature(cc, p, r)));
     let region = fb.import_signature(region());
     let blocks: Vec<_> = f.blocks.iter().map(|_| fb.create_block()).collect();
     fb.append_block_params_for_function_params(blocks[0]);
@@ -622,8 +626,7 @@ impl Lower<'_, '_> {
         if let Some(plain) = plain {
             let (go, _) = self.unless(plain);
             self.sync(exit);
-            let args = [self.state, self.exit(exit), addr];
-            let r = self.call(0, self.handlers.load as usize, &args);
+            let r = self.slow_load(exit, addr);
             let raw = if acc.bytes == 8 { r[0] } else { self.fb.ins().ireduce(sized(acc.bytes), r[0]) };
             let v = self.extend(acc, raw, to);
             self.leave_if(r[1], exit, done, &[v.into()]);
@@ -638,6 +641,23 @@ impl Lower<'_, '_> {
         self.fb.ins().jump(done, &[v.into()]);
         self.fb.switch_to_block(done);
         result
+    }
+
+    /// Calls the handler for loads: its value, and whether to leave.
+    fn slow_load(&mut self, exit: Snap, addr: clif::Value) -> [clif::Value; 2] {
+        let mut args = vec![self.state, self.exit(exit), addr];
+        let handler = self.handlers.load as usize;
+        if cfg!(windows) {
+            let slot = clif::StackSlotData::new(clif::StackSlotKind::ExplicitSlot, size_of::<Loaded>() as u32, 3);
+            let slot = self.fb.create_sized_stack_slot(slot);
+            let place = self.fb.ins().stack_addr(types::I64, slot, 0);
+            args.insert(0, place);
+            self.call(0, handler, &args);
+            [0, 8].map(|at| self.fb.ins().load(types::I64, TRUSTED, place, at))
+        } else {
+            let r = self.call(0, handler, &args);
+            [r[0], r[1]]
+        }
     }
 
     fn extend(&mut self, acc: Access, raw: clif::Value, to: Type) -> clif::Value {

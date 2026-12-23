@@ -170,7 +170,6 @@ dependencies = [
  "dragoon-runtime",
  "dragoon-testing",
  "dragoon-x64",
- "libc",
 ]
 
 [[package]]
@@ -184,6 +183,7 @@ dependencies = [
  "dragoon-runtime",
  "dragoon-x64",
  "libc",
+ "windows-sys",
 ]
 
 [[package]]
@@ -203,7 +203,6 @@ version = "0.0.0"
 dependencies = [
  "dragoon-ir",
  "dragoon-runtime",
- "libc",
 ]
 
 [[package]]
@@ -219,7 +218,6 @@ dependencies = [
  "dragoon-runtime",
  "dragoon-testing",
  "dragoon-x64",
- "libc",
 ]
 
 [[package]]
@@ -240,6 +238,7 @@ version = "0.0.0"
 dependencies = [
  "dragoon-ir",
  "libc",
+ "windows-sys",
 ]
 
 [[package]]
@@ -251,6 +250,7 @@ dependencies = [
  "dragoon-runtime",
  "dragoon-x64",
  "libc",
+ "windows-sys",
 ]
 
 [[package]]
@@ -473,4 +473,19 @@ checksum = "a418801221f7debb689ec0a4cb5f4375745f974a62e804a64c4eb7e3ab7bd7b1"
 dependencies = [
  "hashbrown 0.17.2",
  "libm",
+]
+
+[[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link",
 ]

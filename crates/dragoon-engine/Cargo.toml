@@ -9,7 +9,6 @@ publish.workspace = true
 [dependencies]
 dragoon-ir = { path = "../dragoon-ir" }
 dragoon-runtime = { path = "../dragoon-runtime" }
-libc = "0.2"
 
 [lints]
 workspace = true

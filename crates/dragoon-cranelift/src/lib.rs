@@ -15,7 +15,7 @@ use cranelift_codegen::{Context, control::ControlPlane};
 use cranelift_frontend::FunctionBuilderContext;
 use dragoon_ir::Function;
 use dragoon_ir::ir::{Op, Pc, Term};
-use dragoon_runtime::{Backend, Cost, Entry, Exit, Memory, NO_NEXT, Region, Setup, Why};
+use dragoon_runtime::{Backend, Cost, Enter, Entry, Exit, Memory, NO_NEXT, Region, Setup, Why};
 use std::time::Instant;
 
 /// How to use Cranelift.
@@ -74,7 +74,7 @@ impl Backend for Compiler {
         lower::entry(&mut self.ctx.func, &mut self.frontend, &*self.isa);
         let (at, _) = self.assemble(memory);
         // The signature is the one `lower::entry` declares, but for the last argument, which compiled code ignores.
-        Entry(unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut u8, usize, *mut _) -> usize>(at) })
+        Entry(unsafe { std::mem::transmute::<*const u8, Enter>(at) })
     }
 
     fn compile(&mut self, f: &Function, memory: &mut Memory) -> Region {

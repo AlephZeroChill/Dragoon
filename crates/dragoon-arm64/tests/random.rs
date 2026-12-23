@@ -273,6 +273,7 @@ fn check(seed: u64, runner: &mut Runner, pristine: &[u8], seen: &mut Seen, show:
         };
         // The reference comes along.
         let mut more = true;
+        memory.keep();
         while more && reference.s.cycles < evaluated.cycles {
             let Some(&w) = code.get(&reference.s.pc) else { fail("ran too far", &reference.s, &evaluated) };
             more = reference.step(w);
@@ -320,7 +321,7 @@ fn programs(count: u64, first: u64) -> Seen {
         for t in 0..threads {
             let all = &all;
             scope.spawn(move || {
-                let mut runner = Runner::new(first % 1000 * 16 + t, t & 1 != 0);
+                let mut runner = Runner::new(first % 1000 * 16 + t, t & 2 != 0);
                 let mut rng = Rng(7);
                 let pristine: Vec<u8> = (0..SIZE / 16).flat_map(|_| vector(&mut rng).to_le_bytes()).collect();
                 let mut seen = Seen { left: BTreeMap::new(), instructions: 0, regions: 0 };

@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Puts one deliberate bug at a time into a copy of the workspace and checks that the random tests notice.
 
-usage: mutants.py [WORD...]    only bugs whose name or file contains one of the words
+usage: mutants.py [--windows] [WORD...]    only bugs whose name or file contains one of the words
+
+--windows puts in those that only Windows notices, and tests with windows.py.
 """
 import concurrent.futures, os, pathlib, queue, shutil, signal, subprocess, sys, time
+import windows
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORK = ROOT / "build/mutants"
+# For Windows both are others.
+BUILT, ENVIRONMENT = ROOT / "target", dict(os.environ)
 
 # (name, crate/file, text to replace, replacement)
 BUGS = [
@@ -195,7 +200,7 @@ BUGS = [
     ("x64: check keeps the index for another table", "x64/emit", "if shifted != Some(t.shift) {\n                    for", "if shifted.is_none() {\n                    for"),
     ("x64: check takes the first entry for all", "x64/emit", "(0..others.len() as i32).map(|i| entry(first, i))", "(0..others.len() as i32).map(|_| entry(first, 0))"),
     ("x64: check of a constant range one entry short", "x64/emit", "let last = at + (r.hi - 1 - r.lo);", "let last = at;"),
-    ("x64: check does not say it needs a register", "x64/lower", "two = |t: ByteMap| t.points(r.lo, r.hi, r.align).nth(1).is_some();", "two = |t: ByteMap| t.points(r.lo, r.hi, r.align).nth(2).is_some();"),
+    ("x64: check does not say it needs a register", "x64/lower", "t.points(r.lo, r.hi, r.align).nth(1).is_some();", "t.points(r.lo, r.hi, r.align).nth(2).is_some();"),
     ("x64: byte at a constant address", "x64/emit", "unwrap() ^ i32::from(p.flip)", "unwrap()"),
     ("x64: constant address of a device taken as memory", "x64/lower", "None => Some(Fixed { addr, at: None }),", "None => Some(Fixed { addr, at: Some(0) }),"),
     ("x64: constant address may be misaligned", "x64/lower", ".filter(|_| addr.is_multiple_of(align.into()))", ""),
@@ -467,7 +472,7 @@ BUGS = [
     ("x64: guarded: stores that may fault have no exit", "x64/lower", "let exit = mask != 0 || faults || ", "let exit = mask != 0 || "),
     ("faults go on at the next access's slow path", "runtime/faults", "Some(start + sites[i].1 as usize)", "Some(start + sites[(i + 1) % sites.len()].1 as usize)"),
     ("a region claims a place whose code it does not have", "ir/shape", "shared.filter(|&pc| next(pc).is_some()).collect()", "shared.collect()"),
-    ("pieces of an arena overlap", "runtime/memory", "let start = unsafe { self.start.add(at) };", "let start = unsafe { self.start.add(at * 0) };"),
+    ("pieces of an arena overlap", "runtime/memory", "start().add(self.first + at)", "start().add(self.first)"),
     ("engine: regions out of date stay as large", "engine/regions", "2 * tries.saturating_sub(1)", "0 * tries.saturating_sub(1)"),
     ("engine: a region goes on where a hook is", "engine/regions", "(alone.has(at) || self.table", "(self.table"),
     ("engine: a hook set while its region was compiled", "engine/regions", "&& self.alone.read().unwrap().version == version", ""),
@@ -517,7 +522,7 @@ BUGS = [
     ("vectors: factors before the number that is added", "ir/sem", "&[c, a, b][if default", "&[a, b, c][if default"),
     ("vectors: zero times infinity plus NaN", "ir/sem", "[if default { 3 } else { 0 }..]", "[if default && false { 3 } else { 0 }..]"),
     ("vectors: upper half lost by the evaluator", "ir/eval", "*high = (x >> 64) as u64;", "*high = 0 * (x >> 64) as u64;"),
-    ("vectors: second half stored over the first", "ir/eval", "put(g, m, acc, at + 8 * i, half);", "put(g, m, acc, at + 0 * i, half);"),
+    ("vectors: second half stored over the first", "ir/eval", "put(m, acc, at + 8 * i, half);", "put(m, acc, at + 0 * i, half);"),
     ("vectors: constant cut off by a truncation", "ir/builder", "self.iconst(ty, self.f.vectors[i as usize] as u64)", "self.iconst(ty, (self.f.vectors[i as usize] >> 1) as u64)"),
     ("vectors: constants confused", "ir/builder", "position(|&y| y == x)", "position(|&y| y as u64 == x as u64)"),
     ("x64: comparison of numbers the wrong way", "x64/lower", "Cmp::FLt => 0x11,", "Cmp::FLt => 0x1e,"),
@@ -599,12 +604,28 @@ BUGS = [
     ("engine: code belongs to the first region, among others", "engine/regions", "self.code.range(..=code).next_back()?", "self.code.range(..=code).next()?"),
     ("region: one side of each branch in a large function", "ir/shape", "Reverse((o.site(at).wrapping_sub(entry.pc), at))", "Reverse((u64::MAX - ((o.inside.len() as u64) << 40) - at.pc, at))"),
     ("region: a function in its caller comes after all else", "ir/shape", "|i| self.calls[i as usize].site)", "|_| at.pc)"),
+    ("the engine's threads begin without the emulator", "capi/lib", "begin: options.begin,", "begin: None,"),
+    ("a guest that may touch what is protected", "runtime/os", "Rights::None => libc::PROT_NONE", "Rights::None => libc::PROT_READ | libc::PROT_WRITE"),
     ("merged checks longer than memory", "ir/checks", "span.min(s.piece().unwrap() as i64)", "span"),
+]
+
+# The same, for code that only Windows runs.
+WINDOWS = [
+    ("a helper's first arguments mixed up", "x64/emit", "[(R9, RCX), (R8, RDX),", "[(R9, RDX), (R8, RCX),"),
+    ("a helper's last arguments missing", "x64/emit", "a.store(8, stack(40), R9);", ""),
+    ("slow loads look for their value too late", "cranelift/lower", "[0, 8].map(|at|", "[8, 8].map(|at|"),
+    ("only the first page of a piece can be executed", "runtime/memory", "(at + size).next_multiple_of(PAGE)", "(at + 1).next_multiple_of(PAGE)"),
+    ("faults of compiled code are left alone", "runtime/faults", "context.Rip = to as u64;\n            return EXCEPTION_CONTINUE_EXECUTION;", "let _ = (&context, to, EXCEPTION_CONTINUE_EXECUTION);"),
+    ("touched memory is not there", "runtime/os", "if done { EXCEPTION_CONTINUE_EXECUTION }", "if done && false { EXCEPTION_CONTINUE_EXECUTION }"),
+    ("sparse memory ends with a whole block", "runtime/os", "BLOCK.min(size - block)", "BLOCK"),
+    ("a block goes to the heap of who frees it", "capi/heaps", "let freed = HeapFree(block.cast::<*mut c_void>().read(), 0,", "let freed = HeapFree(mine(), 0,"),
+    ("all threads share one heap", "capi/heaps", "THREADS.fetch_add(1, Ordering::Relaxed) % COUNT", "THREADS.fetch_add(1, Ordering::Relaxed) % 1"),
 ]
 
 
 def attempt(copy, bug):
     name, file, old, new = bug
+    environment = ENVIRONMENT | {"CARGO_TARGET_DIR": str(copy / "target")}
     crate, file = file.split("/")
     src = copy / f"crates/dragoon-{crate}/src/{file}.rs"
     text = src.read_text()
@@ -616,7 +637,7 @@ def attempt(copy, bug):
         crates += ["mips", "ppc"]
     test = {"engine": "engine", "capi": "header"}.get(crate, "random")
     cargo = ["cargo", "test", "-q", "-j2", "--offline", *(f"-pdragoon-{c}" for c in crates), "--test", test]
-    if file == "shape":
+    if file in ("shape", "heaps"):
         cargo += ["--lib"]
     if "ir" in crates:
         cargo += ["--test", "checks", "--test", "rules"]
@@ -629,16 +650,18 @@ def attempt(copy, bug):
     if "whole table" in name or "x64: margin" in name or " among " in name or "(no bug in x64)" == name:
         crates += ["capi"]
         cargo += ["-pdragoon-capi", "--test", "header"]
+    if file == "os":
+        cargo += ["-pdragoon-runtime", "--lib"]
     if "others can" in name:
         cargo += ["--test", "cores"]
     # Only the tests that run this backend.
     only = {"cranelift": ["--", "--skip", "x64"], "x64": ["--", "--skip", "cranelift"]}.get(crate, [])
     try:
         src.write_text(text.replace(old, new) if old else text)
-        if subprocess.run(cargo + ["--no-run"], cwd=copy, capture_output=True).returncode:
+        if subprocess.run(cargo + ["--no-run"], cwd=copy, capture_output=True, env=environment).returncode:
             return "DOES NOT COMPILE"
         quiet = subprocess.DEVNULL
-        test = subprocess.Popen(cargo + only, cwd=copy, stdout=quiet, stderr=quiet, start_new_session=True)
+        test = subprocess.Popen(cargo + only, cwd=copy, stdout=quiet, stderr=quiet, start_new_session=True, env=environment)
         try:
             failed = test.wait(timeout=90)
         finally:
@@ -659,8 +682,8 @@ def worker(n, bugs, results):
     shutil.rmtree(copy, ignore_errors=True)
     copy.mkdir(parents=True)
     for part in ["Cargo.toml", "Cargo.lock", "crates", "docs", "target"]:
-        if (ROOT / part).exists():
-            subprocess.run(["cp", "-a", "--reflink=auto", ROOT / part, copy], check=True)
+        if part == "target" and BUILT.exists() or (ROOT / part).exists():
+            subprocess.run(["cp", "-a", "--reflink=auto", BUILT if part == "target" else ROOT / part, copy], check=True)
     while True:
         try:
             bug = bugs.get_nowait()
@@ -673,12 +696,15 @@ def worker(n, bugs, results):
 
 
 if __name__ == "__main__":
-    bugs = [b for b in BUGS if len(sys.argv) < 2 or any(w in b[0] or w in b[1] for w in sys.argv[1:])]
+    words = [w for w in sys.argv[1:] if w != "--windows"]
+    if len(words) < len(sys.argv) - 1:
+        BUGS, BUILT, ENVIRONMENT = WINDOWS, windows.WORK / "target", windows.environment()
+    bugs = [b for b in BUGS if not words or any(w in b[0] or w in b[1] for w in words)]
     clean = [(f"(no bug in {c})", f"{c}/lib", "", "") for c in sorted({b[1].split("/")[0] for b in bugs})]
     todo, results = queue.SimpleQueue(), {}
     for b in clean + bugs:
         todo.put(b)
-    subprocess.run(["cargo", "test", "-q", "--offline", "--no-run"], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "test", "-q", "--offline", "--no-run"], cwd=ROOT, check=True, env=ENVIRONMENT)
     with concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
         for f in [pool.submit(worker, n, todo, results) for n in range(pool._max_workers)]:
             f.result()

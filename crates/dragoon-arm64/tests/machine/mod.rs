@@ -10,6 +10,7 @@ use dragoon_ir::hash::Map;
 use dragoon_ir::ir::*;
 use dragoon_ir::verify::verify;
 use dragoon_ir::{Function, Guest, Shape};
+use dragoon_runtime::os::{Reserved, Rights};
 use dragoon_runtime::{Backend, Entry, Exit, Handlers, Layout, Loaded, Region, Setup, Why};
 use dragoon_x64::{Compiler, Tuning};
 use std::cell::{Cell, RefCell};
@@ -79,28 +80,20 @@ pub fn flat() -> Space {
 }
 
 /// Memory that is always at the same address, so that failures repeat. Each has a number of its own.
-pub struct Ram(pub &'static mut [u8]);
+pub struct Ram(pub &'static mut [u8], #[allow(dead_code)] Reserved);
 
 /// Bytes of memory.
 pub const SIZE: usize = 1 << 16;
 
 impl Ram {
     pub fn new(number: u64) -> Self {
-        let kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE;
-        let at = (0x50_0000_0000 + (number << 24)) as *mut libc::c_void;
-        let given = unsafe { libc::mmap(at, SIZE, libc::PROT_READ | libc::PROT_WRITE, kind, -1, 0) };
-        assert_eq!(given, at, "no memory: {}", std::io::Error::last_os_error());
-        Self(unsafe { std::slice::from_raw_parts_mut(at.cast(), SIZE) })
+        let space = Reserved::at(0x50_0000_0000 + ((number as usize) << 20), SIZE).expect("something is there");
+        space.allow(0..SIZE, Rights::Write);
+        Self(unsafe { std::slice::from_raw_parts_mut(space.start(), SIZE) }, space)
     }
 
     pub fn start(&self) -> u64 {
         self.0.as_ptr() as u64
-    }
-}
-
-impl Drop for Ram {
-    fn drop(&mut self) {
-        unsafe { libc::munmap(self.0.as_mut_ptr().cast(), SIZE) };
     }
 }
 
@@ -130,6 +123,11 @@ impl Copy {
     /// Keeps all changes until now.
     pub fn keep(&self) {
         self.old.borrow_mut().clear();
+    }
+
+    /// Where something was written since then, even if it was the same. The rest is as with [`Self::keep`].
+    pub fn written(&self) -> Vec<std::ops::Range<usize>> {
+        self.old.borrow_mut().drain(..).map(|(at, n, _)| at..at + n as usize).collect()
     }
 
     /// Takes back all changes since then.

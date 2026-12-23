@@ -4,14 +4,16 @@
 
 use dragoon_capi::*;
 use dragoon_runtime::Exit;
+use dragoon_runtime::os::{Reserved, Rights};
 use std::ffi::c_void;
-use std::mem::{offset_of, size_of};
-use std::process::Command;
+use std::mem::offset_of;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// Lists sizes and offsets twice: for Rust, and as a C program that prints them.
+#[cfg(unix)]
 macro_rules! layout {
     ($($c:ident = $rust:ty { $($field:ident)* })*) => {{
-        let rust: Vec<usize> = vec![$(size_of::<$rust>(), $(offset_of!($rust, $field),)*)*];
+        let rust: Vec<usize> = vec![$(std::mem::size_of::<$rust>(), $(offset_of!($rust, $field),)*)*];
         let mut c = String::from("#include \"dragoon.h\"\n#include <stdio.h>\nint main(void) {\n");
         $(
             c += &format!("printf(\"%zu \", sizeof({0}));\n", stringify!($c));
@@ -21,11 +23,13 @@ macro_rules! layout {
     }};
 }
 
+// (A program made for Windows may run where there is no C compiler for it. The types have the same sizes there.)
+#[cfg(unix)]
 #[test]
 fn the_header_matches() {
     let (rust, c) = layout! {
         dragoon_layout = Offsets { cycles deadline pc next stop table memory calls }
-        dragoon_options = Options { layout user fetch memory threads margin }
+        dragoon_options = Options { layout user fetch memory threads margin begin }
         dragoon_event = Happened { kind reason }
         dragoon_stats = Stats {
             regions instructions code tables wasted changed context flushes nanoseconds longest entered waiting
@@ -39,10 +43,10 @@ fn the_header_matches() {
     std::fs::write(&source, c).unwrap();
     let include = concat!(env!("CARGO_MANIFEST_DIR"), "/include");
     for language in ["c", "c++"] {
-        let mut cc = Command::new("cc");
+        let mut cc = std::process::Command::new("cc");
         cc.args(["-x", language, "-Wall", "-Wextra", "-Werror", "-I", include, "-o"]).arg(&program).arg(&source);
         assert!(cc.status().unwrap().success());
-        let out = String::from_utf8(Command::new(&program).output().unwrap().stdout).unwrap();
+        let out = String::from_utf8(std::process::Command::new(&program).output().unwrap().stdout).unwrap();
         let c: Vec<usize> = out.split_whitespace().map(|n| n.parse().unwrap()).collect();
         assert_eq!(c, rust, "{language}");
     }
@@ -131,10 +135,14 @@ const REGISTERS: Registers = Registers {
 };
 
 const MARGIN: usize = 64 << 10;
+/// What is where in [`Memory`], what it shows of the 4 GiB, and how much.
+const PARTS: [(usize, usize, usize); 3] =
+    [(0, (4 << 30) - MARGIN, MARGIN), (MARGIN, 0, 4 << 30), ((4 << 30) + MARGIN, 0, MARGIN)];
 
 /// All 4 GiB. The 64 KiB before and after them are the same as those at the other end.
 struct Memory(*mut c_void);
 
+#[cfg(unix)]
 impl Memory {
     fn new() -> Self {
         let (size, flags) = (4 << 30, libc::PROT_READ | libc::PROT_WRITE);
@@ -144,7 +152,7 @@ impl Memory {
             let kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
             let all = libc::mmap(std::ptr::null_mut(), size + 2 * MARGIN, libc::PROT_NONE, kind, -1, 0);
             assert_ne!(all, libc::MAP_FAILED);
-            for (at, from, bytes) in [(0, size - MARGIN, MARGIN), (MARGIN, 0, size), (size + MARGIN, 0, MARGIN)] {
+            for (at, from, bytes) in PARTS {
                 let kind = libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_NORESERVE;
                 let there = libc::mmap(all.byte_add(at), bytes, flags, kind, file, from as i64);
                 assert_ne!(there, libc::MAP_FAILED);
@@ -155,9 +163,50 @@ impl Memory {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Memory {
     fn drop(&mut self) {
         unsafe { libc::munmap(self.0.byte_sub(MARGIN), (4 << 30) + 2 * MARGIN) };
+    }
+}
+
+#[cfg(windows)]
+impl Memory {
+    fn new() -> Self {
+        use std::ptr::null;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::*;
+        unsafe {
+            let file = CreateFileMappingW(INVALID_HANDLE_VALUE, null(), PAGE_READWRITE, 1, 0, null());
+            assert!(!file.is_null());
+            // Another thread may take the place before all parts are there.
+            let start = (0..100).find_map(|_| {
+                let all = Reserved::new((4 << 30) + 2 * MARGIN);
+                let start = all.start().cast::<c_void>();
+                drop(all);
+                let there = PARTS.map(|(at, from, bytes)| {
+                    MapViewOfFileEx(file, FILE_MAP_WRITE, 0, from as u32, bytes, start.byte_add(at)).Value
+                });
+                let good = there.iter().all(|t| !t.is_null());
+                if !good {
+                    there.into_iter().for_each(|t| _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: t }));
+                }
+                good.then_some(start)
+            });
+            CloseHandle(file);
+            Self(start.expect("no address space").byte_add(MARGIN))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Memory {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        for (at, _, _) in PARTS {
+            let part = MEMORY_MAPPED_VIEW_ADDRESS { Value: unsafe { self.0.byte_sub(MARGIN).byte_add(at) } };
+            assert_ne!(unsafe { UnmapViewOfFile(part) }, 0);
+        }
     }
 }
 
@@ -181,7 +230,8 @@ fn addresses_go_round() {
     for margin in [false, true] {
         let space = Memory::new();
         let memory = space.0.cast::<u8>();
-        let options = Options { layout: LAYOUT, user: space.0, fetch, memory: 32 << 20, threads: 0, margin };
+        let options =
+            Options { layout: LAYOUT, user: space.0, fetch, memory: 32 << 20, threads: 0, margin, begin: None };
         let mut s = unsafe { std::mem::zeroed::<State>() };
         (s.next, s.deadline, s.reserve, s.memory) = (u64::MAX, 1 << 40, 1, memory);
         let made = unsafe { dragoon_ppc_new(&options, &REGISTERS, &[estimate; 2]) };
@@ -243,7 +293,13 @@ fn a_program_runs() {
     // addi r3,r3,1; blr
     put(0x4000, &[0x3863_0001, 0x4e80_0020]);
 
-    let options = Options { layout: LAYOUT, user: memory, fetch, memory: 32 << 20, threads: 1, margin: false };
+    static BEGAN: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "C" fn begin(user: *mut c_void) {
+        assert!(!user.is_null());
+        BEGAN.fetch_add(1, Relaxed);
+    }
+    let begin = Some(begin as dragoon_engine::Begin);
+    let options = Options { layout: LAYOUT, user: memory, fetch, memory: 32 << 20, threads: 1, margin: false, begin };
     let mut s = unsafe { std::mem::zeroed::<State>() };
     (s.pc, s.next, s.deadline, s.reserve, s.memory) = (0x1000, u64::MAX, 1000, 1, memory.cast());
     s.fpr[2][0] = 4.0;
@@ -256,7 +312,7 @@ fn a_program_runs() {
         dragoon_hook_stop(e, 0x4000, 9);
         dragoon_precompile(e, [0x1000].as_ptr(), 1, Some(&[0; 8]));
         dragoon_wait(e);
-        assert_eq!(regions(e), [0x1000]);
+        assert_eq!((regions(e), BEGAN.load(Relaxed)), (vec![0x1000], 1));
         assert_eq!(dragoon_run(e, p), Happened { kind: 3, reason: 9 });
         assert_eq!((s.pc, s.gpr[3], s.cycles), (0x4000, 10, 3));
         // The two hooks have regions as well, but not of the guest's code.
@@ -320,7 +376,7 @@ fn computed_jumps(layout: Offsets) {
             unsafe { space.0.byte_add(at + i * 4).cast::<u32>().write_unaligned(w.to_be()) };
         }
     };
-    let options = Options { layout, user: space.0, fetch, memory: 32 << 20, threads: 0, margin: false };
+    let options = Options { layout, user: space.0, fetch, memory: 32 << 20, threads: 0, margin: false, begin: None };
     let mut s = unsafe { std::mem::zeroed::<State>() };
     (s.next, s.deadline, s.reserve, s.memory) = (u64::MAX, 100_000, 1, space.0.cast());
     let made = unsafe { &mut *dragoon_ppc_new(&options, &REGISTERS, &[estimate; 2]) };
@@ -415,12 +471,11 @@ unsafe extern "C" fn twice(user: *mut c_void, s: *mut u8, pc: u64) -> u64 {
 
 #[test]
 fn an_arm_program_runs() {
-    for (at, bytes) in [(WINDOW, PART), (END - PART, 2 * PART)] {
-        let access = libc::PROT_READ | libc::PROT_WRITE;
-        let kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE;
-        let there = unsafe { libc::mmap(at as *mut c_void, bytes as usize, access, kind, -1, 0) };
-        assert_eq!(there as u64, at);
-    }
+    let _parts = [(WINDOW, PART), (END - PART, 2 * PART)].map(|(at, bytes)| {
+        let space = Reserved::at(at as usize, bytes as usize).expect("something is there");
+        space.allow(0..bytes as usize, Rights::Write);
+        space
+    });
     let put = |at: u64, words: &[u32]| unsafe {
         (at as *mut u32).copy_from_nonoverlapping(words.as_ptr(), words.len());
     };
@@ -431,6 +486,7 @@ fn an_arm_program_runs() {
         memory: 32 << 20,
         threads: 1,
         margin: false,
+        begin: None,
     };
     let mut s = unsafe { std::mem::zeroed::<Arm>() };
     (s.next, s.deadline, s.exclusive) = (u64::MAX, 1000, u64::MAX);

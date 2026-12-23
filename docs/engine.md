@@ -67,7 +67,7 @@ drops it and compiles it again. If that happens four times at one instruction, t
 - **Compiling** happens on the thread that needs the region, or ahead of time on threads of the engine's own: `precompile`.
   Each compiler has its own piece of memory, so they do not wait for each other. An engine thread takes several pcs at
   once: a region ends where another begins, so threads that compile neighbors at the same moment both compile what lies
-  between. With one pc at a time, twelve threads did 2.7 times the work.
+  between. With one pc at a time, twelve threads did 2.7 times the work. `begin` can give these threads a lower priority.
 - **Keeping a list:** `regions` gives the pcs that were compiled for. An emulator can write them to a file and precompile
   them at the next start, so that play begins with the code it needs.
 - **Links** are one 64-bit entry for each pc, or jumps that are changed with one store. Other threads may run them at the

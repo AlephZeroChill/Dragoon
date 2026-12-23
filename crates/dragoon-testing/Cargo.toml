@@ -11,7 +11,12 @@ dragoon-cranelift = { path = "../dragoon-cranelift" }
 dragoon-ir = { path = "../dragoon-ir" }
 dragoon-runtime = { path = "../dragoon-runtime" }
 dragoon-x64 = { path = "../dragoon-x64" }
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [lints]
 workspace = true

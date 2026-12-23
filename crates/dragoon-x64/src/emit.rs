@@ -2,7 +2,7 @@
 
 use crate::asm::*;
 use crate::exits::{COUNT, Cold, DEEP, EXTENDED, FTEMP, Kind, Nan, NanOp, Place, RAM, STATE, STATE_BIAS, Stubs, TEMP};
-use crate::exits::{calls, frame};
+use crate::exits::{calls, frame, probe};
 use crate::lower::{Code, Cond, M, Plan, Range, Stored, Target, Test, bias, host_order, needs, plan, range, simm};
 use dragoon_ir::guest::{Base, ByteMap, NanRule, Reg};
 use dragoon_ir::ir::{Access, Ask, Bin, Function, Leave, Op, Pc, Snap, Type, Value};
@@ -114,6 +114,7 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
         e.blocks[b] = e.out.asm.here();
         e.ticked = false;
         if b == 0 && extra > 0 {
+            probe(e.asm(), extra);
             e.asm().alu_imm(Alu::Sub, true, Rm::R(RSP), extra);
         }
         for x in o.block_insts_and_edits(c, Block::new(b)) {
@@ -1307,8 +1308,7 @@ impl Emit<'_> {
             M::Compute(helper) => {
                 a.imm(RDI, 0);
                 a.imm(RSI, 0);
-                a.imm(RAX, self.s.handlers.helpers[helper as usize] as usize as u64);
-                a.call_rm(Rm::R(RAX));
+                self.helper(helper);
             }
             M::Leave(how, exit) => self.leave(how, exit, regs),
             M::Jump | M::Branch(_) | M::Enter => unreachable!("handled with the blocks"),
@@ -1348,11 +1348,31 @@ impl Emit<'_> {
         // Any number that takes all eight bytes.
         a.imm(RSI, u64::MAX / 3);
         self.out.calls.push((Exit { why: Why::Call, pc, next, cycles: snap.cycles }, a.here() - 8));
-        a.imm(RAX, self.s.handlers.helpers[helper as usize] as usize as u64);
-        a.call_rm(Rm::R(RAX));
+        self.helper(helper);
+        let a = &mut self.out.asm;
         // The helper may have moved either.
         a.load(true, COUNT, cycles);
         a.alu_rm(Alu::Sub, true, COUNT, Rm::M(deadline));
+    }
+
+    /// Calls a helper. Its six arguments are where Linux has them.
+    fn helper(&mut self, helper: u16) {
+        let to = self.s.handlers.helpers[helper as usize] as usize as u64;
+        let a = &mut self.out.asm;
+        // Windows has four in other registers and the rest on the stack, above 32 bytes for the function's own use.
+        let stack = |disp| Mem { base: RSP, index: None, disp };
+        const ROOM: i32 = 48;
+        if cfg!(windows) {
+            a.alu_imm(Alu::Sub, true, Rm::R(RSP), ROOM);
+            a.store(8, stack(40), R9);
+            a.store(8, stack(32), R8);
+            [(R9, RCX), (R8, RDX), (RDX, RSI), (RCX, RDI)].iter().for_each(|&(to, from)| a.mov(true, to, from));
+        }
+        a.imm(RAX, to);
+        a.call_rm(Rm::R(RAX));
+        if cfg!(windows) {
+            a.alu_imm(Alu::Add, true, Rm::R(RSP), ROOM);
+        }
     }
 
     /// Whether the guest's rule for NaN is not the processor's.

@@ -22,7 +22,6 @@ use regions::{Alone, Compiler, Shared};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
@@ -58,6 +57,9 @@ pub trait Decoder: Send + Sync {
 
 /// Reads an instruction for the engine, on any thread: `(user, pc, word)`. False if there is none.
 pub type Fetch = unsafe extern "C" fn(*mut c_void, u64, *mut u32) -> bool;
+
+/// What each of the engine's threads calls first, with the first argument of [`Fetch`].
+pub type Begin = unsafe extern "C" fn(*mut c_void);
 
 /// A function of the emulator that runs in place of guest code: `(user, state, pc)`. The state is exact. It may change all
 /// of it and gives the pc where the guest goes on, which is usually the return address, or [`ORIGINAL`]. It must not run
@@ -121,6 +123,8 @@ pub struct Config {
     pub memory: usize,
     /// Threads for [`Engine::precompile`].
     pub threads: usize,
+    /// Prepares each of these threads. For example, it gives them a lower priority.
+    pub begin: Option<Begin>,
     /// Makes a compiler.
     pub backend: Box<dyn Fn(Setup) -> Box<dyn Backend + Send> + Send + Sync>,
 }
@@ -361,6 +365,9 @@ impl Inner {
 
     /// Compiles what is in the queue.
     fn work(&self) {
+        if let Some(begin) = self.config.begin {
+            unsafe { begin(self.config.fetch.1) };
+        }
         let mut queue = self.queue();
         loop {
             queue = self.more.wait_while(queue, |q| q.todo.is_empty() && !q.end).unwrap();
@@ -391,8 +398,7 @@ impl Inner {
 
     /// The way into compiled code. Only for a thread that counts as inside.
     fn entry(&self) -> Entry {
-        type Function = unsafe extern "C" fn(*mut u8, usize, *mut MaybeUninit<Exit>) -> usize;
-        Entry(unsafe { std::mem::transmute::<usize, Function>(self.entry.load(Acquire)) })
+        Entry(unsafe { std::mem::transmute::<usize, Enter>(self.entry.load(Acquire)) })
     }
 
     /// This thread's slot. It stays where it is until the thread ends.

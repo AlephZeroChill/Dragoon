@@ -1,10 +1,11 @@
 //! Faults in compiled code.
 //!
 //! In a guarded memory space (`Space::guarded`), compiled code does not check whether an address is right. If it is not, the
-//! processor raises a fault, and the operating system turns that into a signal. Its handler lets the code go on at the
-//! access's slow path, as if a check had failed. That takes about a microsecond, so an emulator should compile an access
-//! that has done so once with a check of its own.
+//! processor raises a fault, and the operating system turns that into a signal, or an exception on Windows. Its handler
+//! lets the code go on at the access's slow path, as if a check had failed. That takes about a microsecond, so an emulator
+//! should compile an access that has done so once with a check of its own.
 
+use crate::os::{Reserved, Rights};
 use dragoon_ir::guest::REACH;
 use std::sync::{Arc, RwLock};
 
@@ -23,7 +24,7 @@ pub(crate) fn remove(start: usize) {
 }
 
 /// Where compiled code goes on after a fault at this machine address. None if it is not an access that may fault, which
-/// means that something else is wrong. For emulators with a signal handler of their own; all others can use [`catch`].
+/// means that something else is wrong. For emulators with a handler of their own; all others can use [`catch`].
 ///
 /// It takes locks, which is fine in a handler: compiled code holds none.
 pub fn recover(pc: usize) -> Option<usize> {
@@ -32,6 +33,29 @@ pub fn recover(pc: usize) -> Option<usize> {
         let i = sites.binary_search_by_key(&at, |s| s.0).ok()?;
         Some(start + sites[i].1 as usize)
     })
+}
+
+/// Handles faults in compiled code from now on, on all threads. Leaves all other faults to whoever handled them before.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn catch() {
+    use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+    };
+
+    unsafe extern "system" fn handle(what: *mut EXCEPTION_POINTERS) -> i32 {
+        let (record, context) = unsafe { (&*(*what).ExceptionRecord, &mut *(*what).ContextRecord) };
+        if record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+            && let Some(to) = recover(context.Rip as usize)
+        {
+            context.Rip = to as u64;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| assert!(!unsafe { AddVectoredExceptionHandler(1, Some(handle)) }.is_null()));
 }
 
 /// Handles faults in compiled code from now on, on all threads. Leaves all other faults to whoever handled them before.
@@ -78,33 +102,26 @@ pub fn catch() {
 /// Zeroed memory for a guarded memory space: nothing around it can be touched.
 #[derive(Debug)]
 pub struct Guarded {
-    /// What the operating system gave. Plain memory starts [`REACH`] bytes later.
-    given: *mut libc::c_void,
-    size: usize,
+    /// Plain memory starts [`REACH`] bytes in, and ends as many before the end.
+    space: Reserved,
 }
 
 impl Guarded {
     /// Memory of `size` bytes, a multiple of the size of a page. What surrounds it takes address space, but no memory.
     pub fn new(size: usize) -> Self {
-        let whole = 2 * REACH as usize + size;
-        let kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
-        let given = unsafe { libc::mmap(std::ptr::null_mut(), whole, libc::PROT_NONE, kind, -1, 0) };
-        assert_ne!(given, libc::MAP_FAILED, "no address space: {}", std::io::Error::last_os_error());
-        let memory = Self { given, size };
-        let access = libc::PROT_READ | libc::PROT_WRITE;
-        let done = unsafe { libc::mprotect(memory.start().cast(), size, access) };
-        assert_eq!(done, 0, "no memory: {}", std::io::Error::last_os_error());
-        memory
+        let reach = REACH as usize;
+        let space = Reserved::new(2 * reach + size);
+        space.allow(reach..reach + size, Rights::Write);
+        Self { space }
     }
 
     /// The first byte of plain memory.
     pub fn start(&self) -> *mut u8 {
-        unsafe { self.given.cast::<u8>().add(REACH as usize) }
+        unsafe { self.space.start().add(REACH as usize) }
     }
-}
 
-impl Drop for Guarded {
-    fn drop(&mut self) {
-        unsafe { libc::munmap(self.given, 2 * REACH as usize + self.size) };
+    /// All of it, with what surrounds the plain memory.
+    pub fn space(&self) -> &Reserved {
+        &self.space
     }
 }

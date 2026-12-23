@@ -4,15 +4,21 @@
 #![allow(unsafe_code)]
 
 mod arm64;
+#[cfg(windows)]
+mod heaps;
 mod ppc;
 
 pub use arm64::*;
-use dragoon_engine::{Config, Decoder, Engine, Event, Fetch, Hook, Replacement};
+use dragoon_engine::{Begin, Config, Decoder, Engine, Event, Fetch, Hook, Replacement};
 use dragoon_ir::Shape;
 use dragoon_runtime::{Direct, Exit, Handlers, Layout, Links, Loaded};
 use dragoon_x64::{Compiler, Tuning};
 pub use ppc::*;
 use std::ffi::c_void;
+
+#[cfg(windows)]
+#[global_allocator]
+static HEAPS: heaps::Heaps = heaps::Heaps;
 
 /// `dragoon_layout`.
 #[repr(C)]
@@ -40,6 +46,7 @@ pub struct Options {
     pub memory: u64,
     pub threads: u32,
     pub margin: bool,
+    pub begin: Option<Begin>,
 }
 
 /// `dragoon_event`.
@@ -115,6 +122,7 @@ fn x64(decoder: Box<dyn Decoder>, options: &Options, start: u64, helpers: Vec<Co
         polls: None,
         memory: options.memory as usize,
         threads: options.threads as usize,
+        begin: options.begin,
         backend: Box::new(|setup| Box::new(Compiler::new(setup, Tuning { thorough_registers: true }))),
     };
     Box::into_raw(Box::new(Engine::new(decoder, config)))

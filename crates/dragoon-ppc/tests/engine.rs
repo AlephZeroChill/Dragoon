@@ -81,6 +81,7 @@ fn engine_with(
         polls,
         memory,
         threads,
+        begin: None,
         backend: Box::new(|setup| Box::new(Compiler::new(setup, Tuning { thorough_registers: false }))),
     };
     Engine::new(decoder, config)

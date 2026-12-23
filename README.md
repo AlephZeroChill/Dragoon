@@ -19,10 +19,10 @@ has it in place of a static recompiler, and runs Smash Ultimate at 60 frames a s
 | 5. Own x86-64 backend | Works: [a quarter of the cycles](docs/x64.md) of Greedent64's JIT, 6x to 10x faster to compile |
 | 6. AArch64 and PowerPC slices | PowerPC works, in [small programs](docs/ppc.md) and [in an emulator](docs/cemu.md). [AArch64 code](docs/arm64.md) works as a guest, also [in place of a static recompiler](docs/opensmash.md). AArch64 as a host is not started |
 
-Start with the [proposal](docs/proposal.md), then the [IR](docs/ir.md) and the [decisions](docs/decisions.md).
+Start with the [proposal](docs/proposal.md), then the [IR](docs/ir.md) and the [decisions](docs/decisions.md). It runs on x86-64 [Linux and Windows](docs/platforms.md).
 
 ```
-cargo test                  # a few seconds once built
+cargo test                  # a few seconds once built, on Linux and Windows
 python3 tools/mutants.py    # checks that the tests catch deliberate bugs
 ```
 

@@ -123,7 +123,7 @@ fn unusual_numbers() {
     let singles: Vec<_> = singles.flat_map(|x| [x, x | 1 << 31]).collect();
     let n = doubles.len();
 
-    let mut runner = Runner::new(1_000_001, false);
+    let mut runner = Runner::new(20_001, false);
     let memory = Copy::new(&runner.ram);
     let start = state(0);
     let mut known = 0;
@@ -157,7 +157,7 @@ fn unusual_numbers() {
 /// What the interpreter does not know, the decoder must not know either.
 #[test]
 fn unknown_instructions() {
-    let (runner, mut rng) = (Runner::new(1_000_000, false), Rng(2));
+    let (runner, mut rng) = (Runner::new(20_000, false), Rng(2));
     let memory = Copy::new(&runner.ram);
     let (mut known, mut unknown, mut wrong) = (0, 0, vec![]);
     for _ in 0..200_000 {

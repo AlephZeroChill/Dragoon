@@ -9,6 +9,7 @@ use dragoon_ir::ir::{self, Access, Leave, Op, Pc};
 use dragoon_ir::verify::verify;
 use dragoon_mips::{FLOATS, FPR, INTERPRET, Offsets, floats, guest, lift};
 use dragoon_runtime::faults::{self, Guarded};
+use dragoon_runtime::os;
 use dragoon_runtime::*;
 use dragoon_testing::{Linking, Mode, Totals};
 use std::collections::hash_map::Entry::{Occupied, Vacant};
@@ -846,9 +847,9 @@ impl Emu {
 
     /// Whether there is a table right behind RDRAM, which guarded memory cannot have.
     pub fn table(&mut self, there: bool) {
-        let access = if there { libc::PROT_READ | libc::PROT_WRITE } else { libc::PROT_NONE };
-        let behind = unsafe { self.ram.start().add(RDRAM_SIZE as usize) };
-        assert_eq!(unsafe { libc::mprotect(behind.cast(), LINES.next_multiple_of(4096), access) }, 0);
+        let (space, access) = (self.ram.space(), if there { os::Rights::Write } else { os::Rights::None });
+        let behind = self.ram.start() as usize - space.start() as usize + RDRAM_SIZE as usize;
+        space.allow(behind..behind + LINES.next_multiple_of(os::PAGE), access);
     }
 
     /// The address where compiled code would find the memory of `other`, if it took any 64 bits for an address.

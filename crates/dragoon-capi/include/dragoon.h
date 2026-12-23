@@ -33,7 +33,7 @@ typedef struct dragoon_layout {
 
 typedef struct dragoon_options {
     dragoon_layout layout;
-    /* The first argument of `fetch`. */
+    /* The first argument of `fetch` and `begin`. */
     void *user;
     /* Reads the instruction at `pc`, on any thread. False if there is none. It must not call any function from here. */
     bool (*fetch)(void *user, uint64_t pc, uint32_t *word);
@@ -44,6 +44,8 @@ typedef struct dragoon_options {
     /* Not for 64-bit Arm. True if an access near one end of the 4 GiB may reach up to 64 KiB beyond it, instead of going round to the other end.
      * Either the guest never does this, or host memory has the same there as at the other end. Makes the code smaller. */
     bool margin;
+    /* What each of dragoon_precompile's threads calls first, or NULL. For example, it gives them a lower priority. */
+    void (*begin)(void *user);
 } dragoon_options;
 
 /* Why dragoon_run came back. The state is exact. */
