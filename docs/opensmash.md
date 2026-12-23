@@ -72,6 +72,16 @@ compiled code will show less in frames a second than in processor time.
 The fork can also keep the game's threads and the renderer's on different L3 caches, on processors that have several. That is on
 by default and gives 346 frames a second (343 to 351), and 366 (358 to 371) recompiled. The numbers above are without it.
 
+**Drawing is the next limit.** With that, a frame takes 2.8 ms, and the thread that draws is busy for 2.4 ms of them (2.3 to
+2.5). So compiled code alone can bring about 15% more at most.
+
+**Two changes to the compiled code did not help** and are not in Dragoon. In five runs each, in turns, the version without
+them had 353 frames a second (331 to 372):
+
+- **Not counting cycles,** which nobody needs here, and one more register for the guest: 348 (330 to 373).
+- **Also blocks in the order of the guest's code,** with registers written back once before a branch and not on both sides:
+  335 (318 to 347).
+
 ## Speed of small programs
 
 Milliseconds, the mean of 10 runs of each in turns, on a modern x86-64 CPU. The recompiled code is C from OpenSmash's
