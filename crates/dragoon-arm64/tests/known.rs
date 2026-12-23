@@ -69,6 +69,19 @@ fn estimates() {
     }
 }
 
+/// Every estimate of a square root, computed with real numbers instead: the inputs come in steps, of which the middle counts.
+#[test]
+fn estimates_of_roots() {
+    for i in 256..1024_u16 {
+        let x = f32::from(i) / 1024.0;
+        let step = if x < 0.5 { 512.0 } else { 256.0 };
+        let middle = ((f64::from(x) * step).floor() + 0.5) / step;
+        let below = (512.0 / middle.sqrt()).ceil() - 1.0;
+        let root = f32::from_bits(HELPERS[1](2, x.to_bits().into(), 0) as u32);
+        assert_eq!(f64::from(root), (below / 2.0).ceil() / 256.0, "{x}");
+    }
+}
+
 fn state(x: u64) -> State {
     State {
         v: [0; 32],
@@ -194,7 +207,7 @@ fn memory_of_the_process() {
         }
     }
 
-    const EACH: u64 = 20_000;
+    const EACH: u64 = 100_000;
     for (load, store, sizes) in
         [(0xc87f_8803u32, 0xc825_8803u32, 2), (0xc85f_fc03, 0xc805_fc03, 1), (0x885f_fc03, 0x8805_fc03, 1)]
     {

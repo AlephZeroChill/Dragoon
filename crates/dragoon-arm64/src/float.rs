@@ -351,12 +351,22 @@ pub(crate) fn root_reciprocal(double: Double, x: u64) -> u64 {
     let odd = exponent & 1 != 0;
     // From 0.25 on, in steps of 1/512, and from 0.5 on, in steps of 1/256.
     let scaled = if odd { 128 + (rest >> (digits - 7)) } else { 256 + (rest >> (digits - 8)) };
-    let a = if scaled < 256 { scaled * 2 + 1 } else { (scaled & !1 | 1) * 2 };
-    let mut b = 512;
-    while a * (b + 1) * (b + 1) < 1 << 28 {
-        b += 1;
-    }
-    let estimate = b.div_ceil(2);
     let to = (3 * bias - 1 - exponent) >> 1;
-    (to as u64) << digits | (estimate & 255) << (digits - 8)
+    (to as u64) << digits | u64::from(ROOTS[scaled as usize]) << (digits - 8)
 }
+
+/// The digits of the estimates for [`root_reciprocal`]. Games ask for thousands of them in a frame.
+const ROOTS: [u8; 512] = {
+    let mut all = [0; 512];
+    let mut scaled = 128;
+    while scaled < 512 {
+        let a = if scaled < 256 { scaled * 2 + 1 } else { (scaled & !1 | 1) * 2 };
+        let mut b: usize = 512;
+        while a * (b + 1) * (b + 1) < 1 << 28 {
+            b += 1;
+        }
+        all[scaled] = (b.div_ceil(2) & 255) as u8;
+        scaled += 1;
+    }
+    all
+};

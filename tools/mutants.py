@@ -554,6 +554,8 @@ BUGS = [
     ("arm64: rounding of a large unsigned number", "arm64/vector", "let half = b.bin(Bin::Or, half, odd);", "let _ = odd;"),
     ("arm64: lanes of three registers mixed up", "arm64/vector", "((i * n + lane) % count, (i * n + lane) / count)", "((i * n + lane) / n, (i * n + lane) % n)"),
     ("arm64: polynomial of the checksum", "arm64/interpreter", "0x82f6_3b78", "0x82f6_3b79"),
+    ("arm64: estimate of a root rounded down", "arm64/float", "b.div_ceil(2) & 255", "b / 2 & 255"),
+    ("arm64: steps of a root's estimate too small from a half on", "arm64/float", "(scaled & !1 | 1) * 2", "scaled * 2 + 1"),
     ("arm64: estimate one step off", "arm64/float", "let a = scaled * 2 + 1;", "let a = scaled * 2 + 3;"),
     ("arm64: half precision rounds down", "arm64/float", "power - last, ROUND[0])", "power - last, ROUND[3])"),
     ("arm64: unknown instruction taken for another", "arm64/decode", "if shift > 4 || w.bits(22, 2) != 0 {", "if shift > 4 {"),
