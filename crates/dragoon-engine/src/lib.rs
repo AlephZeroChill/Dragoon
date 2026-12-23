@@ -69,6 +69,10 @@ pub const ORIGINAL: u64 = u64::MAX;
 
 /// The reason in `Leave::Stop` for that. Decoders and hooks must not use it.
 const ORIGINALLY: u32 = u32::MAX;
+/// Added to a pc, it means the guest's own code there and not the hook. No instruction is at such a pc. Only the jumps that
+/// [`Hook::Call`] makes for [`ORIGINAL`] go to one. While there is no region, they leave in a call that returns to
+/// [`ORIGINAL`], as nothing else does.
+const OWN: u64 = 1;
 /// The reason in `Leave::Stop` when the emulator must run the next instruction. All decoders use it.
 pub const INTERPRET: u32 = 0;
 
@@ -466,6 +470,10 @@ impl Inner {
             match why {
                 Why::Left(Leave::Stop(INTERPRET)) | Why::Slow(_) => return Event::Interpret,
                 Why::Left(Leave::Stop(ORIGINALLY)) => kind = Kind::Original,
+                Why::Left(Leave::Call(ORIGINAL)) => {
+                    unsafe { *state.offset(layout.pc as isize).cast::<u64>() -= OWN };
+                    kind = Kind::Original;
+                }
                 Why::Left(Leave::Stop(reason)) => return Event::Hook(reason),
                 Why::Left(_) => {}
                 Why::Deadline if at(layout.cycles) > at(layout.deadline) => return Event::Deadline,

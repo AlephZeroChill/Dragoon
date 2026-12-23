@@ -1,6 +1,6 @@
 //! Compiling regions, and keeping what depends on what.
 
-use crate::{Context, Hook, Inner, Kind, ORIGINAL, ORIGINALLY, Replacement, Slot};
+use crate::{Context, Hook, Inner, Kind, ORIGINAL, ORIGINALLY, OWN, Replacement, Slot};
 use dragoon_ir::hash::{Map, Set};
 use dragoon_ir::ir::{Cmp, Leave, Type};
 use dragoon_ir::{Builder, Function, Guest, Shape};
@@ -311,7 +311,12 @@ impl Inner {
         let (yes, no) = (b.block(), b.block());
         b.branch(stay, yes, no);
         b.switch(yes);
-        b.leave(Leave::Stop(ORIGINALLY));
+        if self.setup.layout.patch {
+            b.at(pc + OWN);
+            b.leave(Leave::Call(ORIGINAL));
+        } else {
+            b.leave(Leave::Stop(ORIGINALLY));
+        }
         b.switch(no);
         b.poll_at(to);
         b.leave_to(Leave::Return, to);
@@ -366,13 +371,23 @@ impl Inner {
         for &(pc, code) in &new.region.entries {
             if let Entry::Vacant(place) = shared.regions.entry((pc, kind)) {
                 place.insert(new.clone());
-                if kind == Kind::Usual {
-                    self.table.set(pc, code);
-                    unsafe { shared.linker.link(pc, Some(code)) };
-                }
+                self.known(&mut shared.linker, pc, kind, Some(code));
             }
         }
         true
+    }
+
+    /// Lets other regions go to this one from now on, or no more.
+    fn known(&self, linker: &mut Linker, pc: u64, kind: Kind, code: Option<usize>) {
+        let to = match kind {
+            Kind::Usual => pc,
+            Kind::Original => pc + OWN,
+            Kind::Careful => return,
+        };
+        if kind == Kind::Usual {
+            self.table.set(pc, code.unwrap_or(0));
+        }
+        unsafe { linker.link(to, code) };
     }
 
     /// The hash of what a region's code is now.
@@ -388,10 +403,7 @@ impl Inner {
                     let Entry::Occupied(place) = shared.regions.entry((pc, kind)) else { continue };
                     if Arc::ptr_eq(place.get(), &gone) {
                         place.remove();
-                        if kind == Kind::Usual {
-                            self.table.set(pc, 0);
-                            unsafe { shared.linker.link(pc, None) };
-                        }
+                        self.known(&mut shared.linker, pc, kind, None);
                     }
                 }
             }

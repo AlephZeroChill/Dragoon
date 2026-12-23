@@ -37,6 +37,8 @@ A hook puts the emulator in place of guest code, such as a function of the conso
   own code, for hooks that only want to watch.
 - **`Call`** calls a function from compiled code, which takes a few nanoseconds. The function says where the guest goes on,
   usually at the return address. It must not run the engine, switch stacks or unwind. It may add hooks and drop regions.
+  If it says `ORIGINAL`, the guest's own code runs there, also without leaving. So a function that only looks at some of the
+  calls costs little for the others.
 
 A hooked pc is always the start of a region, so no region runs past it. After a `Call` there is a poll: a function that
 wants control back only has to set the stop byte.

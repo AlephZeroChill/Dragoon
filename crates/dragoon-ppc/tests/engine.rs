@@ -548,6 +548,37 @@ fn new_code_is_seen() {
     println!("{:?}", engine.stats());
 }
 
+/// A hook that only looks is called every time, without leaving compiled code. The code behind it may change, and it is
+/// gone as soon as it is taken away.
+#[test]
+fn a_hook_that_only_looks() {
+    const ROUNDS: u32 = 1000;
+    let mut w = shared();
+    let [watch, mut s, mut writer] = std::array::from_fn(|_| w.core());
+    let code = Code { core: &raw const *watch, range: LOOP..FUNCTION + 12 };
+    let engine = engine(&code, Shape::BEST, None, 32 << 20, 0);
+    let looked = AtomicU64::new(0);
+    engine.hook(FUNCTION.into(), Some(Hook::Call(original, (&raw const looked).cast_mut().cast())));
+    s.use_links(engine.table());
+    let mut entered = 0;
+    for (n, looks) in [(1, 1), (2, 2), (3, 2)] {
+        writer.store(FUNCTION, 4, (NUMBER | n).into());
+        engine.invalidate(FUNCTION.into(), 4);
+        if n == 3 {
+            engine.hook(FUNCTION.into(), None);
+        }
+        (s.pc, s.lr, s.ctr, s.deadline) = (LOOP.into(), HALT as u32, ROUNDS, 1 << 40);
+        while s.pc != HALT {
+            assert_ne!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Deadline);
+        }
+        assert_eq!((s.gpr[3], s.gpr[4]), (n * ROUNDS, n));
+        assert_eq!(looked.load(Relaxed), u64::from(looks * ROUNDS));
+        let now = engine.stats().entered;
+        assert!(now - entered < 20, "{} times into compiled code", now - entered);
+        entered = now;
+    }
+}
+
 /// A loop loads numbers in one format and then in another. That must not keep the compiler busy forever.
 #[test]
 fn formats_that_keep_changing() {
