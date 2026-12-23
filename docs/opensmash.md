@@ -35,22 +35,42 @@ One of the four was a first start, with no list from an earlier run. It had no s
 **Both play the same fights.** Seven fights with a fixed seed, 26 fighters and seven stages, gave the same log to the last
 line: 49,600 lines with each fighter's position, state, damage and random numbers.
 
-**Dragoon is 13% slower,** which does not show at 60 frames a second on this computer. One fight without that limit, the mean
-of 8 runs of each in turns:
+**Dragoon is 4% slower,** which does not show at 60 frames a second on this computer. One fight without that limit, the mean of
+4 runs of each in turns. Both have the same runtime with the [changes below](#what-made-it-faster), and all 20 runs in this
+section gave the same log:
 
 | | Dragoon | Recompiled | |
 | --- | --- | --- | --- |
-| Frames a second | 219 (212 to 225) | **253** (243 to 259) | 0.87 |
-| Processor time per frame | 14.3 ms (14.0 to 14.6) | **13.1 ms** (12.8 to 13.6) | 1.09 |
-| Of that, the game's own threads | 7.5 ms (7.3 to 7.7) | **6.3 ms** (6.1 to 6.6) | 1.18 |
-| Memory | 4.3 GB | **3.2 GB** | 1.36 |
-| From the start to the fight | 12.8 s (12.1 to 13.4) | **9.4 s** (9.1 to 10.0) | 1.35 |
+| Frames a second | 326 (322 to 334) | 340 (333 to 345) | 0.96 |
+| Processor time per frame | 10.8 ms (10.7 to 10.9) | 10.6 ms (10.4 to 10.9) | 1.01 |
+| Of that, the game's own threads | 5.2 ms (5.2 to 5.3) | **5.1 ms** (5.0 to 5.2) | 1.03 |
+| Memory | 4.5 GB | **3.3 GB** | 1.39 |
+| From the start to the fight | 10.8 s (10.6 to 11.3) | **8.6 s** (8.4 to 8.9) | 1.26 |
 | Building the game | **seconds** | about 20 minutes | |
 
-At normal speed, with 4 runs each, 2 frames of a fight took over 25 ms with Dragoon and 1 recompiled. The longest were 33
-and 35 ms.
+At normal speed, with 4 runs each of the version before, 2 frames of a fight took over 25 ms with Dragoon and 1 recompiled. The
+longest were 33 and 35 ms.
 
 Half of the additional gigabyte is machine code and tables. Where the other half goes has not been looked into.
+
+### What made it faster
+
+The first version had 205 frames a second (195 to 212) in the same set of runs, so this one is **1.6 times as fast**. Most of
+that is not about compiled code:
+
+- **The runtime around it.** The renderer copied all vertices for every draw, the write watch kept the game's memory in pages
+  of 4 KB, and the game's Lua collector took up to a third of a frame when there was no limit. The recompiled game is 1.5 times
+  as fast with these: it had 228 and 226 in two runs without them.
+- **Fewer ways out of compiled code.** From the start to the end of the fight it is entered 5 million times and not 65 million.
+  Small native functions are called from it, and [a hook that gives `ORIGINAL`](engine.md) goes on in it. So Dragoon went from
+  0.87 of the recompiled game's speed to 0.96.
+- **[Host calls and returns](x64.md#guest-calls-are-host-calls)** gained nothing that could be measured.
+
+The game's main thread now spends about 40% of its time in loops that wait for others, mostly for the renderer. So faster
+compiled code will show less in frames a second than in processor time.
+
+The fork can also keep the game's threads and the renderer's on different L3 caches, on processors that have several. That is on
+by default and gives 346 frames a second (343 to 351), and 366 (358 to 371) recompiled. The numbers above are without it.
 
 ## Speed of small programs
 
@@ -80,8 +100,8 @@ behind with short loops that copy and with jump tables. Nobody has looked into t
 
 - **The runtime's registers are the guest state,** in the runtime's own order. Dragoon is only told where each one is.
 - **Memory is the host's own.** Guest addresses are host addresses, so accesses need no checks.
-- **Native functions** are hooks. Compiled code comes out for most of them, and calls ten small ones such as `memcpy`
-  itself. A native function that calls the guest runs the engine again, inside its own call.
+- **Native functions** are hooks. Compiled code comes out for most of them, and calls the small and frequent ones such as
+  `memcpy` itself. A native function that calls the guest runs the engine again, inside its own call.
 - **C++ exceptions go through both worlds.** The guest's unwinder only sees the guest's stack. When it goes to a frame
   further out than a native function, the runtime throws a C++ exception of its own up to the run that has the frame.
 - **All functions are compiled when the program starts,** in the background, first those the last run used.
