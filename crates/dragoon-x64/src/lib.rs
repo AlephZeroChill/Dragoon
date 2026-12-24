@@ -60,6 +60,9 @@ impl Compiler {
         let none = PRegSet::empty();
         // Nothing needs the address of the first memory space if the guest has the emulator's addresses.
         let ram: &[u8] = if matches!(&setup.guest.spaces[..], [s] if s.flat()) { &[exits::RAM] } else { &[] };
+        assert!(setup.layout.counts || setup.layout.stop.is_some(), "nothing could ever end a loop");
+        assert!(setup.layout.limit().is_none_or(|at| at % 8 == 0), "the stop byte has no room before it");
+        let count: &[u8] = if setup.layout.counts { &[] } else { &[exits::COUNT] };
         let env = MachineEnv {
             // The first ones make for shorter code.
             preferred_regs_by_class: [
@@ -68,7 +71,7 @@ impl Compiler {
                 none,
             ],
             non_preferred_regs_by_class: [
-                set(RegClass::Int, &[&[8, 9, 10, 12, 13, 14], ram].concat()),
+                set(RegClass::Int, &[&[8, 9, 10, 12, 13, 14], ram, count].concat()),
                 set(RegClass::Float, &[8, 9, 10, 11, 12, 13, 14]),
                 none,
             ],

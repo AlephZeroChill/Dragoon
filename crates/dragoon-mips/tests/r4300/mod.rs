@@ -3,10 +3,10 @@
 
 #![allow(dead_code)]
 
-use dragoon_ir::Function;
 use dragoon_ir::guest::{Base, ByteMap, Guest};
 use dragoon_ir::ir::{self, Access, Leave, Op, Pc};
 use dragoon_ir::verify::verify;
+use dragoon_ir::{Around, Function};
 use dragoon_mips::{FLOATS, FPR, INTERPRET, Offsets, floats, guest, lift};
 use dragoon_runtime::faults::{self, Guarded};
 use dragoon_runtime::os;
@@ -88,6 +88,7 @@ static LAYOUT: LazyLock<Layout> = LazyLock::new(|| Layout {
     stop: None,
     links: Some(Links::Hashed(LINKS)),
     patch: false,
+    counts: true,
     calls: None,
 });
 
@@ -676,7 +677,7 @@ impl Jit {
                 Some(word)
             };
             let entry = pc;
-            let mut f = lift(&self.guest, &fetch, floats, pc, self.mode.shape);
+            let mut f = lift(&self.guest, &fetch, &Around::NONE, floats, pc, self.mode.shape);
             let guest = &self.guest;
             let valid = |f: &Function| verify(guest, f).unwrap_or_else(|e| panic!("{e}\n{}", f.display(guest)));
             valid(&f);

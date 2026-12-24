@@ -1,8 +1,8 @@
 use crate::{Compute, Options, x64};
 use dragoon_arm64::{FlagsAt, HELPERS, Host, Memory, Offsets, Step};
-use dragoon_engine::{Context, Decoder, Engine};
+use dragoon_engine::{Context, Decoder, Engine, Fetch};
 use dragoon_ir::guest::{Base, ByteMap, Space, Storage};
-use dragoon_ir::{Function, Guest, Shape, Type};
+use dragoon_ir::{Around, Function, Guest, Shape, Type};
 use dragoon_runtime::Exit;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU8, Ordering::Release};
@@ -15,6 +15,7 @@ struct Decode {
     at: Offsets,
     marks: Option<ByteMap>,
     passes: Option<Passes>,
+    data: Option<Fetch>,
     user: *mut c_void,
 }
 
@@ -48,12 +49,18 @@ impl Decoder for Decode {
         &self,
         guest: &Guest,
         fetch: &dyn Fn(u64) -> Option<u32>,
+        around: &Around,
         _: Option<&Context>,
         pc: u64,
         shape: Shape,
     ) -> Function {
         let passes = self.passes.is_some_and(|passes| unsafe { passes(self.user, pc) });
-        dragoon_arm64::lift(guest, fetch, pc, shape, if passes { FlagsAt::Calls } else { FlagsAt::Functions })
+        let flags = if passes { FlagsAt::Calls } else { FlagsAt::Functions };
+        let data = |address| {
+            let mut word = 0;
+            unsafe { self.data?(self.user, address, &mut word) }.then_some(word)
+        };
+        dragoon_arm64::lift(guest, fetch, around, &data, pc, shape, flags)
     }
 }
 
@@ -166,10 +173,11 @@ pub unsafe extern "C" fn dragoon_arm64_new(
     marks: *const Marks,
     code: u64,
     passes: Option<Passes>,
+    data: Option<Fetch>,
 ) -> *mut Engine {
     let (options, at, marks) = unsafe { (&*options, Offsets::from(&*registers), marks.as_ref()) };
     let helpers: [Compute; 3] = [helper::<0>, helper::<1>, helper::<2>];
-    let decode = Decode { at, marks: marks.map(Into::into), passes, user: options.user };
+    let decode = Decode { at, marks: marks.map(Into::into), passes, data, user: options.user };
     x64(Box::new(decode), options, code, helpers.into())
 }
 

@@ -7,11 +7,17 @@ use crate::{CRC, EXCLUSIVE, FLAGS, INTERPRET, MEMORY, NOTHING, STATUS, THREAD, T
 use dragoon_ir::guest::Reg;
 use dragoon_ir::hash::Map;
 use dragoon_ir::ir::*;
-use dragoon_ir::{Builder, Function, Guest, Next, Outline, Place, Shape};
+use dragoon_ir::{Around, Builder, Function, Guest, Next, Outline, Place, Shape};
 use std::cell::RefCell;
 
 /// How far to look for an instruction that needs the flags or sets them.
 const AHEAD: u32 = 32;
+/// How many instructions before the jump of a `switch` may be part of it.
+const BEFORE: u64 = 64;
+/// How many bytes from its jump a case may be.
+const FAR: u64 = 1 << 18;
+/// The most cases of a `switch` to look at.
+const MOST: u64 = 1024;
 
 /// Where the flags in the guest state are right.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -26,29 +32,44 @@ pub enum FlagsAt {
     Ends,
 }
 
-/// Decodes the code at `pc`. `fetch` gives the instruction at an address, or nothing if it must not be compiled.
+/// Decodes the code at `pc`. `fetch` gives the instruction at an address, or nothing if it must not be compiled. `around` is
+/// for [`Outline::new`].
+///
+/// `data` gives four bytes of memory, or nothing if there is none. It finds the cases of a `switch`, which are then compiled
+/// with it. That only saves time: what the code does never depends on it.
 ///
 /// `flags` says where the flags in the guest state are right.
-pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, pc: u64, shape: Shape, flags: FlagsAt) -> Function {
+pub fn lift(
+    g: &Guest,
+    fetch: &dyn Fn(u64) -> Option<u32>,
+    around: &Around,
+    data: &dyn Fn(u64) -> Option<u32>,
+    pc: u64,
+    shape: Shape,
+    flags: FlagsAt,
+) -> Function {
     let decoded = RefCell::new(Map::default());
     let insn = |pc: u64| *decoded.borrow_mut().entry(pc).or_insert_with(|| fetch(pc).map(|w| decode(w, pc)));
     let next = |pc: u64| {
         let after = Some(pc.wrapping_add(4));
-        let insn = insn(pc)?;
-        Some(match insn {
+        let here = insn(pc)?;
+        Some(match here {
             Insn::Unknown => Next { back: after, ..Next::default() },
             Insn::Jump { to, link: false } | Insn::If { test: Test::Flags(14..), to } => {
                 Next { jumps: [None, Some(to)], ..Next::default() }
             }
             Insn::Jump { to, link: true } => Next { call: Some(to), back: after, ..Next::default() },
             Insn::If { to, .. } => Next { jumps: [after, Some(to)], ..Next::default() },
+            Insn::JumpTo { n, link: false, returns: false } => {
+                Next { cases: cases(&insn, data, pc, n), ..Next::default() }
+            }
             Insn::JumpTo { link, returns, .. } => {
                 Next { returns, back: after.filter(|_| link), relinks: link, ..Next::default() }
             }
-            _ => Next { plain: after, relinks: writes_link(insn), ..Next::default() },
+            _ => Next { plain: after, relinks: writes_link(here), ..Next::default() },
         })
     };
-    let out = Outline::new(shape, pc, &next);
+    let out = Outline::new(shape, pc, &next, around);
     let ahead = Ahead { insn: &insn, known: RefCell::default(), right: flags };
 
     let mut b = Builder::new(g, pc);
@@ -122,6 +143,64 @@ fn writes_link(insn: Insn) -> bool {
         Insn::Simd(Simd::Lanes { at, .. } | Simd::Lane { at, .. } | Simd::Repeat { at, .. }) => moves(at),
         Insn::Simd(_) => false,
     }
+}
+
+/// Where the jump at `pc` to the address in register `n` goes, if that is a `switch`. Compilers make a table of the distances
+/// from the table to the cases:
+///
+/// `cmp w8, last; b.hi default; adrp x9, table; add x9, x9, table; ldrsw x8, [x9, x8, lsl #2]; add x8, x8, x9; br x8`
+///
+/// Other instructions may be in between. This looks at all of them in order, whatever jumps there, so it may be wrong. But it
+/// only decides what is compiled together.
+fn cases(insn: &dyn Fn(u64) -> Option<Insn>, data: &dyn Fn(u64) -> Option<u32>, pc: u64, n: R) -> Vec<u64> {
+    let mut before = (1..=BEFORE).map_while(|i| insn(pc.wrapping_sub(4 * i)));
+    let (mut sum, mut base, mut page, mut table, mut last) = (None, None, None, None, None);
+    while table.is_none() || last.is_none() {
+        let Some(insn) = before.next() else { return vec![] };
+        match insn {
+            Insn::Add { wide: true, sub: false, flags: false, d, n: a, b: Operand::Reg(b) }
+                if sum.is_none() && d == n =>
+            {
+                sum = Some([(a, b), (b, a)]);
+            }
+            Insn::Memory(Memory {
+                load: true,
+                bytes: 4,
+                signed: true,
+                t,
+                second: None,
+                at: Address::Index(from, by),
+                ..
+            }) if base.is_none() && by.shift == 2 && sum.is_some_and(|s| s.contains(&(t, from))) => {
+                base = Some(from);
+            }
+            Insn::Add { wide: true, sub: false, flags: false, d, n, b: Operand::Imm(low) }
+                if table.is_none() && page.is_none() && base == Some(d) =>
+            {
+                page = Some((n, low));
+            }
+            Insn::Set { d, value }
+                if table.is_none() && (page.map(|p| p.0) == Some(d) || page.is_none() && base == Some(d)) =>
+            {
+                table = Some(value.wrapping_add(page.map_or(0, |p| p.1)));
+            }
+            Insn::Add { sub: true, flags: true, d: ZR, b: Operand::Imm(most), .. }
+                if base.is_some() && last.is_none() =>
+            {
+                last = Some(most);
+            }
+            _ => {}
+        }
+    }
+    let (Some(table), Some(last)) = (table, last) else { return vec![] };
+    let case = |i: u64| Some(table.wrapping_add(data(table.wrapping_add(4 * i))? as i32 as u64));
+    let mut cases: Vec<u64> = (0..=last.min(MOST)).map_while(case).collect();
+    if cases.iter().any(|&to| to % 4 != 0 || to.abs_diff(pc) > FAR) {
+        return vec![];
+    }
+    cases.sort_unstable();
+    cases.dedup();
+    cases
 }
 
 /// Finds out where the flags matter.

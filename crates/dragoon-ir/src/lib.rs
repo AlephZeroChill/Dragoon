@@ -30,4 +30,4 @@ pub mod verify;
 pub use builder::Builder;
 pub use guest::Guest;
 pub use ir::{Function, Type, Value};
-pub use shape::{Live, Next, Outline, Place, Shape};
+pub use shape::{Around, Live, Next, Outline, Place, Shape};

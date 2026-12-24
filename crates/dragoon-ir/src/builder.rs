@@ -121,6 +121,11 @@ impl<'g> Builder<'g> {
         self.f.code = pcs;
     }
 
+    /// Sets [`Function::onward`].
+    pub fn onward(&mut self, pcs: Vec<u64>) {
+        self.f.onward = pcs;
+    }
+
     /// Whether the current block knows every register that is dirty by now. Otherwise some may be from the blocks before it,
     /// and only [`Self::sync`] can clean those.
     pub fn complete(&self) -> bool {

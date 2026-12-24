@@ -29,10 +29,11 @@ macro_rules! layout {
 fn the_header_matches() {
     let (rust, c) = layout! {
         dragoon_layout = Offsets { cycles deadline pc next stop table memory calls }
-        dragoon_options = Options { layout user fetch memory threads margin begin }
+        dragoon_options = Options { layout user fetch memory threads margin uncounted begin }
         dragoon_event = Happened { kind reason }
         dragoon_stats = Stats {
             regions instructions code tables wasted changed context flushes nanoseconds longest entered waiting
+            late late_nanoseconds
         }
         dragoon_ppc_registers = Registers { gpr fpr cr lr ctr ca gqr reserve reserved }
         dragoon_arm64_registers = Arm64Registers { x sp v flags fpcr fpsr tpidr tpidrro exclusive value }
@@ -92,6 +93,8 @@ struct State {
     table: *mut u64,
     memory: *mut u8,
     calls: u64,
+    /// Compiled code's own.
+    _limit: [u8; 7],
     stop: u8,
 }
 
@@ -210,7 +213,7 @@ impl Drop for Memory {
     }
 }
 
-/// Addresses go round, with a margin and without one.
+/// Addresses go round, with a margin and without one. In one of the cases nobody counts the cycles.
 #[test]
 fn addresses_go_round() {
     // Loads and stores of r5 or f5 with an offset from r4, and how many bytes they have.
@@ -230,8 +233,16 @@ fn addresses_go_round() {
     for margin in [false, true] {
         let space = Memory::new();
         let memory = space.0.cast::<u8>();
-        let options =
-            Options { layout: LAYOUT, user: space.0, fetch, memory: 32 << 20, threads: 0, margin, begin: None };
+        let options = Options {
+            layout: LAYOUT,
+            user: space.0,
+            fetch,
+            memory: 32 << 20,
+            threads: 0,
+            margin,
+            uncounted: margin,
+            begin: None,
+        };
         let mut s = unsafe { std::mem::zeroed::<State>() };
         (s.next, s.deadline, s.reserve, s.memory) = (u64::MAX, 1 << 40, 1, memory);
         let made = unsafe { dragoon_ppc_new(&options, &REGISTERS, &[estimate; 2]) };
@@ -274,6 +285,7 @@ fn addresses_go_round() {
                 }
             }
         }
+        assert_eq!((s.cycles > 0, s.deadline), (!margin, 1 << 40));
         unsafe { dragoon_free(made) };
     }
 }
@@ -299,7 +311,16 @@ fn a_program_runs() {
         BEGAN.fetch_add(1, Relaxed);
     }
     let begin = Some(begin as dragoon_engine::Begin);
-    let options = Options { layout: LAYOUT, user: memory, fetch, memory: 32 << 20, threads: 1, margin: false, begin };
+    let options = Options {
+        layout: LAYOUT,
+        user: memory,
+        fetch,
+        memory: 32 << 20,
+        threads: 1,
+        margin: false,
+        uncounted: false,
+        begin,
+    };
     let mut s = unsafe { std::mem::zeroed::<State>() };
     (s.pc, s.next, s.deadline, s.reserve, s.memory) = (0x1000, u64::MAX, 1000, 1, memory.cast());
     s.fpr[2][0] = 4.0;
@@ -310,7 +331,7 @@ fn a_program_runs() {
         s.table = dragoon_table(e);
         dragoon_hook_call(e, 0x3000, double, 77 as *mut c_void);
         dragoon_hook_stop(e, 0x4000, 9);
-        dragoon_precompile(e, [0x1000].as_ptr(), 1, Some(&[0; 8]));
+        dragoon_precompile(e, [0x1000, 0x3000].as_ptr(), 2, Some(&[0; 8]));
         dragoon_wait(e);
         assert_eq!((regions(e), BEGAN.load(Relaxed)), (vec![0x1000], 1));
         assert_eq!(dragoon_run(e, p), Happened { kind: 3, reason: 9 });
@@ -333,9 +354,8 @@ fn a_program_runs() {
         assert_eq!(dragoon_run(e, p).kind, 2);
 
         // Each region's own code, also inside of it, but nothing around.
-        let all = regions(e);
-        assert!(all.len() > 1);
-        for &pc in &all {
+        dragoon_wait(e);
+        for pc in [0x1000, 0x4000] {
             let code = *s.table.add(pc as usize / 4) as *const c_void;
             assert_eq!([0, 1].map(|n| dragoon_whose(e, code.byte_add(n))), [pc; 2]);
         }
@@ -349,9 +369,11 @@ fn a_program_runs() {
         s.pc = 0x1000;
         assert_eq!(dragoon_run(e, p).kind, 2);
         assert_eq!((s.pc, s.gpr[3]), (0x1014, 13));
+        dragoon_wait(e);
         let stats = dragoon_get_stats(e);
         assert_eq!((stats.flushes, stats.changed, stats.waiting), (1, 2, 0));
-        assert!(stats.regions > 5 && stats.entered > 5 && stats.nanoseconds > 0);
+        // Five runs got to code. They enter it once each if the engine's thread is always ahead.
+        assert!(stats.regions > 5 && stats.entered >= 5 && stats.nanoseconds > 0);
         dragoon_free(made);
     }
     (0..16).for_each(|x| assert_eq!(dragoon_ppc_field(dragoon_ppc_from_field(x)), x));
@@ -376,7 +398,16 @@ fn computed_jumps(layout: Offsets) {
             unsafe { space.0.byte_add(at + i * 4).cast::<u32>().write_unaligned(w.to_be()) };
         }
     };
-    let options = Options { layout, user: space.0, fetch, memory: 32 << 20, threads: 0, margin: false, begin: None };
+    let options = Options {
+        layout,
+        user: space.0,
+        fetch,
+        memory: 32 << 20,
+        threads: 0,
+        margin: false,
+        uncounted: false,
+        begin: None,
+    };
     let mut s = unsafe { std::mem::zeroed::<State>() };
     (s.next, s.deadline, s.reserve, s.memory) = (u64::MAX, 100_000, 1, space.0.cast());
     let made = unsafe { &mut *dragoon_ppc_new(&options, &REGISTERS, &[estimate; 2]) };
@@ -422,6 +453,8 @@ struct Arm {
     next: u64,
     table: *mut u64,
     calls: u64,
+    /// Compiled code's own.
+    _limit: [u8; 7],
     stop: u8,
 }
 
@@ -491,6 +524,7 @@ fn an_arm_program_runs() {
         memory: 32 << 20,
         threads: 1,
         margin: false,
+        uncounted: false,
         begin: None,
     };
     let mut s = unsafe { std::mem::zeroed::<Arm>() };
@@ -534,7 +568,7 @@ fn an_arm_program_runs() {
     put(END - 8, &[0x9100_0400, 0xd61f_0120]);
     s.pc = WINDOW + 0x1000;
     unsafe {
-        let made = dragoon_arm64_new(&options, &ARM_REGISTERS, &marks, WINDOW, Some(second_page));
+        let made = dragoon_arm64_new(&options, &ARM_REGISTERS, &marks, WINDOW, Some(second_page), None);
         let e = &*made;
         s.table = dragoon_table(e);
         let interpret = || {
@@ -594,5 +628,106 @@ fn an_arm_program_runs() {
             assert_eq!((s.pc, s.x[1]), (WINDOW + 0x200c, adds), "{x}");
         }
         dragoon_free(made);
+    }
+}
+
+/// Calls to other modules and the cases of a `switch` need nothing at run time that was not compiled ahead, whichever way calls
+/// and computed jumps are made.
+#[test]
+fn arm_modules_and_switches() {
+    const PLACE: u64 = 0x10_0000_0000;
+    let _memory = {
+        let space = Reserved::at((WINDOW + PLACE) as usize, PART as usize).expect("something is there");
+        space.allow(0..PART as usize, Rights::Write);
+        space
+    };
+    unsafe extern "C" fn fetch(_: *mut c_void, at: u64, word: *mut u32) -> bool {
+        let there = at.wrapping_sub(WINDOW + PLACE) < 0x8000;
+        if there {
+            unsafe { *word = (at as *const u32).read() };
+        }
+        there
+    }
+    unsafe extern "C" fn table(user: *mut c_void, at: u64, word: *mut u32) -> bool {
+        assert!(!user.is_null() && (0x9040..0x904c).contains(&(at - WINDOW - PLACE)));
+        unsafe { *word = (at as *const u32).read() };
+        true
+    }
+    let put = |at: u64, words: &[u32]| unsafe {
+        ((WINDOW + PLACE + at) as *mut u32).copy_from_nonoverlapping(words.as_ptr(), words.len());
+    };
+    let code = [
+        // mov x0,#0; and x8,x1,#7; cmp w8,#2; b.hi 102c; adrp x9,9000; add x9,x9,#0x40; ldrsw x8,[x9,x8,lsl #2]; add x8,x8,x9; br x8
+        0xd280_0000,
+        0x9240_0828,
+        0x7100_091f,
+        0x5400_0108,
+        0x9000_0049,
+        0x9101_0129,
+        0xb8a8_7928,
+        0x8b09_0108,
+        0xd61f_0100,
+        // 1024: add x0,x0,#1; b 1038
+        0x9100_0400,
+        0x1400_0004,
+        // 102c: add x0,x0,#16; b 1038
+        0x9100_4000,
+        0x1400_0002,
+        // (nothing)
+        0,
+        // 1038: bl 1100; subs x1,x1,#1; b.ne 1004; svc #7
+        0x9400_0032,
+        0xf100_0421,
+        0x54ff_fe21,
+        0xd400_00e1,
+    ];
+    put(0x1000, &code);
+    // adrp x16,9000; ldr x17,[x16,#8]; add x16,x16,#8; br x17
+    put(0x1100, &[0x9000_0050, 0xf940_0611, 0x9100_2210, 0xd61f_0220]);
+    // add x2,x2,#1; ret
+    put(0x2100, &[0x9100_0442, 0xd65f_03c0]);
+    let far = |to: u32| to.wrapping_sub(0x9040);
+    put(0x9040, &[far(0x1024), far(0x4000), far(0x5200)]);
+    // One case is longer than a region, and another one behind it: add x0,x0,#0; b 1038; and add x0,x0,#256; b 1038
+    let b = |from: u32| 0x1400_0000 | (0x1038u32.wrapping_sub(from) >> 2) & 0x3ff_ffff;
+    put(0x4000, &[[0x9100_0000; 1100].as_slice(), &[b(0x5130)]].concat());
+    put(0x5200, &[0x9104_0000, b(0x5204)]);
+    unsafe { ((WINDOW + PLACE + 0x9008) as *mut u64).write(WINDOW + PLACE + 0x2100) };
+
+    let mut user = 0u8;
+    let known = Some(table as dragoon_engine::Fetch);
+    for (uncounted, data) in [(false, known), (true, known), (true, None)] {
+        let options = Options {
+            layout: ARM_LAYOUT,
+            user: (&raw mut user).cast(),
+            fetch,
+            memory: 32 << 20,
+            threads: 1,
+            margin: false,
+            uncounted,
+            begin: None,
+        };
+        let mut s = unsafe { std::mem::zeroed::<Arm>() };
+        (s.next, s.deadline, s.exclusive) = (u64::MAX, if uncounted { 0 } else { 1 << 40 }, u64::MAX);
+        (s.pc, s.x[1]) = (WINDOW + PLACE + 0x1000, 20);
+        unsafe {
+            let made = dragoon_arm64_new(&options, &ARM_REGISTERS, std::ptr::null(), WINDOW + PLACE, None, data);
+            let e = &*made;
+            s.table = dragoon_table(e);
+            let ahead = [0x1000, 0x2100].map(|at| WINDOW + PLACE + at);
+            dragoon_precompile(e, ahead.as_ptr(), 2, None);
+            dragoon_wait(e);
+            assert_eq!(dragoon_run(e, (&raw mut s).cast()), Happened { kind: 2, reason: 0 });
+            assert_eq!((s.pc, s.x[0], s.x[2]), (WINDOW + PLACE + 0x1044, 2 + 3 * 256 + 12 * 16, 20));
+            let stats = dragoon_get_stats(e);
+            // Without the table, the guest gets to the cases before anybody knows them.
+            let ready = data.is_some();
+            assert_eq!((stats.late == 0, stats.late_nanoseconds == 0), (ready, ready), "{uncounted}");
+            assert!(!ready || regions(e) == ahead);
+            // One for every instruction, unless nobody counts.
+            let cycles = 1 + 12 * (3 + 2) + 2 * (8 + 2) + 3 * (8 + 1101) + 3 * (8 + 2) + 20 * (1 + 4 + 2 + 2);
+            assert_eq!(s.cycles, if uncounted { 0 } else { cycles });
+            dragoon_free(made);
+        }
     }
 }

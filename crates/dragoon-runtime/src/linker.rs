@@ -1,5 +1,5 @@
 use crate::Region;
-use std::collections::HashMap;
+use dragoon_ir::hash::Parts;
 
 /// A jump at the end of a region, for a pc that is always the same. It goes to an exit until it is changed to go straight
 /// to the region for that pc.
@@ -20,7 +20,7 @@ pub struct Jump {
 /// Only one thread at a time may do so, but others may run the regions meanwhile. They may still go to the old target a
 /// moment later, so its memory must stay until all of them have left.
 #[derive(Default, Debug)]
-pub struct Linker(HashMap<u64, Place>);
+pub struct Linker(Parts<u64, Place>);
 
 /// Everything about one pc.
 #[derive(Default, Debug)]
@@ -38,7 +38,7 @@ impl Linker {
     /// The [`Memory`](crate::Memory) with the region must exist as long as this is used, or until [`Self::forget`].
     pub unsafe fn add(&mut self, region: &Region) {
         for &jump in &region.jumps {
-            let place = self.0.entry(jump.pc).or_default();
+            let place = self.0.at_mut(jump.pc).entry(jump.pc).or_default();
             place.jumps.push(jump);
             if let Some(to) = place.code {
                 unsafe { (jump.set)(jump.at, to) };
@@ -53,7 +53,7 @@ impl Linker {
     /// # Safety
     /// The region must be valid at `pc`, and be in the same memory as all others.
     pub unsafe fn link(&mut self, pc: u64, code: Option<usize>) {
-        let place = self.0.entry(pc).or_default();
+        let place = self.0.at_mut(pc).entry(pc).or_default();
         place.code = code;
         for jump in &place.jumps {
             unsafe { (jump.set)(jump.at, place.code.unwrap_or(jump.exit)) };
@@ -63,7 +63,7 @@ impl Linker {
     /// Leaves the jumps of `region` alone from now on, so that its memory can be used for something else.
     pub fn forget(&mut self, region: &Region) {
         for jump in &region.jumps {
-            if let Some(place) = self.0.get_mut(&jump.pc) {
+            if let Some(place) = self.0.at_mut(jump.pc).get_mut(&jump.pc) {
                 place.jumps.retain(|j| j.at != jump.at);
             }
         }

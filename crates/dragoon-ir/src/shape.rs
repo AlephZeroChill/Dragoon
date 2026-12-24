@@ -60,7 +60,7 @@ pub struct Place {
 }
 
 /// What an instruction leads to.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Next {
     /// The instruction after it, if it is one that only goes there.
     pub plain: Option<u64>,
@@ -78,6 +78,24 @@ pub struct Next {
     pub relinks: bool,
     /// The pc of its delay slot, if it has one.
     pub slot: Option<u64>,
+    /// Where it probably goes if it jumps to a computed address, such as the cases of a `switch`. The region leaves for them,
+    /// but they are entries of it. This may be incomplete or wrong.
+    pub cases: Vec<u64>,
+}
+
+/// What there is around a region.
+pub struct Around<'a> {
+    /// Whether another region starts at a pc. This one leaves there, or most code would be compiled several times. That does
+    /// not count for functions in their callers: whether a function is called must not depend on what was compiled first.
+    pub taken: &'a dyn Fn(u64) -> bool,
+    /// More pcs that need a region. As long as there is room, they become entries of this one. Regions of their own would
+    /// have most of the same code, if they are in the same function.
+    pub wanted: &'a [u64],
+}
+
+impl Around<'_> {
+    /// Nothing.
+    pub const NONE: Around<'static> = Around { taken: &|_| false, wanted: &[] };
 }
 
 /// A function where it is called.
@@ -118,11 +136,14 @@ pub struct Outline {
     single: Set<Place>,
     /// The innermost loops: the copy, and the pcs of the first and last instruction.
     loops: Vec<(u32, u64, u64)>,
+    /// What [`Next::cases`] gave and has no place in the region.
+    rest: Vec<u64>,
 }
 
 impl Outline {
     /// The region that starts at `pc`. `next` tells what an instruction leads to, or nothing if it must not be compiled.
-    pub fn new(shape: Shape, pc: u64, next: &dyn Fn(u64) -> Option<Next>) -> Self {
+    pub fn new(shape: Shape, pc: u64, next: &dyn Fn(u64) -> Option<Next>, around: &Around) -> Self {
+        let taken = around.taken;
         let entry = Place { copy: 0, pc };
         let mut o = Self {
             shape,
@@ -134,6 +155,7 @@ impl Outline {
             copies: Map::default(),
             single: Set::default(),
             loops: vec![],
+            rest: vec![],
         };
         let several = shape.entries && shape.follow && shape.live != Live::Everywhere;
         let (mut heads, mut ways, mut plain) = (BTreeSet::new(), vec![], vec![]);
@@ -141,9 +163,17 @@ impl Outline {
         // The nearest code behind the entry comes first. So a piece of a large function has both sides of its branches. If it
         // had one side of many, each other side would become a region with mostly the same code.
         let mut todo = BinaryHeap::from([Reverse((0, entry))]);
+        let from_entry = |o: &Self, at: Place| Reverse((o.site(at).wrapping_sub(entry.pc), at));
+        // There is nothing to enter for code that must not be compiled.
+        let free = |pc: u64| several && !taken(pc) && next(pc).is_some();
+        for &pc in around.wanted.iter().filter(|&&pc| free(pc)) {
+            if o.add_entry(pc) {
+                heads.insert(Place { pc, ..entry });
+                todo.push(from_entry(&o, Place { pc, ..entry }));
+            }
+        }
         while let Some(Reverse((_, at))) = todo.pop() {
-            let from_entry = |o: &Self, at: Place| Reverse((o.site(at).wrapping_sub(entry.pc), at));
-            if o.inside.len() >= shape.size || o.inside.contains(&at) {
+            if o.inside.len() >= shape.size || o.inside.contains(&at) || at.copy == 0 && at != entry && taken(at.pc) {
                 continue;
             }
             o.inside.insert(at);
@@ -184,12 +214,18 @@ impl Outline {
                 while let Some(call) = back.copy.checked_sub(1) {
                     back = o.calls[call as usize].back;
                 }
-                // There is nothing to enter for code that must not be compiled.
-                if next(back.pc).is_some() {
+                if free(back.pc) {
                     o.add_entry(back.pc);
                     heads.insert(back);
                     todo.push(from_entry(&o, back));
                 }
+            }
+            for pc in n.cases.into_iter().filter(|_| at.copy == 0) {
+                if free(pc) && o.add_entry(pc) {
+                    heads.insert(there(pc));
+                    todo.push(from_entry(&o, there(pc)));
+                }
+                o.rest.push(pc);
             }
             // Without following, one that goes to the region's own entry leaves as well. A hook there wants to see that.
             for to in to.into_iter().filter(|_| shape.follow) {
@@ -219,18 +255,24 @@ impl Outline {
             // The region must not claim a place whose code it does not have. It would go there from there, forever.
             let mut more: Vec<u64> = shared.filter(|&pc| next(pc).is_some()).collect();
             more.sort_unstable();
-            more.into_iter().for_each(|pc| o.add_entry(pc));
+            more.into_iter().for_each(|pc| _ = o.add_entry(pc));
         }
         o.entries.retain(|&pc| pc == entry.pc || heads.contains(&Place { pc, ..entry }));
+        let entries: Set<u64> = o.entries.iter().copied().collect();
+        o.rest.retain(|pc| !entries.contains(pc));
         o.order(entry, heads, &ways);
         o.shared(entry, &ways);
         o
     }
 
-    fn add_entry(&mut self, pc: u64) {
-        if self.entries.len() < ENTRIES && !self.entries.contains(&pc) {
+    /// Whether the region can be entered at `pc` now.
+    fn add_entry(&mut self, pc: u64) -> bool {
+        let there = self.entries.contains(&pc);
+        if !there && self.entries.len() < ENTRIES {
             self.entries.push(pc);
+            return true;
         }
+        there
     }
 
     /// Where in the region's own code this is: for a function in its caller, the call.
@@ -345,6 +387,7 @@ impl Outline {
     /// goes there, the code there belongs to the region's first block, which then has none here.
     pub fn blocks(&self, b: &mut Builder) -> Map<Place, Block> {
         b.code(self.inside.iter().filter(|at| at.copy == 0).map(|at| at.pc).collect());
+        b.onward(self.rest.clone());
         let (first, several) = (self.starts[0], self.entries.len() > 1);
         // The first block of all cannot be a target.
         let own = |at: &&Place| **at != first || self.again || several;
@@ -460,7 +503,7 @@ fn large_functions_are_not_compiled_again_and_again() {
                 }
                 (at == pc || !known.contains(&at)).then_some(n)
             };
-            let o = Outline::new(Shape::BEST, pc, &next);
+            let o = Outline::new(Shape::BEST, pc, &next, &Around::NONE);
             compiled += o.inside.len() as u64;
             assert!(o.inside.len() <= Shape::BEST.size);
             for at in o.instructions().filter_map(|at| next(at.pc)) {
@@ -487,9 +530,55 @@ fn a_function_in_its_caller_is_whole() {
         _ if pc % 400 == 396 => Next { jumps: [Some(pc + 4), Some(pc + 8)], ..Next::default() },
         _ => Next { plain: Some(pc + 4), ..Next::default() },
     };
-    let o = Outline::new(Shape::BEST, 4000, &|pc| Some(code(pc)));
+    let o = Outline::new(Shape::BEST, 4000, &|pc| Some(code(pc)), &Around::NONE);
     assert_eq!(o.inside.len(), 1024);
     for copy in 1..=9 {
         assert!((0..4).all(|i| o.contains(Place { copy, pc: i * 4 })), "call {copy}");
     }
+}
+
+/// The cases of a `switch` are entries of its region, and so is whatever else is wanted. Those that have a region or no room
+/// are left for others.
+#[test]
+fn cases_and_wanted_code_become_entries() {
+    // 0: a jump to one of 300 cases, of three instructions each. All of them go on at the same place. Nobody jumps to 8000.
+    let case = |i: u64| 400 + i * 12;
+    let end = case(300);
+    let code = |pc: u64| match pc {
+        0 => Next { cases: (0..300).map(case).collect(), ..Next::default() },
+        400.. if pc < end && (pc - 400) % 12 == 8 => Next { jumps: [Some(end), None], ..Next::default() },
+        _ if pc == end || pc == 8000 => Next { returns: true, ..Next::default() },
+        _ => Next { plain: Some(pc + 4), ..Next::default() },
+    };
+    let none = |_| false;
+    let outline = |shape: Shape, taken: &dyn Fn(u64) -> bool, wanted: &[u64]| {
+        let there = |pc: u64| (pc == 0 || pc == 8000 || (400..=end).contains(&pc)).then(|| code(pc));
+        let o = Outline::new(shape, 0, &there, &Around { taken, wanted });
+        assert!(o.inside.len() <= shape.size && o.entries.len() <= ENTRIES);
+        assert!(o.entries.iter().all(|&pc| o.contains(Place { copy: 0, pc })));
+        o
+    };
+    let sorted = |mut pcs: Vec<u64>| {
+        pcs.sort_unstable();
+        pcs
+    };
+
+    let o = outline(Shape::BEST, &none, &[]);
+    assert_eq!(o.entries.len(), ENTRIES);
+    // Each case is either an entry or left over.
+    let all: Vec<u64> = o.entries.iter().chain(&o.rest).copied().filter(|&pc| pc != 0).collect();
+    assert_eq!(sorted(all), (0..300).map(case).collect::<Vec<_>>());
+
+    // Nearly everything has a region already, and stays out. The engine sees to it that such cases are not compiled again.
+    let o = outline(Shape::BEST, &|pc| pc != case(290) && pc != 8000, &[8000, 12_000, case(1)]);
+    assert_eq!(sorted(o.entries), [0, case(290), 8000]);
+    assert_eq!((o.inside.len(), o.rest.len()), (3, 299));
+
+    // Those without room are nobody's entries.
+    let small = Shape { size: 8, ..Shape::BEST };
+    let o = outline(small, &none, &[8000]);
+    assert_eq!((o.entries.len(), o.rest.len()), (4, 297));
+    // Only the region's own entry, if it must not have others.
+    let o = outline(Shape { entries: false, ..Shape::BEST }, &none, &[8000]);
+    assert_eq!((o.entries, o.inside.len(), o.rest.len()), (vec![0], 1, 300));
 }

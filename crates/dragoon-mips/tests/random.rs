@@ -5,7 +5,7 @@
 mod r4300;
 
 use dragoon_cranelift::Tuning;
-use dragoon_ir::{Live, Shape};
+use dragoon_ir::{Around, Live, Shape};
 use dragoon_runtime::NO_NEXT;
 use dragoon_testing::{How, Linking, Mode, Rng};
 use r4300::*;
@@ -448,7 +448,7 @@ fn entries() {
     let guest = dragoon_mips::guest(OFFSETS, 1 << 40);
     let fetch = |pc: u64| code.get((pc.wrapping_sub(KSEG0 + CODE) / 4) as usize).copied();
     let found = |entries| {
-        let f = dragoon_mips::lift(&guest, &fetch, true, KSEG0 + CODE, Shape { entries, ..Shape::BEST });
+        let f = dragoon_mips::lift(&guest, &fetch, &Around::NONE, true, KSEG0 + CODE, Shape { entries, ..Shape::BEST });
         assert_eq!(f.entries()[0], KSEG0 + CODE);
         let mut all: Vec<u64> = f.entries().iter().map(|pc| pc - KSEG0).collect();
         all.sort_unstable();

@@ -4,7 +4,7 @@ use crate::asm::*;
 use crate::exits::{COUNT, Cold, DEEP, EXTENDED, FTEMP, Kind, Nan, NanOp, Place, RAM, STATE, STATE_BIAS, Stubs, TEMP};
 use crate::exits::{calls, frame, probe};
 use crate::lower::{
-    Code, Cond, M, Plan, Range, Stored, Target, Test, bias, fails, host_order, needs, plan, range, simm,
+    Code, Cond, M, Plan, RETURN, Range, Stored, Target, Test, bias, fails, host_order, needs, plan, range, simm,
 };
 use dragoon_ir::guest::{Base, ByteMap, NanRule, Reg};
 use dragoon_ir::ir::{Access, Ask, Bin, Function, Leave, Op, Pc, Snap, Type, Value};
@@ -78,6 +78,10 @@ struct Emit<'a> {
     /// Whether the instruction before, in the same block, counted cycles: the flags then compare the counter with the
     /// deadline.
     ticked: bool,
+    /// For each entry that a guest call may come back to without a jump: the pc and the block. Empty if entries need code.
+    back: Vec<(u64, usize)>,
+    /// Set by a call that comes back to such a block, which must be next.
+    falls: Option<usize>,
 }
 
 const UNKNOWN: usize = usize::MAX;
@@ -100,6 +104,8 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
         blocks: vec![UNKNOWN; c.blocks.len()],
         unbias,
         ticked: false,
+        back: vec![],
+        falls: None,
     };
     // Blocks that only connect two others, and turned out to have no moves, are left out.
     let mut target: Vec<usize> = (0..c.blocks.len()).collect();
@@ -112,6 +118,12 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
         }
     }
     let kept: Vec<usize> = (0..c.blocks.len()).filter(|&b| target[b] == b).collect();
+    let pcs = f.entries();
+    // An entry has no code but for the stack.
+    let bare = matches!(c.insts[range(c.blocks[0].insts)], [M::Enter]);
+    if bare && s.layout.limit().is_some() {
+        e.back = pcs.iter().zip(c.succs(0)).map(|(&pc, to)| (pc, target[to.index()])).collect();
+    }
     let mut block = |b: usize, entry: usize, after: Option<usize>| {
         e.blocks[b] = e.out.asm.here();
         e.ticked = false;
@@ -145,13 +157,15 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
                 },
             }
         }
+        if let Some(to) = e.falls.take().filter(|&to| Some(to) != after) {
+            e.jump(None, to);
+        }
         e.blocks[b]
     };
     // The first block does the same for every entry, up to where it goes.
-    let pcs = f.entries();
     let first = |i: usize| if i + 1 == pcs.len() { kept.get(1).copied() } else { None };
     // It often does nothing but that. Then the guest can go straight there.
-    let straight = matches!(c.insts[range(c.blocks[0].insts)], [M::Enter]) && extra == 0;
+    let straight = bare && extra == 0;
     let mut entries: Vec<_> = match straight {
         true => vec![],
         false => pcs.iter().enumerate().map(|(i, &pc)| (pc, block(0, i, first(i)))).collect(),
@@ -476,6 +490,9 @@ impl Emit<'_> {
         let calls = calls(self.s).is_some();
         // The engine uses a call that returns nowhere as a jump.
         let back = if let Leave::Call(to) = how { Some(to).filter(|&to| calls && to != NO_NEXT) } else { None };
+        if let (Some(limit), None, false) = (self.s.layout.limit(), snap.next, stop) {
+            return self.quick(kind, back, state(limit), s, regs);
+        }
         if let (Leave::Return, true, Pc::Value(_), None) = (how, calls, snap.pc, snap.next) {
             self.write(s, regs, TEMP, None);
             self.tick(snap.cycles);
@@ -533,6 +550,113 @@ impl Emit<'_> {
         } else {
             self.asm().jmp_rm(to);
         }
+    }
+
+    /// The end of a region with a [`Layout::limit`](dragoon_runtime::Layout::limit). Its exit is only for when everything is
+    /// in the state.
+    fn quick(&mut self, kind: Kind, back: Option<u64>, limit: Mem, s: Snap, regs: &[Allocation]) {
+        let pc = self.f.snap(s).0.pc;
+        let extra = self.out.extra;
+        let give_back = |a: &mut Asm| {
+            if extra > 0 {
+                a.alu_imm(Alu::Add, true, Rm::R(RSP), extra);
+            }
+        };
+        let returns = matches!(kind, Kind::Return);
+        // `noted` gets the pc to come back to. Unless this is a call, or that takes a longer constant, nobody needs it.
+        let (to, noted) = match pc {
+            Pc::Const(to) => (Err(to), RAX),
+            Pc::Value(_) => (Ok(int(regs[0])), TEMP),
+        };
+        self.write(s, regs, noted, back);
+        give_back(self.asm());
+        if let (Ok(to), true) = (to, returns) {
+            debug_assert_eq!(to, RETURN);
+            let a = &mut self.out.asm;
+            a.alu_rm(Alu::Cmp, true, to, Rm::M(Mem { base: RSP, index: None, disp: 8 }));
+            self.out.shared.push((a.jcc(Cc::NE), |s| s.search));
+            return a.ret();
+        }
+        // Whether there is room for a call, and nobody wants the thread to stop.
+        self.asm().alu_rm(Alu::Cmp, true, RSP, Rm::M(limit));
+        self.cold(Some(Cc::B));
+        let exit = self.out.cold.len();
+        let pc = match to {
+            Ok(to) => Place::int(to),
+            Err(to) => self.fixed(to),
+        };
+        self.out.cold.push(Cold { kind, map: 0, n: 0, pc, next: Place::NONE, cycles: 0, done: true, resume: 0 });
+        match to {
+            Err(to) => {
+                if back.is_some() {
+                    self.asm().push(noted);
+                }
+                let at = if back.is_some() { self.asm().call_later() } else { self.asm().jmp_later() };
+                self.exits.push((at, exit as u32));
+                self.out.jumps.push((to, at, exit));
+            }
+            Ok(to) => {
+                let found = self.look_up(to, exit as u32);
+                let a = &mut self.out.asm;
+                if back.is_some() {
+                    a.push(noted);
+                    a.call_rm(Rm::R(found));
+                } else {
+                    a.jmp_rm(Rm::R(found));
+                }
+            }
+        }
+        if let Some(back) = back {
+            // Whoever returns has the pc in this register, too. The stub finds it there if there is no region.
+            self.asm().pop(RETURN);
+            match self.back.iter().find(|x| x.0 == back) {
+                Some(&(_, block)) => {
+                    if extra > 0 {
+                        self.asm().alu_imm(Alu::Sub, true, Rm::R(RSP), extra);
+                    }
+                    self.falls = Some(block);
+                }
+                None => {
+                    let at = self.asm().jmp_later();
+                    self.out.landings.push((back, at));
+                }
+            }
+        }
+    }
+
+    /// Finds the code for the pc in a register, which stays as it is, or goes to an exit. Changes any other register but
+    /// the temporary.
+    fn look_up(&mut self, pc: u8, exit: u32) -> u8 {
+        let found = if pc == RAX { RCX } else { RAX };
+        let mut none = |a: &mut Asm, cc| self.exits.push((a.jcc(cc), exit));
+        let a = &mut self.out.asm;
+        match self.s.layout.links.expect("there are no calls without links") {
+            Links::Direct(links) => {
+                a.imm(found, links.start.wrapping_neg());
+                a.alu(Alu::Add, true, found, pc);
+                // A misaligned pc becomes a very large number.
+                a.rorx(true, found, Rm::R(found), links.shift);
+                a.alu_imm(Alu::Cmp, true, Rm::R(found), links.count as i32);
+                none(a, Cc::AE);
+                a.shift_imm(Shift::Shl, true, found, 3);
+                a.alu_rm(Alu::Add, true, found, Rm::M(state(links.table)));
+                a.load(true, found, Mem { base: found, index: None, disp: 0 });
+            }
+            Links::Hashed(links) => {
+                a.rorx(true, found, Rm::R(pc), links.shift);
+                a.alu_imm(Alu::And, false, Rm::R(found), (1 << links.bits) - 1);
+                // An entry has 16 bytes.
+                a.shift_imm(Shift::Shl, true, found, 4);
+                a.alu_rm(Alu::Add, true, found, Rm::M(state(links.table)));
+                a.alu_rm(Alu::Cmp, true, pc, Rm::M(Mem { base: found, index: None, disp: 0 }));
+                none(a, Cc::NE);
+                a.load(true, found, Mem { base: found, index: None, disp: 8 });
+                return found;
+            }
+        }
+        a.test(true, found, found);
+        none(a, Cc::E);
+        found
     }
 
     /// Before a guest call: notes the pc in this register as the one to come back to.
@@ -648,11 +772,18 @@ impl Emit<'_> {
 
     /// Goes to the exit made next if this many more cycles are past the deadline, or another thread asks for it.
     fn late(&mut self, cycles: u32) {
-        // Often the counter was the last to change, and the flags are there.
-        if !self.ticked || cycles != 0 {
-            self.asm().alu_imm(Alu::Cmp, true, Rm::R(COUNT), -i32::try_from(cycles).unwrap());
+        if let Some(limit) = self.s.layout.limit() {
+            // It leaves as well if the stack is too low for another call. That does no harm.
+            self.asm().alu_rm(Alu::Cmp, true, RSP, Rm::M(state(limit)));
+            return self.cold(Some(Cc::B));
         }
-        self.cold(Some(Cc::G));
+        if self.s.layout.counts {
+            // Often the counter was the last to change, and the flags are there.
+            if !self.ticked || cycles != 0 {
+                self.asm().alu_imm(Alu::Cmp, true, Rm::R(COUNT), -i32::try_from(cycles).unwrap());
+            }
+            self.cold(Some(Cc::G));
+        }
         if let Some(stop) = self.s.layout.stop {
             self.asm().cmp_byte(state(stop), 0);
             self.cold(Some(Cc::NE));
@@ -661,6 +792,7 @@ impl Emit<'_> {
 
     fn tick(&mut self, n: u32) {
         if n != 0 {
+            assert!(self.s.layout.counts, "the region still counts cycles");
             self.asm().alu_imm(Alu::Add, true, Rm::R(COUNT), n.try_into().unwrap());
         }
     }
@@ -1364,18 +1496,22 @@ impl Emit<'_> {
         let next = snap.next.map_or(Some(NO_NEXT), |next| known(self, next, layout.next));
         let (cycles, deadline) = (state(layout.cycles), state(layout.deadline));
         let a = &mut self.out.asm;
-        a.mov(true, RAX, COUNT);
-        a.alu_rm(Alu::Add, true, RAX, Rm::M(deadline));
-        a.store(8, cycles, RAX);
+        if layout.counts {
+            a.mov(true, RAX, COUNT);
+            a.alu_rm(Alu::Add, true, RAX, Rm::M(deadline));
+            a.store(8, cycles, RAX);
+        }
         a.lea(true, RDI, state(0));
         // Any number that takes all eight bytes.
         a.imm(RSI, u64::MAX / 3);
         self.out.calls.push((Exit { why: Why::Call, pc, next, cycles: snap.cycles }, a.here() - 8));
         self.helper(helper);
         let a = &mut self.out.asm;
-        // The helper may have moved either.
-        a.load(true, COUNT, cycles);
-        a.alu_rm(Alu::Sub, true, COUNT, Rm::M(deadline));
+        if layout.counts {
+            // The helper may have moved either.
+            a.load(true, COUNT, cycles);
+            a.alu_rm(Alu::Sub, true, COUNT, Rm::M(deadline));
+        }
     }
 
     /// Calls a helper. Its six arguments are where Linux has them.

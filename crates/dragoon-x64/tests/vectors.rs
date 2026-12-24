@@ -73,6 +73,7 @@ fn layout(flat: bool) -> Layout {
         stop: None,
         links: None,
         patch: false,
+        counts: true,
         calls: None,
     }
 }

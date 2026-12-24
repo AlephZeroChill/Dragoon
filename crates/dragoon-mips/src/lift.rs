@@ -2,7 +2,7 @@ use crate::{FCR31, FLOATS, FPR, HI, INTERPRET, LO, RDRAM};
 use dragoon_ir::guest::Reg;
 use dragoon_ir::hash::Map;
 use dragoon_ir::ir::*;
-use dragoon_ir::{Builder, Function, Guest, Next, Outline, Place, Shape};
+use dragoon_ir::{Around, Builder, Function, Guest, Next, Outline, Place, Shape};
 use std::cell::RefCell;
 
 /// An instruction word's fields.
@@ -137,8 +137,16 @@ enum Flow {
 }
 
 /// Decodes the code at `pc`. `fetch` gives the instruction at an address, or nothing if it must not be compiled. `floats`
-/// says whether [`FLOATS`] holds. If not, the emulator runs the floating-point instructions.
-pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, floats: bool, pc: u64, shape: Shape) -> Function {
+/// says whether [`FLOATS`] holds. If not, the emulator runs the floating-point instructions. `around` is for
+/// [`Outline::new`].
+pub fn lift(
+    g: &Guest,
+    fetch: &dyn Fn(u64) -> Option<u32>,
+    around: &Around,
+    floats: bool,
+    pc: u64,
+    shape: Shape,
+) -> Function {
     let words = RefCell::new(Map::default());
     let word = |pc| {
         *words.borrow_mut().entry(pc).or_insert_with(|| {
@@ -174,7 +182,7 @@ pub fn lift(g: &Guest, fetch: &dyn Fn(u64) -> Option<u32>, floats: bool, pc: u64
             }
         })
     };
-    let out = Outline::new(shape, pc, &next);
+    let out = Outline::new(shape, pc, &next, around);
 
     let mut b = Builder::new(g, pc);
     let floats = |at: u64| word(at).is_some_and(Word::floats);

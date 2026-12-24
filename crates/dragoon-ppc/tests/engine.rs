@@ -6,7 +6,8 @@
 mod espresso;
 
 use dragoon_engine::*;
-use dragoon_ir::{Function, Guest, Live, Shape};
+use dragoon_ir::{Around, Function, Guest, Live, Shape};
+use dragoon_runtime::Layout;
 use dragoon_testing::Rng;
 use dragoon_x64::{Compiler, Tuning};
 use espresso::programs::*;
@@ -35,11 +36,12 @@ impl Decoder for Decode {
         &self,
         guest: &Guest,
         fetch: &dyn Fn(u64) -> Option<u32>,
+        around: &Around,
         context: Option<&Context>,
         pc: u64,
         shape: Shape,
     ) -> Function {
-        dragoon_ppc::lift(guest, &|pc| fetch(pc.into()), context.copied(), pc as u32, shape)
+        dragoon_ppc::lift(guest, &|pc| fetch(pc.into()), around, context.copied(), pc as u32, shape)
     }
 }
 
@@ -59,7 +61,17 @@ unsafe extern "C" fn fetch(code: *mut c_void, pc: u64, word: *mut u32) -> bool {
 }
 
 fn engine(code: &Code, shape: Shape, polls: Option<f64>, memory: usize, threads: usize) -> Engine {
-    engine_with(Box::new(Decode), code, shape, polls, memory, threads, true)
+    engine_with(Box::new(Decode), code, shape, polls, memory, threads, layout(true))
+}
+
+fn layout(calls: bool) -> Layout {
+    let calls = calls.then_some(std::mem::offset_of!(State, calls) as i32);
+    Layout { patch: true, calls, ..PLAN.layout() }
+}
+
+/// For tests whose programs end without a deadline. Calls work in another way if nobody counts cycles.
+fn counting(counts: bool) -> Layout {
+    Layout { counts, ..layout(true) }
 }
 
 fn engine_with(
@@ -69,10 +81,8 @@ fn engine_with(
     polls: Option<f64>,
     memory: usize,
     threads: usize,
-    calls: bool,
+    layout: Layout,
 ) -> Engine {
-    let calls = calls.then_some(std::mem::offset_of!(State, calls) as i32);
-    let layout = dragoon_runtime::Layout { patch: true, calls, ..PLAN.layout() };
     let config = Config {
         layout,
         handlers: handlers(),
@@ -181,7 +191,7 @@ fn programs(seeds: std::ops::Range<u64>) {
             want.copy(&start);
             got.copy(&start);
             let code = Code { core: &raw const *got, range: START..end };
-            let engine = engine_with(Box::new(Decode), &code, shape, polls, 8 << 20, 1, seed % 4 > 0);
+            let engine = engine_with(Box::new(Decode), &code, shape, polls, 8 << 20, 1, layout(seed % 4 > 0));
             got.use_links(engine.table());
             let mut hooks = HashMap::new();
             let count = AtomicU64::new(0);
@@ -248,6 +258,155 @@ fn random() {
     programs(1000..1100);
 }
 
+unsafe extern "C" fn ask(_: *mut c_void, state: *mut u8, _: u64) -> u64 {
+    unsafe { &*state.cast::<State>() }.stop.store(1, Relaxed);
+    ORIGINAL
+}
+
+/// Ends the program after so many rounds.
+unsafe extern "C" fn round(left: *mut c_void, _: *mut u8, _: u64) -> u64 {
+    if unsafe { &*left.cast::<AtomicU64>() }.fetch_sub(1, Relaxed) == 1 { HALT } else { ORIGINAL }
+}
+
+/// Without cycles, programs still do the same until they end, and still stop when they are asked to. The counter and the
+/// deadline stay as they are, whatever is in them.
+#[test]
+fn nobody_counts() {
+    let [mut first, mut left, mut right] = std::array::from_fn(|_| Window::new(PLAN));
+    let (mut start, mut want, mut got) = (first.core(), left.core(), right.core());
+    let (mut ended, mut stopped, mut long) = (0, 0, 0);
+    for seed in 5000..5400 {
+        let mut rng = Rng(seed);
+        let end = begin(&mut rng, &mut first, &mut start);
+        left.copy(&mut first);
+        right.copy(&mut first);
+        want.copy(&start);
+        got.copy(&start);
+        let rounds = 1 + u64::from(rng.below32(20));
+        let mut more = rounds;
+        (want.deadline, want.cycles) = (5000, 0);
+        while more != 0 && want.pc != HALT && !want.step() {
+            more -= u64::from(want.pc == START.into());
+        }
+        if more != 0 {
+            // It may never come here so often.
+            continue;
+        }
+        want.pc = HALT;
+        ended += 1;
+        long += u32::from(want.cycles > 300);
+        let code = Code { core: &raw const *got, range: START..end };
+        let layout = Layout { counts: false, ..layout(rng.below32(4) > 0) };
+        let engine = engine_with(Box::new(Decode), &code, Shape::BEST, None, 8 << 20, 1, layout);
+        got.use_links(engine.table());
+        for _ in 0..rng.below32(3) {
+            let pc = START + rng.below32((end - START) / 4) * 4;
+            engine.hook(pc.into(), Some(Hook::Call(ask, std::ptr::null_mut())));
+        }
+        // It comes there once more, at the beginning.
+        let again = AtomicU64::new(rounds + 1);
+        engine.hook(START.into(), Some(Hook::Call(round, again.as_ptr().cast())));
+        const CYCLES: u64 = 1 << 50;
+        (got.deadline, got.cycles) = (0, CYCLES);
+        let mut steps = 0;
+        while got.pc != HALT {
+            let asked = rng.below32(3) == 0;
+            if asked {
+                got.stop.store(1, Relaxed);
+            }
+            let event = unsafe { engine.run((&raw mut *got).cast()) };
+            assert!(!asked || event == Event::Stopped || got.stop.load(Relaxed) == 1, "seed {seed}: nobody saw it");
+            match event {
+                Event::Stopped => stopped += 1,
+                Event::Interpret if got.pc == HALT => {}
+                Event::Interpret => {
+                    got.step();
+                    forget(&engine, &mut got);
+                    steps += 1;
+                }
+                event => panic!("seed {seed}: {event:?}"),
+            }
+        }
+        assert_eq!((got.cycles, got.deadline), (CYCLES + steps, 0), "seed {seed}");
+        (got.cycles, got.deadline) = (want.cycles, want.deadline);
+        got.compare(&want, &format_args!("seed {seed}"));
+        right.compare(&mut left, &format_args!("seed {seed}"));
+    }
+    println!("{ended} programs ended, {long} of them after many rounds; {stopped} stops");
+    assert!(ended > 100 && long > 10 && stopped > 100);
+}
+
+/// Whatever way a program goes on, it stops if another thread wants that. It has nothing else that would stop it.
+#[test]
+fn another_thread_stops_it() {
+    const ON: u32 = LOOP + 0x100;
+    let ctr = |r: u32| 31 << 26 | r << 21 | 9 << 16 | 467 << 1;
+    let to = |from: u32, to: u32, link: u32| 18 << 26 | to.wrapping_sub(from) & 0x3ff_fffc | link;
+    // Computed jumps, returns that nobody called for, calls that never return, jumps between two regions, and one within a
+    // region. r4 is the other place, and lr the first.
+    let programs: [([u32; 2], [u32; 2]); 5] = [
+        ([ctr(4), 0x4e80_0420], [ctr(5), 0x4e80_0420]),
+        ([BLR, 0], [BLR, 0]),
+        ([to(LOOP, ON, 1), 0], [to(ON, LOOP, 1), 0]),
+        ([to(LOOP, ON, 0), 0], [to(ON, LOOP, 0), 0]),
+        ([to(LOOP, LOOP, 0), 0], [0, 0]),
+    ];
+    let mut w = Window::new(PLAN);
+    let [watch, mut s, mut writer] = std::array::from_fn(|_| w.core());
+    let code = Code { core: &raw const *watch, range: LOOP..ON + 8 };
+    for (i, (first, second)) in programs.into_iter().enumerate() {
+        for (at, x) in [(LOOP, first), (ON, second)] {
+            (0..2).for_each(|i| writer.store(at + 4 * i, 4, x[i as usize].into()));
+        }
+        for calls in [true, false] {
+            for follow in [true, false] {
+                let layout = Layout { counts: false, ..layout(calls) };
+                let shape = Shape { follow, ..Shape::BEST };
+                let engine = engine_with(Box::new(Decode), &code, shape, None, 8 << 20, 0, layout);
+                s.use_links(engine.table());
+                (s.pc, s.lr, s.gpr[4], s.gpr[5]) = (LOOP.into(), LOOP, ON, LOOP);
+                for _ in 0..3 {
+                    let stop = unsafe { AtomicU8::from_ptr(s.stop.as_ptr()) };
+                    let event = std::thread::scope(|scope| {
+                        scope.spawn(move || {
+                            std::thread::sleep(Duration::from_millis(2));
+                            stop.store(1, SeqCst);
+                        });
+                        unsafe { engine.run((&raw mut *s).cast()) }
+                    });
+                    assert_eq!((event, s.stop.load(Relaxed)), (Event::Stopped, 0), "program {i}, {calls}, {follow}");
+                }
+                assert!(engine.stats().entered < 300_000);
+            }
+        }
+    }
+}
+
+/// A function that calls itself a million times takes no more of the host's stack than any other.
+#[test]
+fn calls_may_be_deep() {
+    const DEEP: u32 = 1_000_000;
+    let mut w = Window::new(PLAN);
+    let [watch, mut s] = std::array::from_fn(|_| w.core());
+    let link = |r: u32| 31 << 26 | r << 21 | 8 << 16 | 467 << 1;
+    // addi r3,r3,1; bdz +8; bl to the first; mtlr r6; blr
+    let end = write(&mut w, [14 << 26 | 3 << 21 | 3 << 16 | 1, 0x4240_0008, 0x4bff_fff9, link(6), BLR]);
+    let code = Code { core: &raw const *watch, range: LOOP..end };
+    for counts in [true, false] {
+        for inline in [0, 32] {
+            let shape = Shape { inline, ..Shape::BEST };
+            let engine = engine_with(Box::new(Decode), &code, shape, None, 8 << 20, 0, counting(counts));
+            s.use_links(engine.table());
+            (s.pc, s.lr, s.gpr[3], s.gpr[6]) = (LOOP.into(), 0, 0, HALT as u32);
+            (s.ctr, s.cycles, s.deadline) = (DEEP, 0, 1 << 40);
+            while s.pc != HALT {
+                assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Interpret);
+            }
+            assert_eq!(s.gpr[3], DEEP);
+        }
+    }
+}
+
 /// A program for several cores: `r3` counts calls of a function, `r5` rounds of the loop, both up to `ctr`.
 const LOOP: u32 = 0x1000;
 const FUNCTION: u32 = 0x2000;
@@ -297,12 +456,22 @@ unsafe extern "C" fn count(engine: *mut c_void, state: *mut u8, pc: u64) -> u64 
 /// On a busy computer the other thread may hardly get a turn, so they go on until it has done enough.
 #[test]
 fn several_cores() {
+    several(counting(true));
+}
+
+#[test]
+fn several_cores_that_do_not_count() {
+    several(counting(false));
+}
+
+fn several(layout: Layout) {
+    let counts = layout.counts;
     const ROUNDS: u32 = 10_000_000;
     const PASSES: u32 = 20;
     let mut w = shared();
     let watch = w.core();
     let code = Code { core: &raw const *watch, range: LOOP..FUNCTION + 12 };
-    let engine = engine(&code, Shape::BEST, None, 32 << 20, 2);
+    let engine = engine_with(Box::new(Decode), &code, Shape::BEST, None, 32 << 20, 2, layout);
     let mut cores: Vec<_> = (0..4).map(|_| w.core()).collect();
     let (left, calls) = (AtomicU32::new(4), AtomicU64::new(0));
     let enough = || {
@@ -327,7 +496,8 @@ fn several_cores() {
                     // One of them only leaves compiled code when it is asked to.
                     s.deadline = s.cycles + [500, 1000, 1500, 1 << 40][i];
                     match unsafe { engine.run((&raw mut **s).cast()) } {
-                        Event::Deadline | Event::Stopped => {}
+                        Event::Deadline => assert!(counts),
+                        Event::Stopped => {}
                         Event::Interpret => assert_eq!(s.pc, HALT),
                         Event::Hook(7) => {
                             assert_eq!(s.pc, FUNCTION.into());
@@ -382,6 +552,7 @@ impl Decoder for Interrupted {
         &self,
         guest: &Guest,
         fetch: &dyn Fn(u64) -> Option<u32>,
+        around: &Around,
         context: Option<&Context>,
         pc: u64,
         shape: Shape,
@@ -392,7 +563,7 @@ impl Decoder for Interrupted {
             count.set(count.get() + 1);
             fetch(pc)
         };
-        let f = Decode.lift(guest, &counted, context, pc, shape);
+        let f = Decode.lift(guest, &counted, around, context, pc, shape);
         if count.get() > 16 {
             unsafe { &*self.engine.load(Relaxed) }.flush();
         }
@@ -413,7 +584,7 @@ fn dropped_before_it_is_ready() {
     let code = Code { core: &raw const *watch, range: LOOP..LOOP + LONG * 4 + 4 };
     let place = Arc::new(AtomicPtr::default());
     let decoder = Interrupted { engine: place.clone(), regions: AtomicU32::new(0) };
-    let engine = engine_with(Box::new(decoder), &code, Shape::BEST, None, 32 << 20, 0, true);
+    let engine = engine_with(Box::new(decoder), &code, Shape::BEST, None, 32 << 20, 0, layout(true));
     place.store((&raw const engine).cast_mut(), Relaxed);
     s.use_links(engine.table());
     (s.pc, s.lr, s.deadline) = (LOOP.into(), HALT as u32, 1 << 40);
@@ -422,6 +593,121 @@ fn dropped_before_it_is_ready() {
     }
     assert_eq!(s.gpr[3], LONG);
     assert!(engine.stats().flushes > 2);
+}
+
+/// Writes this code to where the loop would be, and gives what comes after it.
+fn write(w: &mut Window, words: impl IntoIterator<Item = u32>) -> u32 {
+    let mut at = LOOP;
+    for x in words {
+        w.bytes()[at as usize..][..4].copy_from_slice(&x.to_be_bytes());
+        at += 4;
+    }
+    at
+}
+
+/// Many regions, one after the other: a loop that ends at once and polls, additions, a call, and a return. Behind that are the
+/// called function and code that hardly any path goes to, as compilers like it. Gives the number of additions.
+fn long(w: &mut Window) -> (std::ops::Range<u32>, u32) {
+    const BODY: u32 = 5000;
+    const FUNCTION: u32 = LOOP + 4 * (1 + BODY + 4);
+    const ASIDE: u32 = FUNCTION + 4 * 41;
+    let add = 14 << 26 | 3 << 21 | 3 << 16 | 1;
+    let at = |i: u32| LOOP + 4 * (1 + i);
+    let to = |from: u32, to: u32| to.wrapping_sub(from) & 0x3ff_fffc;
+    // Every eighth instruction is a branch that is not taken: bne.
+    let body = (0..BODY).map(|i| if i % 8 == 7 { 0x4082_0000 | to(at(i), ASIDE + i / 8 * 8) & 0xffff } else { add });
+    // mflr r7; bl; mtlr r7; blr
+    let call = [31 << 26 | 7 << 21 | 8 << 16 | 339 << 1, 18 << 26 | to(at(BODY + 1), FUNCTION) | 1];
+    let end = [31 << 26 | 7 << 21 | 8 << 16 | 467 << 1, BLR];
+    let aside = (0..BODY / 8).flat_map(|i| [add, 18 << 26 | to(ASIDE + i * 8 + 4, at(i * 8 + 8))]);
+    let function = [add; 40].into_iter().chain([BLR]);
+    // bdnz to itself
+    let all = [16 << 26 | 16 << 21].into_iter().chain(body).chain(call).chain(end).chain(function).chain(aside);
+    let end = write(w, all);
+    (LOOP..end, BODY / 8 * 7 + 40)
+}
+
+/// The rest of a function is compiled while the guest runs its beginning, or before that. So it never waits for more than
+/// that. A list of what was compiled only has what somebody asked for.
+#[test]
+fn the_rest_is_compiled_ahead() {
+    let mut w = Window::new(PLAN);
+    let (range, adds) = long(&mut w);
+    let [watch, mut s] = std::array::from_fn(|_| w.core());
+    let code = Code { core: &raw const *watch, range };
+    for by_the_emulator in [true, false] {
+        let engine = engine(&code, Shape::BEST, None, 32 << 20, 2);
+        s.use_links(engine.table());
+        (s.pc, s.lr, s.cycles, s.deadline) = (LOOP.into(), HALT as u32, 0, 100);
+        (s.gpr[3], s.ctr) = (0, 1000);
+        if by_the_emulator {
+            engine.precompile([LOOP.into()].into_iter(), [0; 8]);
+        } else {
+            // It stays in the first loop.
+            assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Deadline);
+        }
+        engine.wait();
+        let ready = engine.stats();
+        // What is aside does not get a region for each piece.
+        assert!((5..25).contains(&ready.regions) && ready.waiting == 0, "{ready:?}");
+        assert_eq!((ready.late, ready.late_time.is_zero()), (u64::from(!by_the_emulator), by_the_emulator));
+        s.deadline = 1 << 40;
+        while s.pc != HALT {
+            assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Interpret);
+        }
+        let done = engine.stats();
+        assert_eq!((s.gpr[3], done.regions, done.late), (adds, ready.regions, ready.late));
+        assert_eq!(engine.regions(), [LOOP.into()]);
+    }
+}
+
+/// With a new hook the code around it is compiled again before the guest gets there, and so is what goes on behind a hook that
+/// gives [`ORIGINAL`].
+#[test]
+fn hooks_do_not_make_the_guest_wait() {
+    let mut w = Window::new(PLAN);
+    let (range, adds) = long(&mut w);
+    let [watch, mut s] = std::array::from_fn(|_| w.core());
+    let code = Code { core: &raw const *watch, range };
+    let engine = engine(&code, Shape::BEST, None, 32 << 20, 1);
+    let looked = AtomicU64::new(0);
+    s.use_links(engine.table());
+    engine.precompile([LOOP.into()].into_iter(), [0; 8]);
+    engine.wait();
+    let at = |n: u32| u64::from(LOOP + 4 * n);
+    for n in [100, 101, 3001] {
+        engine.hook(at(n), Some(Hook::Call(original, (&raw const looked).cast_mut().cast())));
+        engine.wait();
+    }
+    (s.pc, s.lr, s.ctr, s.deadline) = (LOOP.into(), HALT as u32, 1, 1 << 40);
+    while s.pc != HALT {
+        assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Interpret);
+    }
+    assert_eq!((s.gpr[3], looked.into_inner(), engine.stats().late), (adds, 3, 0));
+}
+
+/// What might be needed does not take the place of what is: if half of the memory is in use, nobody compiles it.
+#[test]
+fn the_rest_does_not_fill_the_memory() {
+    let mut w = Window::new(PLAN);
+    // Additions with carry and overflow need plenty of code.
+    let add = |i: u32| 31 << 26 | (i & 7) << 21 | (i >> 3 & 7) << 16 | 3 << 11 | 235 << 1 | 1;
+    let end = write(&mut w, (0..12_000).map(add).chain([BLR]));
+    let watch = w.core();
+    let code = Code { core: &raw const *watch, range: LOOP..end };
+    let engine = engine(&code, Shape::BEST, None, 8 << 20, 1);
+    let mut pass = || {
+        let before = engine.stats().regions;
+        engine.precompile([LOOP.into()].into_iter(), [0; 8]);
+        engine.wait();
+        engine.invalidate(LOOP.into(), (end - LOOP).into());
+        engine.stats().regions - before
+    };
+    let all = pass();
+    let passes = std::iter::repeat_with(&mut pass).take_while(|&n| n > 1).inspect(|&n| assert_eq!(n, all)).count();
+    println!("{all} regions, {passes} times");
+    assert!(all > 4 && passes > 10 && (0..50).all(|_| pass() == 1));
+    assert_eq!(engine.stats().flushes, 0);
 }
 
 /// Lets a core out of a hook when someone says so.
@@ -443,10 +729,14 @@ unsafe extern "C" fn wait(gate: *mut c_void, state: *mut u8, _: u64) -> u64 {
 /// While a flush waits for one core, no other gets into the code that is about to go.
 #[test]
 fn a_flush_keeps_others_out() {
+    [true, false].into_iter().for_each(|counts| keep_out(counting(counts)));
+}
+
+fn keep_out(layout: Layout) {
     let mut w = shared();
     let [watch, mut first, mut second] = std::array::from_fn(|_| w.core());
     let code = Code { core: &raw const *watch, range: LOOP..FUNCTION + 12 };
-    let engine = engine(&code, Shape::BEST, None, 32 << 20, 0);
+    let engine = engine_with(Box::new(Decode), &code, Shape::BEST, None, 32 << 20, 0, layout);
     let gate = Gate::default();
     engine.hook(FUNCTION.into(), Some(Hook::Call(wait, (&raw const gate).cast_mut().cast())));
     let run = |s: &mut State| {
@@ -497,10 +787,14 @@ unsafe extern "C" fn number(n: *mut c_void, state: *mut u8, _: u64) -> u64 {
 /// compiled code, all of them have to see the new one.
 #[test]
 fn new_code_is_seen() {
+    [true, false].into_iter().for_each(|counts| see_new_code(counting(counts)));
+}
+
+fn see_new_code(layout: Layout) {
     let mut w = shared();
     let watch = w.core();
     let code = Code { core: &raw const *watch, range: LOOP..FUNCTION + 12 };
-    let engine = engine(&code, Shape::BEST, None, 32 << 20, 1);
+    let engine = engine_with(Box::new(Decode), &code, Shape::BEST, None, 32 << 20, 1, layout);
     let (seen, stop, runs) = (AtomicU32::new(0), AtomicBool::new(false), AtomicU64::new(0));
     // Odd while there is wrong code and no hook yet. A core may run it then.
     let wrong = AtomicU32::new(0);
@@ -555,11 +849,15 @@ fn new_code_is_seen() {
 /// gone as soon as it is taken away.
 #[test]
 fn a_hook_that_only_looks() {
+    [true, false].into_iter().for_each(|counts| only_look(counting(counts)));
+}
+
+fn only_look(layout: Layout) {
     const ROUNDS: u32 = 1000;
     let mut w = shared();
     let [watch, mut s, mut writer] = std::array::from_fn(|_| w.core());
     let code = Code { core: &raw const *watch, range: LOOP..FUNCTION + 12 };
-    let engine = engine(&code, Shape::BEST, None, 32 << 20, 0);
+    let engine = engine_with(Box::new(Decode), &code, Shape::BEST, None, 32 << 20, 0, layout);
     let looked = AtomicU64::new(0);
     engine.hook(FUNCTION.into(), Some(Hook::Call(original, (&raw const looked).cast_mut().cast())));
     s.use_links(engine.table());
@@ -615,19 +913,36 @@ unsafe extern "C" fn change(x: *mut c_void, state: *mut u8, _: u64) -> u64 {
 /// A function changes the code that called it, and comes back to the new one.
 #[test]
 fn the_caller_changes_during_a_call() {
+    for counts in [true, false] {
+        change_the_caller(counting(counts), FUNCTION);
+        change_the_caller(counting(counts), FUNCTION + 0x100);
+    }
+}
+
+/// The hook is in place of the function or of another that this one calls.
+fn change_the_caller(layout: Layout, hook: u32) {
     const ROUNDS: u32 = 100;
     let mut w = shared();
     let [watch, mut s, mut writer] = std::array::from_fn(|_| w.core());
-    let code = Code { core: &raw const *watch, range: LOOP..FUNCTION + 12 };
-    let engine = engine(&code, Shape::BEST, None, 32 << 20, 0);
-    let mut x = (&raw const engine, &raw mut *writer, 0u32);
-    engine.hook(FUNCTION.into(), Some(Hook::Call(change, (&raw mut x).cast())));
-    s.use_links(engine.table());
-    (s.pc, s.lr, s.ctr, s.deadline) = (LOOP.into(), HALT as u32, ROUNDS, 1 << 40);
-    while s.pc != HALT {
-        assert_ne!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Deadline);
+    let code = Code { core: &raw const *watch, range: LOOP..FUNCTION + 0x104 };
+    if hook != FUNCTION {
+        // mflr r7; bl to the hook; mtlr r7; blr
+        let words = [0x7ce8_02a6, 18 << 26 | (hook - FUNCTION - 4) | 1, 0x7ce8_03a6, BLR];
+        (0..4).for_each(|i| writer.store(FUNCTION + 4 * i, 4, words[i as usize].into()));
     }
-    assert_eq!((x.2, s.gpr[5]), (ROUNDS, ROUNDS * (ROUNDS + 1) / 2));
+    let shape = Shape { inline: 0, ..Shape::BEST };
+    let engine = engine_with(Box::new(Decode), &code, shape, None, 32 << 20, 0, layout);
+    let mut x = (&raw const engine, &raw mut *writer, 0u32);
+    engine.hook(hook.into(), Some(Hook::Call(change, (&raw mut x).cast())));
+    s.use_links(engine.table());
+    // The function on its own comes first. So its region is there, and even the first call from the loop goes straight to it.
+    for start in [FUNCTION, LOOP] {
+        (s.pc, s.lr, s.ctr, s.deadline) = (start.into(), HALT as u32, ROUNDS, 1 << 40);
+        while s.pc != HALT {
+            assert_ne!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Deadline);
+        }
+    }
+    assert_eq!((x.2, s.gpr[5]), (ROUNDS + 1, (2..=ROUNDS + 1).sum()));
 }
 
 /// A loop loads numbers in one format and then in another. That must not keep the compiler busy forever.

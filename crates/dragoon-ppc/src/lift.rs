@@ -5,16 +5,18 @@ use crate::{CA, CR, CTR, FLOATS, GQR, INTERPRET, LR, MEMORY, NONE, PS0, RESERVE,
 use dragoon_ir::guest::{HelperId, Reg};
 use dragoon_ir::hash::Map;
 use dragoon_ir::ir::*;
-use dragoon_ir::{Builder, Function, Guest, Next, Outline, Place, Shape};
+use dragoon_ir::{Around, Builder, Function, Guest, Next, Outline, Place, Shape};
 use std::cell::RefCell;
 
-/// Decodes the code at `pc`. `fetch` gives the instruction at an address, or nothing if it must not be compiled.
+/// Decodes the code at `pc`. `fetch` gives the instruction at an address, or nothing if it must not be compiled. `around` is
+/// for [`Outline::new`].
 ///
 /// `formats` is what the quantization registers hold now. The region leaves with `Why::Guard` before an instruction that
 /// finds another format there. Without them, instructions that need them are left to the emulator.
 pub fn lift(
     g: &Guest,
     fetch: &dyn Fn(u32) -> Option<u32>,
+    around: &Around,
     formats: Option<[u32; 8]>,
     pc: u32,
     shape: Shape,
@@ -54,7 +56,7 @@ pub fn lift(
             }
         })
     };
-    let out = Outline::new(shape, pc.into(), &next);
+    let out = Outline::new(shape, pc.into(), &next, around);
 
     let mut b = Builder::new(g, pc.into());
     let floats = |insn| {

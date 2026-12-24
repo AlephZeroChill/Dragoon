@@ -29,6 +29,10 @@ never call `run` for this state again.
 The rule for `Interpret` keeps timing out of the results. Events wait for the next poll. If the emulator looked at the
 deadline after every instruction it runs itself, the guest would depend on what is compiled.
 
+**An emulator that never uses the cycles** can turn the counting off (`Layout::counts`, `uncounted` in C). The counter and the
+deadline then stay as they are, and polls only look at the stop byte. That also makes for
+[quicker calls](x64.md#calls-when-nobody-counts).
+
 ## Hooks
 
 A hook puts the emulator in place of guest code, such as a function of the console's operating system.
@@ -68,17 +72,51 @@ drops it and compiles it again. If that happens four times at one instruction, t
   Each compiler has its own piece of memory, so they do not wait for each other. An engine thread takes several pcs at
   once: a region ends where another begins, so threads that compile neighbors at the same moment both compile what lies
   between. With one pc at a time, twelve threads did 2.7 times the work. `begin` can give these threads a lower priority.
-- **Keeping a list:** `regions` gives the pcs that were compiled for. An emulator can write them to a file and precompile
-  them at the next start, so that play begins with the code it needs.
+- **Keeping a list:** `regions` gives the pcs that the guest or `precompile` wanted. An emulator can write them to a file and
+  precompile them at the next start, so that play begins with the code it needs.
 - **Links** are one 64-bit entry for each pc, or jumps that are changed with one store. Other threads may run them at the
   same moment, and may go to the old region a moment later. So regions that are dropped stay in memory.
 - **Calls that are still open** when the code they came from is dropped come back to the new code: `Region::retire` changes
-  where they go on. That matters only with [host calls](x64.md#guest-calls-are-host-calls).
+  where they go on. That matters only with [host calls](x64.md#guest-calls-are-host-calls). Without counting, the engine
+  sets the stop byte of every thread in compiled code instead.
 - **A flush** drops everything and starts with new memory. It keeps all threads out of compiled code, asks those inside to
   leave with their stop byte, and waits. This happens when the memory is full, so it should be rare. All of
   [Smash 4](cemu.md) is 193,338 regions with 264 MiB of machine code.
 - **Out of date before it is ready:** what a flush, a hook or changed code overtakes is compiled again. From the third time on
   each region is a quarter as long, down to one instruction, so a thread always gets on.
+
+## The guest should not wait
+
+A region that the guest has to wait for takes a few milliseconds at worst, but many of them in one frame are a hitch.
+`Stats::late` counts them, and `late_time` says how long the guest waited. Compiling all functions ahead is not enough: a
+large function has many regions, and only the first begins where the function does.
+
+**So the engine threads go on where a region ends,** until the whole function is there:
+
+- **Where it goes** is known for jumps, calls and what calls return to. A decoder can add more (`Next::cases`). The one for
+  Arm finds [the cases of a `switch`](arm64.md#switches), which nothing else leads to.
+- **Pcs near each other share a region.** Both sides of a branch at a region's end mostly lead to the same code.
+- **The guest comes first.** What follows a region that it had to wait for is next. Then come the pcs from `precompile`, and
+  the rest of their functions after that. The region that the guest waits for is a quarter as long.
+- **A new hook** drops the code around it. That is compiled again right away.
+- **It takes no more than half of the memory for code.** What might be needed must not push out what is.
+
+Half a minute of a fight in [Super Smash Bros. Ultimate](opensmash.md), with 12 engine threads. The list comes from an earlier
+run. Four fights of each in turns:
+
+| | Regions the guest waited for | How long, in total | Worst tenth of a second |
+| --- | --- | --- | --- |
+| First start, functions only | 1,037 to 1,208 | 294 to 418 ms | 25 to 33 ms |
+| **First start, whole functions** | 168 to 195 | 39 to 50 ms | **1.8 to 5.1 ms** |
+| With a list, functions only | 162 to 255 | 53 to 78 ms | 5.0 to 7.4 ms |
+| **With a list, whole functions** | 34 to 60 | 6 to 11 ms | **0.6 to 1.5 ms** |
+
+It is paid for before the fight: 45 to 48 s of processor time in the background and not 32 to 34, and 5 to 10% more machine
+code. The longest region took 5 to 10 ms and not 34 to 59.
+
+**One large table is a hitch, too.** A full hash table moves everything to one of twice the size. With 1.8 million pcs that
+took 59 and 115 ms in the middle of a fight, and every thread that needed a region waited. So the engine's table and the table
+of links are 1,024 small ones (`Parts`), and each grows on its own.
 
 ## A whole game at once
 
@@ -87,10 +125,13 @@ drops it and compiles it again. If that happens four times at one instruction, t
 
 | Threads | Time | Regions | Machine code | Tables | Longest region |
 |---|---|---|---|---|---|
-| 12 | 2.6-2.7 s | 87,400 | 202 MB | 108 MB | 10-29 ms |
-| 1 | 24-25 s | 86,738 | 201 MB | 108 MB | 5 ms |
+| 12 | 3.5-3.6 s | 95,300 | 304 MB | 152 MB | 6-8 ms |
+| 1 | 32 s | 94,679 | 303 MB | 151 MB | 5 ms |
 
-The process had 970 MB at the end, 140 of it the library. What the engine keeps about regions, entries and jumps takes more
+Half of what these regions are made from is small functions that are compiled into others, wherever they are called. The version
+before did that only if the function had no region yet. It took 2.4 to 2.6 s for 222 MB.
+
+The process had 1.3 GB at the end, 140 MB of it the library. What the engine keeps about regions, entries and jumps takes more
 than the code itself. That has not been worked on.
 
 ## Looking at the code
@@ -103,8 +144,9 @@ names a directory with a file `<pc>.ir`, however empty, that region's IR goes th
 `crates/dragoon-ppc/tests/engine.rs` runs random programs against the interpreter while hooks come and go, code changes,
 formats change, and all regions are flushed. Then four cores count in a shared loop while another thread drops, hooks and
 compiles its code, and three cores call a function whose code changes 4,000 times. `crates/dragoon-capi/tests/header.rs`
-compares the header with the Rust code and runs programs through it. `tools/mutants.py` has more than 20 deliberate bugs for
+compares the header with the Rust code and runs programs through it. `tools/mutants.py` has more than 40 deliberate bugs for
 all of this.
 
-They found one bug outside of the engine: a region could get an entry at a place whose code it did not have, and then went
-there from there forever.
+They found two bugs besides plain mistakes: a region could get an entry at a place whose code it did not have, and then went
+there from there forever. And with two hooks in a row, the second one dropped the guest's own code behind the first, which
+nobody compiled again until the guest was there.

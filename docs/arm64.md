@@ -32,6 +32,15 @@ How far they have to be right is the emulator's choice, `FlagsAt`:
 
 From C, `passes` says for an address whether its code is of the second kind.
 
+## Switches
+
+A `switch` jumps to an address that it reads from a table, so the code does not say where. Compilers write it nearly the
+same way: a comparison with the last case, the table's address, and a distance from there. The decoder looks for that in
+the 64 instructions before such a jump and reads the table, if the emulator gives it `data`.
+
+The cases become entries of the region, or are compiled after it. **The jump itself still looks in the table of links,** so a
+wrong guess costs time and nothing else.
+
 ## What is left to the emulator
 
 Everything that the decoder does not know ends the region, and the emulator runs that one instruction, for example with
@@ -58,14 +67,16 @@ from writes. See [flat memory](ir.md#flat-memory) for the rules.
   with random and unusual numbers on its Cortex-A57, and every register, flag and byte of memory was the same.
   `tools/arm64/judge.py` does that. This matters because an interpreter that was only read from the manual, by the author
   of the decoder, can be wrong in the same way.
-- **Random programs** run in the evaluator, compiled and in the interpreter: 20,000 in every test run, and 12 million
+- **Random programs** run in the evaluator, compiled and in the interpreter: 27,000 in every test run, and 12 million
   once. They call, return, loop, jump to computed addresses, and are stopped at any point. Half of them run with marks:
   whatever the interpreter writes must be marked, and compiled code must mark the same as the evaluator.
 - **Numbers from elsewhere** for what the decoder and the interpreter share: checksums, half precision and estimates.
+- **Functions that call each other,** also through the stubs that linkers make, and jump to the cases of switches. Every fourth
+  random program is of that kind.
 - **Four threads that count in the same place** with exclusives of one register and of two.
 - **All 46 operations on two or three floating-point numbers,** in both precisions, with every pair of 26 unusual ones.
 - **Shifts of lanes by lanes** by all 256 numbers, in every size, with neighbors shifted by others.
-- **49 deliberate bugs,** which the tests all find.
+- **52 deliberate bugs,** which the tests all find.
 
 What they found, besides plain mistakes:
 

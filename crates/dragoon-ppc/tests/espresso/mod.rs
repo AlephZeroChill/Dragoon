@@ -8,10 +8,10 @@ mod interpreter;
 mod paper;
 pub mod programs;
 
-use dragoon_ir::Function;
 use dragoon_ir::guest::*;
 use dragoon_ir::ir::{Access, Assumption, Leave, Op, Type};
 use dragoon_ir::verify::verify;
+use dragoon_ir::{Around, Function};
 use dragoon_ppc::{FLOATS, INTERPRET, NONE, Offsets, PS0, PS1, field, guest, lift};
 use dragoon_runtime::*;
 use dragoon_testing::{Linking, Mode, Totals};
@@ -53,6 +53,7 @@ pub struct State {
     links: *mut u64,
     /// Compiled code's own.
     pub calls: u64,
+    _limit: [u8; 7],
     pub stop: AtomicU8,
     plan: Plan,
     /// Pages with compiled code that a store has changed.
@@ -132,6 +133,7 @@ impl Plan {
             stop: Some(offset_of!(State, stop) as i32),
             links: Some(Links::Direct(self.links())),
             patch: false,
+            counts: true,
             calls: None,
         }
     }
@@ -361,7 +363,7 @@ impl Jit {
         };
         // Where the formats change again and again, every one of these instructions is left to the interpreter.
         let formats = (self.formats.get(&pc) < Some(&3)).then_some(s.gqr);
-        let mut f = lift(&self.guest, &fetch, formats, pc, self.mode.shape);
+        let mut f = lift(&self.guest, &fetch, &Around::NONE, formats, pc, self.mode.shape);
         let guest = &self.guest;
         let valid = |f: &Function| verify(guest, f).unwrap_or_else(|e| panic!("{e}\n{}", f.display(guest)));
         valid(&f);
@@ -573,6 +575,7 @@ impl Window {
             next: NO_NEXT,
             window: self.base(),
             links: self.all.as_mut_ptr(),
+            _limit: [0; 7],
             stop: AtomicU8::new(0),
             plan: self.plan,
             changed: vec![],

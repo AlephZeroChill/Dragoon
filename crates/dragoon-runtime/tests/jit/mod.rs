@@ -61,6 +61,7 @@ static LAYOUT: LazyLock<Layout> = LazyLock::new(|| Layout {
     stop: Some(std::mem::offset_of!(State, stop) as i32),
     links: None,
     patch: false,
+    counts: true,
     calls: None,
 });
 

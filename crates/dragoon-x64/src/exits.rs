@@ -8,6 +8,7 @@
 //! that never return made it mispredict two or three returns per exit, which cost more than everything else here.
 
 use crate::asm::*;
+use crate::lower::RETURN;
 use dragoon_ir::guest::NanRule;
 use dragoon_ir::ir::{Access, Lane, Leave, VBin, VUn};
 use dragoon_ir::{Type, sem};
@@ -22,7 +23,7 @@ pub(crate) const STATE: u8 = RBP;
 pub(crate) const STATE_BIAS: i32 = 128;
 /// Holds the pointer to the first memory space.
 pub(crate) const RAM: u8 = RBX;
-/// Holds the cycle counter minus the deadline.
+/// Holds the cycle counter minus the deadline, unless nobody counts ([`Layout::counts`]).
 pub(crate) const COUNT: u8 = R15;
 /// Free for any one instruction, and for moves between them. So is its vector counterpart.
 pub(crate) const TEMP: u8 = R11;
@@ -43,7 +44,8 @@ const FRAME: i32 = 512;
 pub(crate) fn calls(s: &Setup) -> Option<i32> {
     s.layout.calls.filter(|_| s.layout.patch && s.layout.links.is_some())
 }
-/// The bit of the stack pointer that is set as long as there is room for another call. That is enough for 255.
+/// The bit of the stack pointer that is set as long as there is room for another call. That is enough for 255. With a
+/// [`Layout::limit`](dragoon_runtime::Layout::limit), the log2 of the bytes above that.
 pub(crate) const DEEP: u8 = 12;
 
 /// The end of the stack with [`calls`], where no guest call is open.
@@ -226,7 +228,9 @@ unsafe extern "sysv64" fn slow(frame: *mut Frame) -> usize {
         }
     }
     let (cycles, deadline) = (at(layout.cycles).cast::<u64>(), at(layout.deadline).cast::<u64>());
-    unsafe { *cycles = f.int[COUNT as usize].wrapping_add(*deadline) };
+    if layout.counts {
+        unsafe { *cycles = f.int[COUNT as usize].wrapping_add(*deadline) };
+    }
     let why = match c.kind {
         Kind::Jump => Why::Left(Leave::Jump),
         Kind::Call(p) => Why::Left(Leave::Call(get(p))),
@@ -284,8 +288,10 @@ unsafe extern "sysv64" fn slow(frame: *mut Frame) -> usize {
             if let Some((p, x)) = result {
                 f.set(p, x);
             }
-            // The handler may have moved either.
-            f.int[COUNT as usize] = unsafe { (*cycles).wrapping_sub(*deadline) };
+            if layout.counts {
+                // The handler may have moved either.
+                f.int[COUNT as usize] = unsafe { (*cycles).wrapping_sub(*deadline) };
+            }
             t.code + c.resume as usize
         }
         None => {
@@ -441,6 +447,13 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
         search = Some(a.here() - 8);
         a.push(RAX);
         a.store(8, state(offset), RSP);
+        if let Some(limit) = s.layout.limit() {
+            // All but the last byte, which other threads write.
+            a.lea(true, RAX, Mem { base: RSP, index: None, disp: -(1 << DEEP) });
+            a.store(4, state(limit), RAX);
+            a.shift_imm(Shift::Shr, true, RAX, 24);
+            a.store(4, state(limit + 3), RAX);
+        }
     } else {
         a.alu_imm(Alu::Sub, true, Rm::R(RSP), FRAME);
     }
@@ -449,8 +462,10 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
         a.load(true, RAM, state(offset));
         a.alu(Alu::Add, true, RAM, TEMP);
     }
-    a.load(true, COUNT, state(s.layout.cycles));
-    a.alu_rm(Alu::Sub, true, COUNT, Rm::M(state(s.layout.deadline)));
+    if s.layout.counts {
+        a.load(true, COUNT, state(s.layout.cycles));
+        a.alu_rm(Alu::Sub, true, COUNT, Rm::M(state(s.layout.deadline)));
+    }
     a.lea(true, STATE, state(STATE_BIAS));
     a.jmp_rm(Rm::R(RSI));
 
@@ -584,6 +599,12 @@ fn find(a: &mut Asm, s: &Setup, calls: i32, out: usize) {
     let state = |offset| Mem { base: STATE, index: None, disp: offset - STATE_BIAS };
     let at = |base, disp| Mem { base, index: None, disp };
     a.load(true, RSP, state(calls));
+    let late = s.layout.limit().map(|limit| {
+        a.mov(true, TEMP, RETURN);
+        // A guest that only goes on this way must stop as well.
+        a.alu_rm(Alu::Cmp, true, RSP, Rm::M(state(limit)));
+        a.skip(Some(Cc::B))
+    });
     let none = match s.layout.links.expect("there are no calls without links") {
         Links::Direct(links) => {
             a.imm(RAX, links.start.wrapping_neg());
@@ -609,12 +630,14 @@ fn find(a: &mut Asm, s: &Setup, calls: i32, out: usize) {
             [Some(other), None]
         }
     };
-    none.into_iter().flatten().for_each(|from| a.land(from));
+    none.into_iter().chain([late]).flatten().for_each(|from| a.land(from));
     a.store(8, state(s.layout.pc), TEMP);
     a.imm(RAX, NO_NEXT);
     a.store(8, state(s.layout.next), RAX);
-    a.alu_rm(Alu::Add, true, COUNT, Rm::M(state(s.layout.deadline)));
-    a.store(8, state(s.layout.cycles), COUNT);
+    if s.layout.counts {
+        a.alu_rm(Alu::Add, true, COUNT, Rm::M(state(s.layout.deadline)));
+        a.store(8, state(s.layout.cycles), COUNT);
+    }
     a.load(true, RDI, at(RSP, offset_of!(Base, exit) as i32));
     a.imm(RAX, lost as *const () as u64);
     a.call_rm(Rm::R(RAX));

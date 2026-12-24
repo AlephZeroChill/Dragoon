@@ -40,10 +40,30 @@ pub struct Layout {
     /// Whether the emulator links the jumps in [`Region::jumps`]. They are the shortest way from one region to another, but
     /// only for pcs that are always the same, and not every backend has them. The table serves for the rest.
     pub patch: bool,
+    /// Whether compiled code counts cycles. If not, it leaves the counter and the deadline alone, they need no place in the
+    /// structure, and polls only look at [`Self::stop`]. Regions must then go through [`dragoon_ir::polls::uncount`]. Not
+    /// every backend can do without.
+    pub counts: bool,
     /// Eight bytes for compiled code's own use while it runs. With them, and with [`Self::patch`], a guest call is a call of
     /// the host and a guest return is a return, which the processor predicts. It needs up to 16 KiB of the caller's stack.
     /// Whoever takes a region away must then call [`Region::retire`]. Not every backend has this.
+    ///
+    /// Without [`Self::counts`], calls are quicker still, but ask for more: see [`Self::limit`].
     pub calls: Option<i32>,
+}
+
+impl Layout {
+    /// With calls, a stop byte and no cycles, compiled code asks one question at a poll and before every call: whether its
+    /// stack pointer is below a limit, of eight bytes. The last one is the stop byte, so that a set one makes any stack pointer
+    /// too low. The seven before it belong to compiled code, and must be aligned.
+    ///
+    /// Then a guest return to the last call asks nothing, and goes on in the region that made the call even if that one has
+    /// been taken away since: [`Region::retire`] does nothing. So whoever takes one away has to stop every thread that runs
+    /// compiled code. A slow path that does so has to leave.
+    pub fn limit(&self) -> Option<i32> {
+        let linked = !self.counts && self.patch && self.links.is_some() && self.calls.is_some();
+        self.stop.filter(|_| linked).map(|stop| stop - 7)
+    }
 }
 
 /// Where regions look the next pc up. The emulator fills the table. Whatever is in it may run at any time, so an entry
@@ -183,7 +203,9 @@ impl Exit {
         if let Some(next) = self.next {
             *at(layout.next) = next;
         }
-        *at(layout.cycles) += u64::from(self.cycles);
+        if layout.counts {
+            *at(layout.cycles) += u64::from(self.cycles);
+        }
     }
 
     /// Takes back the cycles that compiled code will add itself.
@@ -191,7 +213,9 @@ impl Exit {
     /// # Safety
     /// As for [`Self::apply`].
     pub unsafe fn resume(&self, state: *mut u8, layout: &Layout) {
-        unsafe { *state.offset(layout.cycles as isize).cast::<u64>() -= u64::from(self.cycles) };
+        if layout.counts {
+            unsafe { *state.offset(layout.cycles as isize).cast::<u64>() -= u64::from(self.cycles) };
+        }
     }
 }
 

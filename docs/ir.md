@@ -352,6 +352,10 @@ the guest in step:
 **Another thread** can make a region leave at its next poll by setting a byte in the state (`Layout::stop`). The emulator
 clears it and goes on. When that happens depends on timing, so it must not change what the guest sees.
 
+**Without counting:** if the emulator has no use for the cycles, `polls::uncount` takes every `tick` and all pending cycles
+out. Polls stay, and only ask whether another thread wants the guest to stop. One right before a region's end goes as well
+if the backend asks there anyway.
+
 Every loop must contain a poll. The verifier rejects a region without one. Loops through several regions are up to the
 decoder: every guest loop must poll.
 

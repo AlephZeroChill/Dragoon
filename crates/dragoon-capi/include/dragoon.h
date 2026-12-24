@@ -44,6 +44,10 @@ typedef struct dragoon_options {
     /* Not for 64-bit Arm. True if an access near one end of the 4 GiB may reach up to 64 KiB beyond it, instead of going round to the other end.
      * Either the guest never does this, or host memory has the same there as at the other end. Makes the code smaller. */
     bool margin;
+    /* True if nobody needs the cycles. They are not counted then, dragoon_run ends only for the other reasons, and `cycles` and
+     * `deadline` in the layout mean nothing. Makes the code smaller. With `calls`, the seven bytes before `stop` then
+     * belong to Dragoon too, and all eight must be aligned. */
+    bool uncounted;
     /* What each of dragoon_precompile's threads calls first, or NULL. For example, it gives them a lower priority. */
     void (*begin)(void *user);
 } dragoon_options;
@@ -87,7 +91,9 @@ typedef struct dragoon_stats {
     uint64_t nanoseconds;  /* spent compiling, on all threads together */
     uint64_t longest;      /* nanoseconds for the slowest region */
     uint64_t entered;      /* how often compiled code was entered */
-    uint64_t waiting;      /* regions that dragoon_precompile still has to do */
+    uint64_t waiting;      /* regions that are still to be compiled ahead */
+    uint64_t late;         /* regions that the guest had to wait for, because they were not compiled ahead */
+    uint64_t late_nanoseconds; /* how long it waited, on all of its threads together */
 } dragoon_stats;
 
 /* Where the state structure has the registers of a 32-bit PowerPC with paired singles, as byte offsets. */
@@ -150,9 +156,13 @@ typedef struct dragoon_marks {
  * The flags are only right where code that follows the calling convention could look at them, so not at a function's start or
  * after it has returned. Code that was made small may break that rule. `passes` tells whether the code at `pc` does, and there
  * the flags are right in both places as well. Its first argument is the options' `user`, any thread may call it, and it
- * must always say the same. NULL if no code does. */
+ * must always say the same. NULL if no code does.
+ * `data` reads four bytes from the guest's memory, as `fetch` does for its code, or gives false if there is none. It finds the
+ * cases of a `switch` in the table that the code reads, so that they are compiled ahead with the rest of the function. It
+ * only saves time, so it need not be right. Its first argument is `user` as well, and any thread may call it. May be NULL. */
 dragoon_engine *dragoon_arm64_new(const dragoon_options *options, const dragoon_arm64_registers *registers,
-                                  const dragoon_marks *marks, uint64_t code, bool (*passes)(void *user, uint64_t pc));
+                                  const dragoon_marks *marks, uint64_t code, bool (*passes)(void *user, uint64_t pc),
+                                  bool (*data)(void *user, uint64_t address, uint32_t *word));
 
 /* What dragoon_arm64_interpret has found. */
 typedef enum dragoon_arm64_kind {
@@ -201,13 +211,14 @@ uint64_t dragoon_invalidate(const dragoon_engine *engine, uint64_t start, uint64
 /* Drops only those whose code is not what it was. */
 uint64_t dragoon_check(const dragoon_engine *engine, uint64_t start, uint64_t bytes);
 
-/* Compiles regions at these pcs on other threads. `context` is what the guest will have in the registers that code is compiled
- * for: the 8 quantization registers. NULL for 64-bit Arm. */
+/* Compiles regions at these pcs on other threads, and those where these go on. `context` is what the guest will have in the
+ * registers that code is compiled for: the 8 quantization registers. NULL for 64-bit Arm. */
 void dragoon_precompile(const dragoon_engine *engine, const uint64_t *pcs, size_t count, const uint32_t context[8]);
 /* Waits until all of that is done. */
 void dragoon_wait(const dragoon_engine *engine);
-/* Writes the pcs that the regions there are now were compiled for, at most `room` of them and in no order. Gives their number.
- * An emulator can keep them in a file and give them to dragoon_precompile the next time. */
+/* Writes the pcs that the guest or dragoon_precompile wanted regions for, of those that there are now: at most `room` of them
+ * and in no order. Gives their number. An emulator can keep them in a file and give them to dragoon_precompile the next
+ * time. */
 size_t dragoon_regions(const dragoon_engine *engine, uint64_t *pcs, size_t room);
 
 /* Drops all regions. Waits until no thread is in compiled code. */

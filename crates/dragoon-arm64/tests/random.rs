@@ -5,16 +5,18 @@
 #![allow(unsafe_code)]
 
 mod machine;
+mod modules;
 mod words;
 
 use dragoon_arm64::{FlagsAt, INTERPRET, NOTHING, Step};
 use dragoon_ir::eval;
 use dragoon_ir::hash::Map;
 use dragoon_ir::ir::Leave;
-use dragoon_ir::{Live, Shape};
+use dragoon_ir::{Around, Live, Shape};
 use dragoon_runtime::Why;
 use dragoon_testing::Rng;
 use machine::*;
+use modules::Modules;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use words::*;
@@ -198,6 +200,12 @@ fn program(rng: &mut Rng, ram: &Ram, start: &State, flags: FlagsAt) -> Option<Ma
     }
 }
 
+fn sorted<'a>(pcs: impl Iterator<Item = &'a u64>) -> Vec<u64> {
+    let mut all: Vec<_> = pcs.copied().collect();
+    all.sort_unstable();
+    all
+}
+
 struct Seen {
     /// Instructions left to the interpreter, by their upper bits.
     left: BTreeMap<u32, (u32, u64)>,
@@ -227,13 +235,25 @@ fn shape(rng: &mut Rng) -> Shape {
 fn check(seed: u64, runner: &mut Runner, pristine: &[u8], seen: &mut Seen, show: bool) {
     let mut rng = Rng(seed);
     let flags = [FlagsAt::Functions, FlagsAt::Calls, FlagsAt::Ends][rng.below(3) as usize];
-    let (start, code) = loop {
+    let linked = rng.below(4) == 0;
+    let (start, Modules { code, data, switches }) = loop {
         runner.ram.0.copy_from_slice(pristine);
-        let start = state(&mut rng, &runner.ram);
+        let mut start = state(&mut rng, &runner.ram);
+        // Not by the seed's lowest bits: each thread has some of those, and its own kind of marks.
+        if linked {
+            let modules = Modules::new(&mut rng, &mut runner.ram, &mut start);
+            break (start, modules);
+        }
         if let Some(code) = program(&mut rng, &runner.ram, &start, flags) {
-            break (start, code);
+            break (start, Modules { code, ..Modules::default() });
         }
     };
+    // Some code has a region already, and some is wanted.
+    let (all, few, some) = (sorted(code.keys()), rng.below(3) == 0, rng.below(4));
+    let part = rng.any();
+    let taken = |pc: u64| few && (pc ^ part).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61 == 0;
+    let wanted: Vec<u64> = (0..some).map(|_| all[rng.below(all.len() as u64) as usize]).collect();
+    let around = Around { taken: &taken, wanted: &wanted };
     let listing = || {
         let mut all: Vec<_> = code.iter().collect();
         all.sort();
@@ -246,7 +266,11 @@ fn check(seed: u64, runner: &mut Runner, pristine: &[u8], seen: &mut Seen, show:
     let mut reference = Reference { s: start, memory: Copy::new(&runner.ram).into() };
     let mut s = start;
     loop {
-        let f = runner.lift(&code, s.pc, shape, flags);
+        let f = runner.lift_in(&code, &around, &data, s.pc, shape, flags);
+        for (_, cases) in switches.iter().filter(|(at, _)| f.code.contains(at)) {
+            let known = |to| f.entries().contains(to) || f.onward.contains(to);
+            assert!(cases.iter().all(known), "SEED={seed}: a case is missing");
+        }
         if show {
             println!("{}", f.display(&runner.guest));
         }
@@ -364,7 +388,7 @@ fn random_programs() {
             check(seed, &mut Runner::new(20_010 + n, n & 4 != 0), &pristine, &mut seen, n == 0);
         });
     }
-    let count = from_environment("COUNT").unwrap_or(20_000);
+    let count = from_environment("COUNT").unwrap_or(27_000);
     let seen = programs(count, from_environment("FIRST").unwrap_or(0));
     println!("{} instructions in {} regions", seen.instructions, seen.regions);
     let mut left: Vec<_> = seen.left.values().collect();

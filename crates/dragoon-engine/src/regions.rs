@@ -1,10 +1,10 @@
 //! Compiling regions, and keeping what depends on what.
 
-use crate::{Context, Hook, Inner, Kind, ORIGINAL, ORIGINALLY, OWN, Replacement, Slot};
+use crate::{Context, EMPTYING, For, Hook, Inner, Kind, OPEN, ORIGINAL, ORIGINALLY, OWN, PASSING, Replacement, Slot};
 use dragoon_ir::guest::Space;
-use dragoon_ir::hash::{Map, Set};
-use dragoon_ir::ir::{Cmp, Leave, Type};
-use dragoon_ir::{Builder, Function, Guest, Shape};
+use dragoon_ir::hash::{Map, Parts, Set};
+use dragoon_ir::ir::{Cmp, Leave, Pc, Term, Type};
+use dragoon_ir::{Around, Builder, Function, Guest, Shape};
 use dragoon_runtime::{Arena, Backend, Exit, Layout, Linker, Memory, Region};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -117,6 +117,8 @@ pub(crate) struct Compiled {
     region: Region,
     source: Source,
     context: Option<Context>,
+    /// Whether the guest or the emulator wanted it, and not only a region that goes on there.
+    asked: bool,
     /// Compiled code has its address.
     _called: Option<Box<Called>>,
 }
@@ -126,7 +128,7 @@ pub(crate) struct Shared {
     arena: Arc<Arena>,
     /// How often all regions have gone. Those that belong to an earlier time must not come back.
     age: u64,
-    regions: Map<(u64, Kind), Arc<Compiled>>,
+    regions: Parts<(u64, Kind), Arc<Compiled>>,
     /// The regions with code from each page.
     pages: Map<u64, Vec<Arc<Compiled>>>,
     linker: Linker,
@@ -145,7 +147,7 @@ impl Shared {
         Self {
             arena: Arena::new(memory),
             age: 0,
-            regions: Map::default(),
+            regions: Parts::default(),
             pages: Map::default(),
             linker: Linker::default(),
             old: vec![],
@@ -195,6 +197,29 @@ fn name(region: &Region, f: &Function, guest: &Guest) {
     }
 }
 
+/// Where the guest goes on after this region, as far as that is known: where it jumps to, what it calls, and where that returns
+/// to.
+fn onward(f: &Function) -> Vec<(u64, Kind)> {
+    let mut to = vec![];
+    for block in &f.blocks {
+        let Term::Leave(how, snap) = &block.term else { continue };
+        let at = &f.snaps[snap.0 as usize];
+        match (how, at.pc) {
+            (Leave::Call(ORIGINAL), Pc::Const(own)) => to.push((own - OWN, Kind::Original)),
+            (Leave::Call(back), pc) => {
+                to.push((*back, Kind::Usual));
+                if let Pc::Const(pc) = pc {
+                    to.push((pc, Kind::Usual));
+                }
+            }
+            (Leave::Jump, Pc::Const(pc)) if at.next.is_none() => to.push((pc, Kind::Usual)),
+            _ => {}
+        }
+    }
+    to.extend(f.onward.iter().map(|&pc| (pc, Kind::Usual)));
+    to
+}
+
 impl Inner {
     /// The region for `pc`, compiled now if there is none. This thread counts as inside compiled code then. None if there is
     /// no code.
@@ -202,23 +227,39 @@ impl Inner {
         for tries in 0.. {
             {
                 let shared = self.shared.lock().unwrap();
-                if let Some(code) = shared.regions.get(&(pc, kind)).and_then(|c| c.region.at(pc)) {
+                if let Some(code) = shared.regions.at(pc).get(&(pc, kind)).and_then(|c| c.region.at(pc)) {
                     // Only this lock's owner closes the door.
                     let open = self.enter(slot, state);
                     assert!(open);
                     return Some(code);
                 }
             }
-            if !self.build(pc, kind, Some(unsafe { self.decoder.context(state) }), tries) {
-                break;
+            let start = Instant::now();
+            let context = unsafe { self.decoder.context(state) };
+            let Some(onward) = self.build(pc, kind, &[], Some(context), For::Guest(tries)) else { break };
+            if !onward.is_empty() && self.config.threads > 0 {
+                self.queue().next.push((onward, context));
+                self.more.notify_one();
             }
+            let mut stats = self.stats.lock().unwrap();
+            stats.late += 1;
+            stats.late_time += start.elapsed();
         }
         None
     }
 
-    /// Compiles a region. False if there is no code. `tries` says how often one for the same pc was out of date before it was
-    /// ready. After the second time they get smaller, because one that takes less time has a better chance.
-    pub(crate) fn build(&self, pc: u64, kind: Kind, context: Option<Context>, tries: u32) -> bool {
+    /// Compiles a region. None if there is no code. `wanted` is for [`Around::wanted`].
+    ///
+    /// Gives the pcs without a region where the guest goes on after this one. A function that is too long for one region
+    /// has more of them, and the guest should not have to wait for each when it gets there.
+    pub(crate) fn build(
+        &self,
+        pc: u64,
+        kind: Kind,
+        wanted: &[u64],
+        context: Option<Context>,
+        whom: For,
+    ) -> Option<Vec<(u64, Kind)>> {
         let start = Instant::now();
         let mut compiler = self.compiler();
         let (function, source, context, called, version) = {
@@ -231,8 +272,7 @@ impl Inner {
                 let context = context.filter(|_| !alone.restless.contains(&pc));
                 let words = RefCell::new(vec![]);
                 let fetch = |at| {
-                    // A region ends where another one starts, or most code would be compiled several times.
-                    if at != pc && (alone.has(at) || self.table.get(at).is_none_or(|code| code != 0)) {
+                    if at != pc && (alone.has(at) || self.table.get(at).is_none()) {
                         return None;
                     }
                     let word = self.fetch(at)?;
@@ -242,19 +282,29 @@ impl Inner {
                 if self.table.get(pc).is_none() || fetch(pc).is_none() {
                     drop(alone);
                     self.compilers.lock().unwrap().push(compiler);
-                    return false;
+                    return None;
                 }
+                let around = Around { taken: &|at| self.table.get(at).is_some_and(|code| code != 0), wanted };
                 let one = Shape { size: 1, follow: false, entries: false, ..self.config.shape };
-                let size = (self.config.shape.size >> (2 * tries.saturating_sub(1)).min(16)).max(1);
+                let quarters = match whom {
+                    // Other threads compile the rest of a function while the guest runs its beginning. And if a region is out
+                    // of date again and again before it is ready, one that takes less time has a better chance.
+                    For::Guest(tries) => tries.saturating_sub(1) + u32::from(self.config.threads > 0),
+                    For::Emulator | For::Region => 0,
+                };
+                let size = (self.config.shape.size >> (2 * quarters).min(16)).max(1);
                 let shape = if kind == Kind::Original { one } else { Shape { size, ..self.config.shape } };
-                let mut f = self.decoder.lift(&self.setup.guest, &fetch, context.as_ref(), pc, shape);
+                let mut f = self.decoder.lift(&self.setup.guest, &fetch, &around, context.as_ref(), pc, shape);
+                if !self.config.layout.counts {
+                    dragoon_ir::polls::uncount(&mut f, self.config.layout.limit().is_some());
+                }
                 self.check(&f);
                 if kind == Kind::Usual {
                     let merges = |s: &Space| s.piece().is_some() || s.open() && (!s.flat() || s.dirty.is_some());
                     if self.setup.guest.spaces.iter().any(merges) {
                         dragoon_ir::checks::merge(&self.setup.guest, &mut f, &|_| false);
                     }
-                    if let Some(least) = self.config.polls {
+                    if let Some(least) = self.config.polls.filter(|_| self.config.layout.counts) {
                         dragoon_ir::polls::merge(&mut f, least);
                     }
                     self.check(&f);
@@ -266,7 +316,7 @@ impl Inner {
         assert!(region.cost.bytes < ROOM, "a region with {} bytes of code", region.cost.bytes);
         let took = start.elapsed();
         let (code, tables, instructions) = (region.cost.bytes, region.cost.tables, source.pcs().count());
-        let new = Compiled { region, source, context, _called: called };
+        let new = Compiled { region, source, context, asked: whom != For::Region, _called: called };
         name(&new.region, &function, &self.setup.guest);
         let good = self.install(pc, kind, new, compiler.age, version);
         self.compilers.lock().unwrap().push(compiler);
@@ -279,7 +329,27 @@ impl Inner {
         stats.wasted += u64::from(!good);
         stats.time += took;
         stats.longest = stats.longest.max(took);
-        true
+        drop(stats);
+
+        let mut onward = onward(&function);
+        onward.retain(|&(pc, kind)| self.lacks(pc, kind));
+        if !good || onward.is_empty() || !self.spare(&self.shared.lock().unwrap()) {
+            onward.clear();
+        }
+        Some(onward)
+    }
+
+    /// Whether there is memory for what might be needed. It must not take the place of what is.
+    fn spare(&self, shared: &Shared) -> bool {
+        shared.arena.left() >= self.config.memory / 2
+    }
+
+    /// Whether there could be such a region and is none.
+    pub(crate) fn lacks(&self, pc: u64, kind: Kind) -> bool {
+        match kind {
+            Kind::Usual => self.table.get(pc) == Some(0),
+            _ => !self.shared.lock().unwrap().regions.at(pc).contains_key(&(pc, kind)),
+        }
     }
 
     fn check(&self, f: &Function) {
@@ -361,7 +431,7 @@ impl Inner {
         let same = shared.age == age
             && self.alone.read().unwrap().version == version
             && self.hash(&new.source) == Some(new.source.hash);
-        if !same || shared.regions.contains_key(&(pc, kind)) {
+        if !same || shared.regions.at(pc).contains_key(&(pc, kind)) {
             return false;
         }
         let new = Arc::new(new);
@@ -371,7 +441,7 @@ impl Inner {
             shared.pages.entry(page).or_default().push(new.clone());
         }
         for &(pc, code) in &new.region.entries {
-            if let Entry::Vacant(place) = shared.regions.entry((pc, kind)) {
+            if let Entry::Vacant(place) = shared.regions.at_mut(pc).entry((pc, kind)) {
                 place.insert(new.clone());
                 self.known(&mut shared.linker, pc, kind, Some(code));
             }
@@ -399,10 +469,22 @@ impl Inner {
 
     /// Makes sure that nobody goes to these regions any more.
     fn remove(&self, shared: &mut Shared, gone: Vec<Arc<Compiled>>) {
+        if !gone.is_empty() && self.setup.layout.limit().is_some() {
+            // Calls that these have made come back to them, until their thread leaves compiled code.
+            self.closed.store(PASSING, SeqCst);
+            for slot in self.slots.lock().unwrap().iter() {
+                let state = slot.inside.load(SeqCst);
+                if !state.is_null() {
+                    // As in `flush`: its thread waits for this one's lock before it does anything else.
+                    unsafe { self.stop(state) };
+                }
+            }
+            self.closed.store(OPEN, SeqCst);
+        }
         for gone in gone {
             for &(pc, _) in &gone.region.entries {
                 for kind in [Kind::Usual, Kind::Careful, Kind::Original] {
-                    let Entry::Occupied(place) = shared.regions.entry((pc, kind)) else { continue };
+                    let Entry::Occupied(place) = shared.regions.at_mut(pc).entry((pc, kind)) else { continue };
                     if Arc::ptr_eq(place.get(), &gone) {
                         place.remove();
                         self.known(&mut shared.linker, pc, kind, None);
@@ -433,7 +515,7 @@ impl Inner {
         loop {
             match self.shared.try_lock() {
                 Ok(shared) => return Some(shared),
-                Err(TryLockError::WouldBlock) if self.closed.load(SeqCst) => {
+                Err(TryLockError::WouldBlock) if self.closed.load(SeqCst) == EMPTYING => {
                     unsafe { self.stop(state) };
                     return None;
                 }
@@ -461,12 +543,13 @@ impl Inner {
         n
     }
 
-    /// The pcs that the regions of the guest's code were compiled for, without their other entries.
+    /// The pcs that the regions of the guest's code were asked for, without their other entries.
     pub(crate) fn begins(&self) -> Vec<u64> {
         let shared = self.shared.lock().unwrap();
         let first =
             |((pc, kind), c): &(&(u64, Kind), &Arc<Compiled>)| *kind == Kind::Usual && c.region.entries[0].0 == *pc;
-        shared.regions.iter().filter(first).filter(|(_, c)| !c.source.pieces.is_empty()).map(|(at, _)| at.0).collect()
+        let known = |c: &Compiled| c.asked && !c.source.pieces.is_empty();
+        shared.regions.iter().filter(first).filter(|(_, c)| known(c)).map(|(at, _)| at.0).collect()
     }
 
     pub(crate) fn hook(&self, pc: u64, hook: Option<Hook>) {
@@ -482,8 +565,20 @@ impl Inner {
         if let Some(shared) = &mut shared {
             // Those with the guest's code there, and the one for the hook before.
             let mut gone = shared.from(pc, pc);
-            gone.extend(shared.regions.get(&(pc, Kind::Usual)).filter(|c| c.source.pieces.is_empty()).cloned());
+            gone.extend(shared.regions.at(pc).get(&(pc, Kind::Usual)).filter(|c| c.source.pieces.is_empty()).cloned());
+            // The code is still the same, so the guest will need them again.
+            let mut again = vec![(pc, Kind::Usual)];
+            for c in &gone {
+                let all = c.region.entries.iter().flat_map(|e| [(e.0, Kind::Usual), (e.0, Kind::Original)]);
+                again.extend(all.filter(|at| shared.regions.at(at.0).get(at).is_some_and(|r| Arc::ptr_eq(r, c))));
+            }
+            let context = gone.iter().find_map(|c| c.context);
+            let any = !gone.is_empty();
             self.remove(shared, gone);
+            if any && self.config.threads > 0 && self.spare(shared) {
+                self.queue().next.push((again, context.unwrap_or_default()));
+                self.more.notify_all();
+            }
         }
     }
 
@@ -514,7 +609,7 @@ impl Inner {
         if age.is_some_and(|age| age != shared.age) {
             return;
         }
-        self.closed.store(true, SeqCst);
+        self.closed.store(EMPTYING, SeqCst);
         for slot in self.slots.lock().unwrap().iter() {
             loop {
                 let state = slot.inside.load(SeqCst);
@@ -526,11 +621,11 @@ impl Inner {
                 std::thread::yield_now();
             }
         }
-        shared.regions.keys().for_each(|(pc, _)| self.table.set(*pc, 0));
+        shared.regions.iter().for_each(|((pc, _), _)| self.table.set(*pc, 0));
         let changes = std::mem::take(&mut shared.changes);
         *shared = Shared { age: shared.age + 1, changes, ..Shared::new(self.config.memory) };
         self.compilers.lock().unwrap().clear();
         self.stats.lock().unwrap().flushes += 1;
-        self.closed.store(false, SeqCst);
+        self.closed.store(OPEN, SeqCst);
     }
 }

@@ -15,13 +15,16 @@ Version 13.0.5 with all fighters, on a modern x86-64 PC. The shaders were prepar
 
 | | |
 | --- | --- |
-| Compiled, nearly all of it ahead | 21 to 24 million instructions, about 210,000 regions |
-| Machine code, and tables | 290 to 330 MB, and 190 to 220 MB |
-| Compiling | about 40 s of processor time on 12 threads with low priority |
-| Longest region | 37 to 60 ms, on a thread of its own |
-| Frames of a fight that took over 25 ms, in four runs | 0, 1, 2 and 0 of 1,798; the longest took 42 ms |
+| Compiled, nearly all of it ahead | 47 to 50 million instructions, about 207,000 regions |
+| Machine code, and tables | 360 to 390 MB, and 165 to 180 MB |
+| Compiling | 45 to 48 s of processor time on 12 threads with low priority |
+| Longest region | 5 to 10 ms, on a thread of its own |
+| How long a fight of 1,800 frames waits for code | 6 to 11 ms in total, or 39 to 50 ms at the first start |
+| Frames of that fight that took over 25 ms, in eight runs | 0 to 3; the longest took 39 ms |
 
-One of the four was a first start, with no list from an earlier run. It had no slow frame in the fight.
+A small function counts in every region that it is compiled into. Four of the eight were first starts, with no list from an
+earlier run. [The guest should not wait](engine.md#the-guest-should-not-wait) compares that with the version before. None of
+the slow frames waited that long for code, and their cause is not known.
 
 - **Every fighter but the three Miis** played, on 24 stages, most of them with their Final Smash. Four matches in a row in one
   start work too.
@@ -75,12 +78,36 @@ by default and gives 346 frames a second (343 to 351), and 366 (358 to 371) reco
 **Drawing is the next limit.** With that, a frame takes 2.8 ms, and the thread that draws is busy for 2.4 ms of them (2.3 to
 2.5). So compiled code alone can bring about 15% more at most.
 
-**Two changes to the compiled code did not help** and are not in Dragoon. In five runs each, in turns, the version without
-them had 353 frames a second (331 to 372):
+### Since then
 
-- **Not counting cycles,** which nobody needs here, and one more register for the guest: 348 (330 to 373).
-- **Also blocks in the order of the guest's code,** with registers written back once before a branch and not on both sides:
-  335 (318 to 347).
+**Compiled code is 7% faster,** and [the game waits far less for code](engine.md#the-guest-should-not-wait). Fights without a
+limit in turns with the version before, 12 of each, or 16 for the cycles:
+
+| | Before | Now |
+| --- | --- | --- |
+| A frame with nothing drawn | 1.63 ms (1.57 to 1.69) | **1.50 ms** (1.48 to 1.55) |
+| Cycles of the main thread for it | 7.80 million (7.65 to 8.13) | **7.32 million** (7.10 to 7.50) |
+| A frame with everything drawn | 2.46 ms (2.28 to 2.54) | 2.42 ms (2.32 to 2.53) |
+
+This comes from [calls that ask less](x64.md#calls-when-nobody-counts), and all fights went move for move as before. Rollback
+gains less than the runs differ: going back two frames and catching up took 9.59 ms (9.22 to 9.79) and not 9.67 (9.30 to
+10.32), in four runs each.
+
+**Rollback stays exact.** A fight with 98 rollbacks of four frames, and one with 85 of six, gave the same fighters and random
+numbers in every settled frame as the old version without any rollback. All memory was as saved after each of 100 loads.
+
+**The renderer was slower than it had to be on Linux.** The one for Vulkan read the game's memory with 5,700 system calls a
+frame, because the game may have given some of it back. Now a single instruction copies it, and the handler for faults goes on
+behind that one. In three fights each, a drawn frame took 2.32 ms (2.31 to 2.33) and not 5.01 (4.98 to 5.03). The table's
+last row has this in both versions.
+
+**Changes to the compiled code that did not help** and are not in Dragoon:
+
+- **Not counting cycles,** which nobody needs here, as long as calls stay as they are.
+- **Blocks in the order of the guest's code,** and registers written back once before a branch and not on both sides.
+- **Calls of library functions straight to them,** past the stub that the linker made.
+- **Shorter jumps, and constants near the code** that uses them.
+- **Leaving out the question whether a computed jump has a target** in the table of links.
 
 ## Speed of small programs
 
@@ -139,6 +166,5 @@ The real game then showed four mistakes that no test had:
 
 ## Not known
 
-- Whether real plugins work, and rollback. The state is in one structure per thread, as for the recompiled code, but nobody
-  has tried to go back.
+- Whether real plugins work.
 - How it sounds: all runs were silent. Nobody has played it by hand for long either.

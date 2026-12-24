@@ -9,7 +9,7 @@ use dragoon_ir::guest::*;
 use dragoon_ir::hash::Map;
 use dragoon_ir::ir::*;
 use dragoon_ir::verify::verify;
-use dragoon_ir::{Function, Guest, Shape};
+use dragoon_ir::{Around, Function, Guest, Shape};
 use dragoon_runtime::os::{Reserved, Rights};
 use dragoon_runtime::{Backend, Entry, Exit, Handlers, Layout, Loaded, Region, Setup, Why};
 use dragoon_x64::{Compiler, Tuning};
@@ -58,6 +58,7 @@ pub fn layout() -> Layout {
         stop: None,
         links: None,
         patch: false,
+        counts: true,
         calls: None,
     }
 }
@@ -274,7 +275,21 @@ impl Runner {
     }
 
     pub fn lift(&self, code: &Map<u64, u32>, pc: u64, shape: Shape, flags: FlagsAt) -> Function {
-        let mut f = lift(&self.guest, &|pc| code.get(&pc).copied(), pc, shape, flags);
+        self.lift_in(code, &Around::NONE, &Map::default(), pc, shape, flags)
+    }
+
+    /// The same with other regions around, and with the tables of switches.
+    pub fn lift_in(
+        &self,
+        code: &Map<u64, u32>,
+        around: &Around,
+        data: &Map<u64, u32>,
+        pc: u64,
+        shape: Shape,
+        flags: FlagsAt,
+    ) -> Function {
+        let [code, data] = [code, data].map(|words| |at| words.get(&at).copied());
+        let mut f = lift(&self.guest, &code, around, &data, pc, shape, flags);
         if self.marks.is_some() && shape.follow {
             dragoon_ir::checks::merge(&self.guest, &mut f, &|_| false);
         }

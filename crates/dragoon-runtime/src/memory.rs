@@ -46,6 +46,11 @@ impl Arena {
         Arc::new(Self { space, first, size, taken: AtomicUsize::new(0) })
     }
 
+    /// Bytes that no piece has yet.
+    pub fn left(&self) -> usize {
+        self.size - self.taken.load(Relaxed)
+    }
+
     /// Takes a piece of `size` bytes, a multiple of 32, if there is as much left.
     pub fn take(self: &Arc<Self>, size: usize) -> Option<Memory> {
         assert_eq!(size % 32, 0);

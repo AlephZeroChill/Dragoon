@@ -154,6 +154,44 @@ fn unusual_numbers() {
     assert_eq!(known, 2 * (24 + 9 + 9 + 4));
 }
 
+/// Whole numbers that have more bits than a floating-point number are rounded once, to even. Half of one, one bit less and one
+/// bit more tell that apart from everything else, and random numbers seldom are any of them.
+#[test]
+fn large_whole_numbers() {
+    let mut numbers = vec![0];
+    for (top, digits) in (0..64).flat_map(|top| [(top, 24), (top, 53)]) {
+        let half = if top >= digits { 1u64 << (top - digits) } else { 0 };
+        for (last, more) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let x = (1 << top) + last * 2 * half + half;
+            numbers.extend([x, x.wrapping_add(more), x.wrapping_sub(more)].map(|x| [x, x.wrapping_neg()]).concat());
+        }
+    }
+    let mut runner = Runner::new(20_003, false);
+    let memory = Copy::new(&runner.ram);
+    for (wide, double, unsigned) in (0..8).map(|i| (i & 1 != 0, i & 2 != 0, i & 4 != 0)) {
+        // scvtf or ucvtf of x1 or w1 to d0 or s0
+        let w = 0x1e22_0020 | u32::from(wide) << 31 | u32::from(double) << 22 | u32::from(unsigned) << 16;
+        let f = runner.lift(&Map::from_iter([(0x1000, w)]), 0x1000, Shape::BEST, FlagsAt::Ends);
+        let region = runner.compile(&f);
+        for &x in &numbers {
+            let want = match (wide, double, unsigned) {
+                (true, true, true) => (x as f64).to_bits(),
+                (true, true, false) => (x as i64 as f64).to_bits(),
+                (true, false, true) => (x as f32).to_bits().into(),
+                (true, false, false) => (x as i64 as f32).to_bits().into(),
+                (false, true, true) => f64::from(x as u32).to_bits(),
+                (false, true, false) => f64::from(x as i32).to_bits(),
+                (false, false, true) => (x as u32 as f32).to_bits().into(),
+                (false, false, false) => (x as i32 as f32).to_bits().into(),
+            };
+            let (mut one, mut other) = (state(x), state(x));
+            assert_eq!(one.step(&memory, w), Step::Done);
+            runner.run(&region, &mut other);
+            assert_eq!([one.v[0], other.v[0]], [want.into(); 2], "{w:08x} of {x:#x}");
+        }
+    }
+}
+
 /// Shifts of every lane by every number in the other one, with and without sign, whose upper bits must not matter. Compiled code
 /// must agree with the interpreter, and that with the manual.
 #[test]

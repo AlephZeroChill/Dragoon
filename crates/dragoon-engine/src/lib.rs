@@ -16,13 +16,13 @@ mod table;
 
 use dragoon_ir::guest::{Helper, HelperId, Reg};
 use dragoon_ir::ir::{Leave, Type};
-use dragoon_ir::{Function, Guest, Shape};
+use dragoon_ir::{Around, Function, Guest, Shape};
 use dragoon_runtime::*;
 use regions::{Alone, Compiler, Shared};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -44,11 +44,12 @@ pub trait Decoder: Send + Sync {
     unsafe fn context(&self, state: *const u8) -> Context;
 
     /// The region that starts at `pc`. If there is no context, it must do without anything that depends on it. It must not
-    /// follow code that `fetch` does not give.
+    /// follow code that `fetch` does not give. `around` is for [`dragoon_ir::Outline::new`].
     fn lift(
         &self,
         guest: &Guest,
         fetch: &dyn Fn(u64) -> Option<u32>,
+        around: &Around,
         context: Option<&Context>,
         pc: u64,
         shape: Shape,
@@ -155,6 +156,10 @@ pub struct Stats {
     pub time: Duration,
     /// The longest time for one region.
     pub longest: Duration,
+    /// Regions that the guest had to wait for, because they were not compiled ahead.
+    pub late: u64,
+    /// How long it waited, on all of its threads together.
+    pub late_time: Duration,
     /// How often [`Engine::run`] entered compiled code.
     pub entered: u64,
     /// Regions waiting to be compiled ahead of time.
@@ -169,16 +174,41 @@ struct Slot {
     entered: AtomicU64,
 }
 
+/// Where the guest goes on after a region.
+type Onward = (Vec<(u64, Kind)>, Context);
+
 /// Regions to compile ahead of time.
 #[derive(Default)]
 struct Queue {
+    /// Where the guest goes on after each region that it had to wait for.
+    next: Vec<Onward>,
+    /// What the emulator wants.
     todo: VecDeque<(u64, Context)>,
+    /// Where those go on. All functions' beginnings come first, as the guest is more likely to need them soon.
+    later: VecDeque<Onward>,
     busy: usize,
     end: bool,
 }
 
+impl Queue {
+    fn left(&self) -> usize {
+        self.next.len() + self.todo.len() + self.later.len()
+    }
+}
+
+/// Whom a region is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum For {
+    /// The guest, which waits for it. The number says how often one for the same pc was out of date before it was ready.
+    Guest(u32),
+    /// The emulator, which wants it ahead of time.
+    Emulator,
+    /// Another region, which goes on there.
+    Region,
+}
+
 /// What makes a region at a pc differ from the others there.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 enum Kind {
     /// The one that others go to: the guest's code, or a hook.
     Usual,
@@ -187,6 +217,16 @@ enum Kind {
     /// The guest's code where a hook is. Only its first instruction.
     Original,
 }
+
+/// How many bytes of guest code further on a pc may be to get into the same region.
+const REACH: u64 = 1 << 16;
+
+/// In [`Inner::closed`]: anybody may enter compiled code.
+const OPEN: u8 = 0;
+/// Somebody is telling the others to leave it once.
+const PASSING: u8 = 1;
+/// All regions are about to go.
+const EMPTYING: u8 = 2;
 
 struct Inner {
     /// Tells engines apart, for each thread's list of its slots.
@@ -205,8 +245,9 @@ struct Inner {
     alone: RwLock<Alone>,
     shared: Mutex<Shared>,
     compilers: Mutex<Vec<Compiler>>,
-    /// Whether compiled code must not be entered now. Whoever closes it holds `shared`.
-    closed: AtomicBool,
+    /// Whether compiled code must not be entered now, and why: [`OPEN`], [`PASSING`] or [`EMPTYING`]. Whoever closes it holds
+    /// `shared`.
+    closed: AtomicU8,
     slots: Mutex<Vec<Arc<Slot>>>,
     stats: Mutex<Stats>,
     queue: Mutex<Queue>,
@@ -253,7 +294,7 @@ impl Engine {
             stop,
             alone: RwLock::default(),
             compilers: Mutex::default(),
-            closed: AtomicBool::new(false),
+            closed: AtomicU8::new(OPEN),
             slots: Mutex::default(),
             stats: Mutex::default(),
             queue: Mutex::default(),
@@ -308,21 +349,21 @@ impl Engine {
         self.inner.invalidate(start, bytes, true)
     }
 
-    /// Compiles regions at these pcs on other threads, unless there are some already.
+    /// Compiles regions at these pcs on other threads, unless there are some already, and those where these go on.
     pub fn precompile(&self, pcs: impl Iterator<Item = u64>, context: Context) {
         self.inner.queue().todo.extend(pcs.map(|pc| (pc, context)));
         self.inner.more.notify_all();
     }
 
-    /// The pcs that regions were compiled for, of those that there are now and in no order. An emulator may keep them to
-    /// compile ahead the next time.
+    /// The pcs that the guest or [`Self::precompile`] wanted regions for, of those that there are now and in no order. An
+    /// emulator may keep them to compile ahead the next time.
     pub fn regions(&self) -> Vec<u64> {
         self.inner.begins()
     }
 
     /// Waits until everything for [`Self::precompile`] is done.
     pub fn wait(&self) {
-        let busy = |q: &mut Queue| !(q.todo.is_empty() && q.busy == 0) && !self.threads.is_empty();
+        let busy = |q: &mut Queue| (q.left() > 0 || q.busy > 0) && !self.threads.is_empty();
         drop(self.inner.done.wait_while(self.inner.queue(), busy).unwrap());
     }
 
@@ -336,7 +377,7 @@ impl Engine {
         let mut s = *self.inner.stats.lock().unwrap();
         s.entered = self.inner.slots.lock().unwrap().iter().map(|s| s.entered.load(Relaxed)).sum();
         let queue = self.inner.queue();
-        s.waiting = (queue.todo.len() + queue.busy) as u64;
+        s.waiting = (queue.left() + queue.busy) as u64;
         s
     }
 
@@ -351,7 +392,7 @@ impl Drop for Engine {
         {
             let mut queue = self.inner.queue();
             queue.end = true;
-            queue.todo.clear();
+            (queue.next, queue.todo, queue.later) = Default::default();
         }
         self.inner.more.notify_all();
         self.threads.drain(..).for_each(|t| drop(t.join()));
@@ -370,30 +411,62 @@ impl Inner {
         }
         let mut queue = self.queue();
         loop {
-            queue = self.more.wait_while(queue, |q| q.todo.is_empty() && !q.end).unwrap();
+            queue = self.more.wait_while(queue, |q| q.left() == 0 && !q.end).unwrap();
             // Several at once. The next ones are often near this one, and threads that compile neighbors at the same time do
             // not see where the other's region begins: both regions would have the same code in them.
-            let n = (queue.todo.len() / (2 * self.config.threads)).clamp(1, 64).min(queue.todo.len());
-            let some: Vec<_> = queue.todo.drain(..n).collect();
-            queue.busy += n;
-            for (pc, context) in some {
+            let some = |all: usize| (all / (2 * self.config.threads)).clamp(1, 64).min(all);
+            let (some, whom): (Vec<Onward>, _) = if let Some(next) = queue.next.pop() {
+                (vec![next], For::Region)
+            } else if !queue.todo.is_empty() {
+                let n = some(queue.todo.len());
+                let one = |(pc, context)| (vec![(pc, Kind::Usual)], context);
+                (queue.todo.drain(..n).map(one).collect(), For::Emulator)
+            } else {
+                let n = some(queue.later.len());
+                (queue.later.drain(..n).collect(), For::Region)
+            };
+            queue.busy += some.len();
+            for (pcs, context) in some {
                 if queue.end {
                     return;
                 }
                 drop(queue);
-                if self.table.get(pc) == Some(0) {
-                    self.build(pc, Kind::Usual, Some(context), 0);
-                }
+                let left = self.cover(pcs, context, whom);
                 queue = self.queue();
+                if !left.is_empty() {
+                    queue.later.push_back((left, context));
+                }
                 queue.busy -= 1;
             }
-            if queue.todo.is_empty() && queue.busy == 0 {
+            if queue.left() == 0 && queue.busy == 0 {
                 self.done.notify_all();
             }
             if queue.end {
                 return;
             }
         }
+    }
+
+    /// Compiles these regions if there are none, and those where they go on. That ends, because each pc gets one at most.
+    /// But after the first one for the emulator, it gives where that goes on.
+    fn cover(&self, pcs: Vec<(u64, Kind)>, context: Context, whom: For) -> Vec<(u64, Kind)> {
+        let mut rest: BTreeSet<_> = pcs.into_iter().collect();
+        while let Some((pc, kind)) = rest.pop_first() {
+            if !self.lacks(pc, kind) {
+                continue;
+            }
+            if self.queue().end {
+                break;
+            }
+            let near = rest.range(..(pc.saturating_add(REACH), kind)).filter(|r| r.1 == Kind::Usual);
+            let near: Vec<u64> = near.map(|r| r.0).filter(|&pc| self.lacks(pc, Kind::Usual)).collect();
+            let onward = self.build(pc, kind, &near, Some(context), whom).unwrap_or_default();
+            if whom == For::Emulator {
+                return onward;
+            }
+            rest.extend(onward);
+        }
+        vec![]
     }
 
     /// The way into compiled code. Only for a thread that counts as inside.
@@ -425,7 +498,7 @@ impl Inner {
     /// in one order that all threads agree on.
     fn enter(&self, slot: &Slot, state: *mut u8) -> bool {
         slot.inside.store(state, SeqCst);
-        if self.closed.load(SeqCst) {
+        if self.closed.load(SeqCst) != OPEN {
             self.leave(slot);
             return false;
         }
@@ -436,7 +509,7 @@ impl Inner {
     /// byte, so this waits until it has.
     fn leave(&self, slot: &Slot) {
         slot.inside.store(std::ptr::null_mut(), SeqCst);
-        if self.closed.load(SeqCst) {
+        if self.closed.load(SeqCst) != OPEN {
             drop(self.shared.lock().unwrap());
         }
     }
@@ -481,8 +554,14 @@ impl Inner {
                     kind = Kind::Original;
                 }
                 Why::Left(Leave::Stop(reason)) => return Event::Hook(reason),
+                // Leaving may also have been in place of a poll, or for want of room for another call.
+                Why::Left(_) | Why::Deadline if layout.limit().is_some() => {
+                    if unsafe { AtomicU8::from_ptr(state.offset(self.stop as isize)) }.swap(0, Relaxed) != 0 {
+                        return Event::Stopped;
+                    }
+                }
                 Why::Left(_) => {}
-                Why::Deadline if at(layout.cycles) > at(layout.deadline) => return Event::Deadline,
+                Why::Deadline if layout.counts && at(layout.cycles) > at(layout.deadline) => return Event::Deadline,
                 Why::Deadline => {
                     unsafe { AtomicU8::from_ptr(state.offset(self.stop as isize)) }.store(0, Relaxed);
                     return Event::Stopped;

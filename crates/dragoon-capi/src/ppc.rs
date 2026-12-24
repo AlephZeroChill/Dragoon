@@ -1,7 +1,7 @@
 use crate::{Compute, Options, x64};
 use dragoon_engine::{Context, Decoder, Engine};
 use dragoon_ir::guest::{Space, Storage};
-use dragoon_ir::{Function, Guest, Shape, Type};
+use dragoon_ir::{Around, Function, Guest, Shape, Type};
 use dragoon_ppc::Offsets;
 
 /// 32-bit PowerPC code with paired singles, for the engine.
@@ -36,11 +36,12 @@ impl Decoder for Decode {
         &self,
         guest: &Guest,
         fetch: &dyn Fn(u64) -> Option<u32>,
+        around: &Around,
         context: Option<&Context>,
         pc: u64,
         shape: Shape,
     ) -> Function {
-        dragoon_ppc::lift(guest, &|pc| fetch(pc.into()), context.copied(), pc as u32, shape)
+        dragoon_ppc::lift(guest, &|pc| fetch(pc.into()), around, context.copied(), pc as u32, shape)
     }
 }
 

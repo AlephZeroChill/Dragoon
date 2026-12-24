@@ -78,6 +78,22 @@ pub fn merge(f: &mut Function, least: f64) -> bool {
     true
 }
 
+/// Takes all counting of cycles out of a region, for emulators that have no use for it. Its polls are only there for other
+/// threads then, so whoever runs it must never let the deadline pass. `ends` says that the backend looks for them itself when it
+/// leaves a region: polls right before that go as well.
+pub fn uncount(f: &mut Function, ends: bool) {
+    for b in &mut f.blocks {
+        b.insts.retain(|v| !matches!(f.insts[v.0 as usize].op, Op::Tick(_)));
+        let last = b.insts.last().map(|v| f.insts[v.0 as usize].op);
+        if let (true, Term::Leave(Leave::Jump | Leave::Call(_) | Leave::Return, _), Some(Op::Poll { .. })) =
+            (ends, &b.term, last)
+        {
+            b.insts.pop();
+        }
+    }
+    f.snaps.iter_mut().for_each(|s| s.cycles = 0);
+}
+
 /// Counts cycles as late as possible: before a poll, where paths join, or when the region ends. Exits on the way have them
 /// pending.
 fn late(f: &mut Function, cfg: &Cfg) {

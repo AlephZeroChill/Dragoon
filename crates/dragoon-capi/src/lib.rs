@@ -46,6 +46,7 @@ pub struct Options {
     pub memory: u64,
     pub threads: u32,
     pub margin: bool,
+    pub uncounted: bool,
     pub begin: Option<Begin>,
 }
 
@@ -87,6 +88,8 @@ pub struct Stats {
     pub longest: u64,
     pub entered: u64,
     pub waiting: u64,
+    pub late: u64,
+    pub late_nanoseconds: u64,
 }
 
 /// `dragoon_compute`.
@@ -112,6 +115,7 @@ fn x64(decoder: Box<dyn Decoder>, options: &Options, start: u64, helpers: Vec<Co
         stop: Some(at.stop),
         links: Some(Links::Direct(Direct { table: at.table, start, count: 1 << 30, shift: 2 })),
         patch: true,
+        counts: !options.uncounted,
         calls: (at.calls != 0).then_some(at.calls),
     };
     let config = Config {
@@ -253,6 +257,8 @@ pub extern "C" fn dragoon_get_stats(engine: &Engine) -> Stats {
         longest: s.longest.as_nanos() as u64,
         entered: s.entered,
         waiting: s.waiting,
+        late: s.late,
+        late_nanoseconds: s.late_time.as_nanos() as u64,
     }
 }
 

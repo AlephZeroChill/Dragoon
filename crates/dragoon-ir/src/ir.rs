@@ -580,6 +580,9 @@ pub struct Function {
     /// The pcs of the guest instructions in it, sorted. Functions compiled into their callers are not listed. An emulator can
     /// use this to tell new code from code that only lacks an entry.
     pub code: Vec<u64>,
+    /// Pcs where the guest probably goes on some time after it has left the region, besides those that its exits name. They
+    /// only help to compile ahead.
+    pub onward: Vec<u64>,
 }
 
 impl Function {

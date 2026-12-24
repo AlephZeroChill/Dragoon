@@ -159,6 +159,9 @@ pub(crate) enum M {
 /// Where helpers want their arguments. The state structure and the exit come before them.
 const ARGS: [u8; 4] = [RDX, RCX, R8, R9];
 
+/// With a [`Layout::limit`](dragoon_runtime::Layout::limit), a guest return has its pc here.
+pub(crate) const RETURN: u8 = RAX;
+
 /// Which memory an access is for.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Target {
@@ -928,6 +931,10 @@ impl Lower<'_> {
                 Term::Leave(how, s) => {
                     let mut ops = vec![];
                     self.exit(*s, &mut ops, true);
+                    let (snap, _) = f.snap(*s);
+                    if let (Leave::Return, Pc::Value(_), Some(_)) = (*how, snap.pc, self.s.layout.limit()) {
+                        ops[0] = Operand::reg_fixed_use(ops[0].vreg(), int(RETURN));
+                    }
                     self.push(M::Leave(*how, *s), &ops);
                 }
                 Term::Jump(e) => {
