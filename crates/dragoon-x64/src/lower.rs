@@ -1821,6 +1821,8 @@ impl Lower<'_> {
             VBin::MaxU => (v::MAX_U[i], true),
             VBin::Eq => (v::EQ[i], true),
             VBin::GtS => (v::GT[i], false),
+            VBin::Shl => (v::SHL_BY[usize::from(double)], false),
+            VBin::ShrU => (v::SHR_BY[usize::from(double)], false),
             VBin::FMin => (v::float(v::FMIN, double), false),
             _ => (v::float(v::FMAX, double), false),
         };

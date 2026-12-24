@@ -379,6 +379,17 @@ fn pairs(l: Lane) -> Vec<[u128; 2]> {
     list.chunks(l.count() as usize).map(|x| [join(x, |p| p.0), join(x, |p| p.1)]).collect()
 }
 
+/// Every special number with numbers to shift it by: some below the width, and more around it than a lane has bits.
+fn shifts(l: Lane) -> Vec<[u128; 2]> {
+    let all = special(l);
+    let by = [0, 1, 8, 16, 31, 32, 33, 47, 63, 64, 65, 128, 255, 256];
+    let (n, count) = (all.len(), l.count() as usize);
+    // Neighbors differ in both.
+    let list: Vec<_> = (0..n * by.len()).map(|i| (all[i % n], by[(i / n + i) % by.len()])).collect();
+    let join = |x: &[(u64, u64)], of: fn(&(u64, u64)) -> u64| dragoon_ir::sem::join(l, x.iter().map(of));
+    list.chunks(count).map(|x| [join(x, |p| p.0), join(x, |p| p.1)]).collect()
+}
+
 fn vbins() -> impl Iterator<Item = (VBin, Lane)> {
     use VBin::*;
     let float = [FAdd, FSub, FMul, FDiv, FMin, FMax, FEq, FLt, FLe, FUn];
@@ -390,6 +401,8 @@ fn vbins() -> impl Iterator<Item = (VBin, Lane)> {
         with(Lane::L16, &[Mul]),
         with(Lane::L32, &small),
         with(Lane::L32, &[Mul]),
+        with(Lane::L32, &[Shl, ShrU]),
+        with(Lane::L64, &[Shl, ShrU]),
         with(Lane::L32, &float),
         with(Lane::L64, &[Add, Sub, Eq, GtS, MulLowS, MulLowU]),
         with(Lane::L64, &float),
@@ -438,9 +451,11 @@ fn operations() {
         for (op, l) in vbins() {
             let (mut b, x, y, _) = new();
             let results = [b.vbin(op, l, x, y), b.vbin(op, l, y, x), b.vbin(op, l, x, x)];
-            go(&done(b, &results), &mut two(l));
+            let by = if let VBin::Shl | VBin::ShrU = op { shifts(l) } else { vec![] };
+            go(&done(b, &results), &mut two(l).chain(by.iter().map(|&[a, b]| [a, b, 0])));
             // With constants, and with the results of others that may join it.
-            for [c, _] in pairs(l).into_iter().step_by(29).chain([[0, 0], [u128::MAX, 0]]) {
+            let by = by.iter().step_by(9).map(|&[_, c]| [c, 0]);
+            for [c, _] in pairs(l).into_iter().step_by(29).chain([[0, 0], [u128::MAX, 0]]).chain(by) {
                 let (mut b, x, y, _) = new();
                 let c = b.vector(c);
                 let mut results = vec![b.vbin(op, l, x, c), b.vbin(op, l, c, x)];

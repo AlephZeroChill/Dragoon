@@ -32,6 +32,8 @@ pub(crate) enum Same {
     SubFull(bool),
     Greater(bool),
     NotLess(bool),
+    /// To the left by the lowest byte of the other lane, or to the right if that is negative.
+    Shift(bool),
     Max(bool),
     Min(bool),
     Apart(bool),
@@ -794,6 +796,7 @@ fn integer(op: u32, u: bool, l: Lane) -> Option<Same> {
         5 => SubFull(s),
         6 => Greater(s),
         7 => NotLess(s),
+        8 => Shift(s),
         12 if small => Max(s),
         13 if small => Min(s),
         14 if small => Apart(s),
@@ -1145,7 +1148,7 @@ fn lowest(w: Word) -> Option<Simd> {
             }
             26 if u && w.bit(23) => (Same::FApart, float(w)),
             1 | 5 => (integer(op, u, l)?, l),
-            6 | 7 | 16 | 17 if l == Lane::L64 => (integer(op, u, l)?, l),
+            6..=8 | 16 | 17 if l == Lane::L64 => (integer(op, u, l)?, l),
             _ => return None,
         };
         return Some(Simd::Same { op, l, size, d, n, m: With::Reg(m) });

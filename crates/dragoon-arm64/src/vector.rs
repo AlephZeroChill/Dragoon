@@ -674,6 +674,81 @@ impl Lift<'_> {
         self.lanes(VBin::Sub, l, max, min)
     }
 
+    /// Each lane shifted to the left by the lowest byte of the lane in `by`, or to the right if that is negative.
+    fn shifted(&mut self, l: Lane, signed: bool, v: Value, by: Value) -> Value {
+        if !signed {
+            return self.shifted_unsigned(l, v, by);
+        }
+        // Negative numbers that go to the right turn all their bits before and after, so that zeros come in as ones.
+        let zero = self.b.vector(0);
+        let right = self.rightward(l, by);
+        let turn = self.lanes(VBin::GtS, l, zero, v);
+        let turn = self.and(turn, right);
+        let v = self.xor(v, turn);
+        let v = self.shifted_unsigned(l, v, by);
+        self.xor(v, turn)
+    }
+
+    /// Lanes whose lowest byte is negative, as a mask.
+    fn rightward(&mut self, l: Lane, by: Value) -> Value {
+        let by = if l == Lane::L8 { by } else { self.b.vshift(VShift::Shl, l, by, l.bits() as u8 - 8) };
+        let zero = self.b.vector(0);
+        self.lanes(VBin::GtS, l, zero, by)
+    }
+
+    fn shifted_unsigned(&mut self, l: Lane, v: Value, by: Value) -> Value {
+        match l {
+            Lane::L8 => {
+                // Products with powers of two have the byte shifted to the left in their lower half, and shifted to the right in
+                // their upper one. From -8 to 7 there is a power for each, and the others give zero as they should.
+                let eight = self.all(l, 8);
+                let index = self.lanes(VBin::Add, l, by, eight);
+                let powers = self.b.vector(u128::from_le_bytes(std::array::from_fn(|i| 1 << (i % 8))));
+                let factor = self.b.lookup(powers, index);
+                let low = self.all(Lane::L16, 0xff);
+                let [even, odd] = [false, true].map(|odd| {
+                    let [a, b] = [v, factor].map(|x| match odd {
+                        false => self.and(x, low),
+                        true => self.b.vshift(VShift::ShrU, Lane::L16, x, 8),
+                    });
+                    self.lanes(VBin::Mul, Lane::L16, a, b)
+                });
+                let [lower, upper] = [0, 1].map(|half| self.pick(even, odd, |i| i / 2 * 2 + i % 2 * 16 + half));
+                let right = self.rightward(l, by);
+                self.choose(right, upper, lower)
+            }
+            Lane::L16 => {
+                // Every other lane as below, in lanes twice as wide. The other half is cleared before, so that nothing of it comes
+                // in, and after, because the lane spills into it.
+                let twice = Lane::L32;
+                let (zero, byte) = (self.b.vector(0), self.all(twice, 0xff));
+                let back = self.lanes(VBin::Sub, l, zero, by);
+                let [even, odd] = [false, true].map(|odd| {
+                    let part = self.all(twice, if odd { 0xffff_0000 } else { 0xffff });
+                    let [left, right] = [by, back].map(|x| {
+                        let x = if odd { self.b.vshift(VShift::ShrU, twice, x, 16) } else { x };
+                        self.and(x, byte)
+                    });
+                    let alone = self.and(v, part);
+                    let left = self.lanes(VBin::Shl, twice, alone, left);
+                    let right = self.lanes(VBin::ShrU, twice, alone, right);
+                    let both = self.or(left, right);
+                    self.and(both, part)
+                });
+                self.or(even, odd)
+            }
+            _ => {
+                // Of a number and its opposite, one is the shift, and the other is too large for a lane or also zero.
+                let (zero, byte) = (self.b.vector(0), self.all(l, 0xff));
+                let back = self.lanes(VBin::Sub, l, zero, by);
+                let [left, right] = [by, back].map(|x| self.and(x, byte));
+                let left = self.lanes(VBin::Shl, l, v, left);
+                let right = self.lanes(VBin::ShrU, l, v, right);
+                self.or(left, right)
+            }
+        }
+    }
+
     fn same(&mut self, op: Same, l: Lane, a: Value, b: Value, d: u8) -> Value {
         let half = |signed: bool| if signed { VShift::ShrS } else { VShift::ShrU };
         match op {
@@ -700,6 +775,7 @@ impl Lift<'_> {
                 let less = self.greater(l, signed, b, a);
                 self.not(less)
             }
+            Same::Shift(signed) => self.shifted(l, signed, a, b),
             Same::Max(true) => self.lanes(VBin::MaxS, l, a, b),
             Same::Max(false) => self.lanes(VBin::MaxU, l, a, b),
             Same::Min(true) => self.lanes(VBin::MinS, l, a, b),

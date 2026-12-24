@@ -151,6 +151,9 @@ pub(crate) mod v {
     pub const MAX_U: [V; 3] = [int(0xde), more(0x3e), more(0x3f)];
     pub const EQ: [V; 4] = [int(0x74), int(0x75), int(0x76), more(0x29)];
     pub const GT: [V; 4] = [int(0x64), int(0x65), int(0x66), more(0x37)];
+    /// Shifts by a number in each lane, for lanes of 32 and 64 bits.
+    pub const SHL_BY: [V; 2] = [more(0x47), wide(0x66, M0F38, 0x47)];
+    pub const SHR_BY: [V; 2] = [more(0x45), wide(0x66, M0F38, 0x45)];
     pub const ADD_SAT_U8: V = int(0xdc);
     pub const AND: V = op(NONE, M0F, 0x54);
     /// Not the first, and the second.

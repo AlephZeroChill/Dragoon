@@ -199,6 +199,10 @@ pub enum VBin {
     Eq,
     GtS,
     /// From here on, lanes have 32 or 64 bits.
+    ///
+    /// Shifts by the whole lane of the other vector, without a sign. From the width on, the result is zero.
+    Shl,
+    ShrU,
     FAdd,
     FSub,
     FMul,

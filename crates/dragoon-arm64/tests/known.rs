@@ -154,6 +154,59 @@ fn unusual_numbers() {
     assert_eq!(known, 2 * (24 + 9 + 9 + 4));
 }
 
+/// Shifts of every lane by every number in the other one, with and without sign, whose upper bits must not matter. Compiled code
+/// must agree with the interpreter, and that with the manual.
+#[test]
+fn shifts_by_lanes() {
+    const MANY: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+    let mut runner = Runner::new(20_002, false);
+    let memory = Copy::new(&runner.ram);
+    let mut forms = 0;
+    // One number, half a register, and a whole one.
+    for (form, size, sign) in (0..3).flat_map(|f| (0..4).flat_map(move |s| [(f, s, false), (f, s, true)])) {
+        let bits = 8 << size;
+        // v0, v1, v2
+        let w = [0x5e22_4420, 0x0e22_4420, 0x4e22_4420][form] | size << 22 | u32::from(!sign) << 29;
+        let known = state(0).step(&memory, w) == Step::Done;
+        // Lanes of 64 bits fill a register or are alone, and others are never alone.
+        assert_eq!(known, (size == 3) == (form == 0) || form == 2, "{w:08x}");
+        if !known {
+            continue;
+        }
+        forms += 1;
+        let f = runner.lift(&Map::from_iter([(0x1000, w)]), 0x1000, Shape::BEST, FlagsAt::Ends);
+        assert!(!f.blocks[0].insts.is_empty(), "{w:08x} is left to the interpreter");
+        let region = runner.compile(&f);
+        let used = if form == 0 { 1 } else { (64 << (form - 1)) / bits };
+        let low = |x: u128| x & u128::MAX >> (128 - bits);
+        for by in 0..256 {
+            for value in [MANY, !MANY, 0, !0, 1 << 63, MANY.rotate_left(37), 0x8001_7ffe_807f_01fe * (1 << 64 | 1)] {
+                let mut want = state(0);
+                want.v[1] = value;
+                // Neighbors are shifted by other numbers, and above the lowest byte is anything.
+                want.v[2] = (0..128 / bits).fold(0, |v, i| {
+                    let more = low(MANY >> (i * 5)) & !0xff;
+                    v | (more | u128::from(by as u8 ^ (i * 0x55) as u8)) << (i * bits)
+                });
+                let mut got = want;
+                want.step(&memory, w);
+                runner.run(&region, &mut got);
+                assert_eq!(differences(&want, &got), "", "{w:08x} with {value:x} by {:x}", want.v[2]);
+                let expected = (0..used).fold(0, |v, i| {
+                    let x = low(value >> (i * bits));
+                    let x = if sign { (x << (128 - bits)) as i128 >> (128 - bits) } else { x as i128 };
+                    // Halving one step at a time, or doubling.
+                    let n = i32::from((by as u8 ^ (i * 0x55) as u8) as i8);
+                    let step = |x: i128, _| if n < 0 { x.div_euclid(2) } else { x.wrapping_mul(2) };
+                    v | low((0..n.abs()).fold(x, step) as u128) << (i * bits)
+                });
+                assert_eq!(want.v[0], expected, "{w:08x} with {value:x} by {:x}", want.v[2]);
+            }
+        }
+    }
+    assert_eq!(forms, 2 * (1 + 3 + 4));
+}
+
 /// What the interpreter does not know, the decoder must not know either.
 #[test]
 fn unknown_instructions() {

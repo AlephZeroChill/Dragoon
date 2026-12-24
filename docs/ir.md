@@ -145,6 +145,7 @@ the rest from them. `and`, `or`, `xor` and `select` work on whole vectors.
 | --- | --- |
 | `add.8 a, b` and the like | For each pair of lanes: sums, products, minimum, maximum, comparisons (all bits set or none), and floating point |
 | `shl.16 a, 3` | Every lane shifted by the same constant |
+| `shl.32 a, b`, `shru.32 a, b` | Each lane of `a` shifted by the number in the same lane of `b`, which has no sign. From the width on, the result is zero. Only for lanes of 32 and 64 bits |
 | `fma.32 a, b, c` | As above, for each lane |
 | `splat`, `extract`, `insert` | A number into all lanes, or out of and into one of them. Small lanes are zero-extended |
 | `shuffle PATTERN, a, b` | Each byte is one of the 32 in both vectors, or zero, and the pattern is a constant. The backend knows which patterns have an instruction |

@@ -39,8 +39,8 @@ Everything that the decoder does not know ends the region, and the emulator runs
 
 - System calls, breakpoints, instructions for the caches, and the clock.
 - Moves of the flags from and to a register, and exclusive pairs.
-- Saturating multiplications and absolute values, shifts of vectors by a vector, and multiplication of polynomials. The
-  interpreter has these.
+- Saturating multiplications and absolute values, shifts of vectors by a vector that round or saturate, and
+  multiplication of polynomials. The interpreter has these.
 - AES, SHA, `fcvtxn`, `frecpx`, `urecpe` and `ursqrte`. The interpreter does not have these either.
 
 Three more things are simpler than the hardware. Rounding is always to nearest, exceptions do not show up in FPSR, and an
@@ -64,7 +64,8 @@ from writes. See [flat memory](ir.md#flat-memory) for the rules.
 - **Numbers from elsewhere** for what the decoder and the interpreter share: checksums, half precision and estimates.
 - **Four threads that count in the same place** with exclusives of one register and of two.
 - **All 46 operations on two or three floating-point numbers,** in both precisions, with every pair of 26 unusual ones.
-- **39 deliberate bugs,** which the tests all find.
+- **Shifts of lanes by lanes** by all 256 numbers, in every size, with neighbors shifted by others.
+- **49 deliberate bugs,** which the tests all find.
 
 What they found, besides plain mistakes:
 
