@@ -89,6 +89,7 @@ fn engine_with(
         fetch: (fetch, (&raw const *code).cast_mut().cast()),
         shape,
         polls,
+        isolated: false,
         memory,
         threads,
         begin: None,

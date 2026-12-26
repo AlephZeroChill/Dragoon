@@ -29,7 +29,7 @@ macro_rules! layout {
 fn the_header_matches() {
     let (rust, c) = layout! {
         dragoon_layout = Offsets { cycles deadline pc next stop table memory calls }
-        dragoon_options = Options { layout user fetch memory threads margin uncounted begin }
+        dragoon_options = Options { layout user fetch memory threads margin uncounted begin isolated }
         dragoon_event = Happened { kind reason }
         dragoon_stats = Stats {
             regions instructions code tables wasted changed context flushes nanoseconds longest entered waiting
@@ -248,6 +248,7 @@ fn addresses_go_round() {
             margin,
             uncounted: margin,
             begin: None,
+            isolated: false,
         };
         let mut s = unsafe { std::mem::zeroed::<State>() };
         (s.next, s.deadline, s.reserve, s.memory) = (u64::MAX, 1 << 40, 1, memory);
@@ -326,6 +327,7 @@ fn a_program_runs() {
         margin: false,
         uncounted: false,
         begin,
+        isolated: false,
     };
     let mut s = unsafe { std::mem::zeroed::<State>() };
     (s.pc, s.next, s.deadline, s.reserve, s.memory) = (0x1000, u64::MAX, 1000, 1, memory.cast());
@@ -413,6 +415,7 @@ fn computed_jumps(layout: Offsets) {
         margin: false,
         uncounted: false,
         begin: None,
+        isolated: false,
     };
     let mut s = unsafe { std::mem::zeroed::<State>() };
     (s.next, s.deadline, s.reserve, s.memory) = (u64::MAX, 100_000, 1, space.0.cast());
@@ -532,6 +535,7 @@ fn an_arm_program_runs() {
         margin: false,
         uncounted: false,
         begin: None,
+        isolated: false,
     };
     let mut s = unsafe { std::mem::zeroed::<Arm>() };
     (s.next, s.deadline, s.exclusive) = (u64::MAX, 1000, u64::MAX);
@@ -712,6 +716,7 @@ fn arm_modules_and_switches() {
             margin: false,
             uncounted,
             begin: None,
+            isolated: false,
         };
         let mut s = unsafe { std::mem::zeroed::<Arm>() };
         (s.next, s.deadline, s.exclusive) = (u64::MAX, if uncounted { 0 } else { 1 << 40 }, u64::MAX);
@@ -845,6 +850,7 @@ fn ppc_checked_memory_and_dirty_marks() {
             margin: false,
             uncounted: false,
             begin: None,
+            isolated: false,
         };
         let mut s = unsafe { std::mem::zeroed::<CheckedState>() };
         (s.inner.pc, s.inner.next, s.inner.deadline, s.inner.reserve) = (0x8000_1000, u64::MAX, 1000, 1);
@@ -1026,6 +1032,7 @@ fn ppc_fast_store_pipe_and_msr() {
         margin: false,
         uncounted: false,
         begin: None,
+        isolated: false,
     };
     let mut s = unsafe { std::mem::zeroed::<FastState>() };
     (s.inner.pc, s.inner.next, s.inner.deadline, s.inner.reserve) = (0x8000_1000, u64::MAX, 1000, 1);
@@ -1146,5 +1153,147 @@ fn ppc_fast_store_pipe_and_msr() {
         assert!(entered <= 5, "merged check should unmerge all accesses on base r3 at once, got {entered} entries");
 
         dragoon_free(made);
+    }
+}
+
+#[test]
+fn ppc_isolated_store_to_load_forwarding() {
+    let mut mem = vec![0u8; 64 << 10];
+    let dirty_offset = 48 << 10;
+    let put = |mem: &mut [u8], addr: u32, words: &[u32]| {
+        let off = (addr & 0xffff) as usize;
+        for (i, w) in words.iter().enumerate() {
+            mem[off + i * 4..off + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+    };
+    // 0x8000_1000: PPC int -> float (stw/stw/lfd/fsub) + fctiwz/stfd/lwz + cross-block stw/lfd.
+    put(
+        &mut mem,
+        0x8000_1000,
+        &[
+            0x3c00_4330, // lis r0, 0x4330
+            0x9001_0008, // stw r0, 8(r1)
+            0x6c64_8000, // xoris r4, r3, 0x8000
+            0x9081_000c, // stw r4, 12(r1)
+            0xc821_0008, // lfd f1, 8(r1)
+            0xfc21_0028, // fsub f1, f1, f0
+            0xfc40_081e, // fctiwz f2, f1
+            0xd841_0010, // stfd f2, 16(r1)
+            0x80a1_0014, // lwz r5, 20(r1)
+            0x2c06_0000, // cmpwi r6, 0
+            0x4182_0008, // beq +8 (skip unrelated store)
+            0x90c7_0000, // stw r6, 0(r7)  (may alias 12(r1)!)
+            0xc861_0008, // lfd f3, 8(r1)  (cross-block STLF split)
+            0x4400_0002, // sc (stop with DRAGOON_INTERPRET)
+        ],
+    );
+
+    #[repr(C)]
+    struct IsoState {
+        gpr: [u32; 32],
+        fpr: [[f64; 2]; 32],
+        cr: [u64; 8],
+        lr: u32,
+        ctr: u32,
+        ca: u32,
+        gqr: [u32; 8],
+        reserve: u32,
+        reserved: u32,
+        cycles: u64,
+        deadline: u64,
+        pc: u64,
+        next: u64,
+        stop: u8,
+        table: *mut u64,
+        memory: *mut u8,
+    }
+    let layout = Offsets {
+        cycles: offset_of!(IsoState, cycles) as i32,
+        deadline: offset_of!(IsoState, deadline) as i32,
+        pc: offset_of!(IsoState, pc) as i32,
+        next: offset_of!(IsoState, next) as i32,
+        stop: offset_of!(IsoState, stop) as i32,
+        table: offset_of!(IsoState, table) as i32,
+        memory: offset_of!(IsoState, memory) as i32,
+        calls: 0,
+    };
+    let regs = Registers {
+        gpr: offset_of!(IsoState, gpr) as u32,
+        fpr: offset_of!(IsoState, fpr) as u32,
+        cr: offset_of!(IsoState, cr) as u32,
+        lr: offset_of!(IsoState, lr) as u32,
+        ctr: offset_of!(IsoState, ctr) as u32,
+        ca: offset_of!(IsoState, ca) as u32,
+        gqr: offset_of!(IsoState, gqr) as u32,
+        reserve: offset_of!(IsoState, reserve) as u32,
+        reserved: offset_of!(IsoState, reserved) as u32,
+    };
+    unsafe extern "C" fn fetch_iso(user: *mut c_void, pc: u64, word: *mut u32) -> bool {
+        if !(0x8000_0000..0x8000_c000).contains(&pc) {
+            return false;
+        }
+        let p = unsafe { user.cast::<u8>().add((pc & 0xffff) as usize) };
+        unsafe { *word = u32::from_be_bytes(*(p.cast::<[u8; 4]>())) };
+        true
+    }
+    let run_case = |isolated: bool, alias_val: u32, alias_addr: u32| -> (f64, u32, f64, Vec<u8>, Vec<u8>) {
+        let mut ram = mem.clone();
+        let dirty = Marks { table: dirty_offset as i32, shift: 9, beyond: 0 };
+        let memory_cfg = PpcMemory {
+            check_mask: 0xffff_0000,
+            check_value: 0x8000_0000,
+            offset_mask: 0x0000_ffff,
+            load: None,
+            store: None,
+            fast_store: None,
+            pipe: std::ptr::null(),
+            dirty: &dirty,
+            dirty_in_memory: true,
+            has_msr: false,
+            msr: 0,
+            has_pending: false,
+            pending: 0,
+        };
+        let options = Options {
+            layout,
+            user: ram.as_mut_ptr().cast(),
+            fetch: fetch_iso,
+            memory: 32 << 20,
+            threads: 0,
+            margin: false,
+            uncounted: false,
+            begin: None,
+            isolated,
+        };
+        let mut s = unsafe { std::mem::zeroed::<IsoState>() };
+        (s.pc, s.next, s.deadline, s.reserve, s.memory) = (0x8000_1000, u64::MAX, 10_000, 1, ram.as_mut_ptr());
+        s.gpr[1] = 0x8000_4000;
+        s.gpr[3] = (-42i32) as u32;
+        s.gpr[6] = alias_val;
+        s.gpr[7] = alias_addr;
+        s.fpr[0][0] = f64::from_bits(0x4330_0000_8000_0000);
+        unsafe {
+            let made = dragoon_ppc_memory_new(&options, &regs, &[estimate; 2], &memory_cfg);
+            let e = &*made;
+            s.table = dragoon_table(e);
+            let ev = dragoon_run(e, (&raw mut s).cast());
+            assert_eq!((ev.kind, s.pc), (2, 0x8000_1034));
+            dragoon_free(made);
+        }
+        (
+            s.fpr[1][0],
+            s.gpr[5],
+            s.fpr[3][0],
+            ram[0x4000..0x4020].to_vec(),
+            ram[dirty_offset..dirty_offset + 128].to_vec(),
+        )
+    };
+
+    for (alias_val, alias_addr) in [(0, 0x8000_400c), (0x8000_0007, 0x8000_400c), (0x1234_5678, 0x8000_4100)] {
+        let base = run_case(false, alias_val, alias_addr);
+        let iso = run_case(true, alias_val, alias_addr);
+        assert_eq!(base, iso, "isolated mismatch for alias_val={alias_val:#x} addr={alias_addr:#x}");
+        assert_eq!(iso.0, -42.0);
+        assert_eq!(iso.1 as i32, -42);
     }
 }

@@ -705,6 +705,17 @@ BUGS = [
     ("PowerPC: cross-block single flow unions instead of intersects", "ppc/lift", "Some((a, e)) => (a & any, e & exact),", "Some((a, e)) => (a | any, e | exact),"),
     ("PowerPC: cross-block stfs quiets loaded signaling NaN", "ppc/lift", "if x.exact_single {", "if x.any_single {"),
     ("PowerPC: cross-block single flow treats double load as single", "ppc/lift", "if width == Width::Single {", "if true {"),
+    ("forward: skips piece check on mirrored space", "ir/forward", "let piece = s.piece()?;", "let piece = s.offset_mask.wrapping_add(1);"),
+    ("forward: keeps aliased store from another base", "ir/forward", "if e.root != root {\n                                return false;\n                            }", "if e.root != root {\n                                return true;\n                            }"),
+    ("forward: keeps partially overwritten store", "ir/forward", "e_end <= off || end <= e.offset", "e.offset != off"),
+    ("forward: keeps stores across calls", "ir/forward", "Op::Call { .. } | Op::Cas { .. } | Op::Fence | Op::Poll { .. } => {\n                    stores.clear();", "Op::Cas { .. } | Op::Fence | Op::Poll { .. } => {\n                    stores.clear();"),
+    ("forward: wrong big-endian slice shift", "ir/forward", "let shift = if e.big { (u32::from(e.bytes) - delta - u32::from(acc.bytes)) * 8 } else { delta * 8 };", "let shift = delta * 8;"),
+    ("forward: swaps big-endian 32+32 halves", "ir/forward", "let (hi, lo) = if acc.big { (e0, e1) } else { (e1, e0) };", "let (hi, lo) = (e1, e0);"),
+    ("forward: unaligned shift=24 skips 32-bit mask", "ir/forward", "if cur_ty == load_ty && !signed && shift == 32 {", "if cur_ty == load_ty && !signed {"),
+    ("forward: cross-block split swaps halves", "ir/forward", "if acc.big { ((a0, Type::I32), (a1, Type::I32)) } else { ((a1, Type::I32), (a0, Type::I32)) };", "((a1, Type::I32), (a0, Type::I32));"),
+    ("forward: half-hit loads wrong offset", "ir/forward", "Op::Load { acc: half_acc, base, offset: hi_offset, known: Known::Fast, exit }", "Op::Load { acc: half_acc, base, offset, known: Known::Fast, exit }"),
+    ("forward: 64-bit low half drops 32-bit mask", "ir/forward", "None => {\n            let mask = push_inst(f, out, Op::Const(0xffff_ffff), Type::I64);\n            push_inst(f, out, Op::Bin(Bin::And, lo, mask), Type::I64)\n        }", "None => lo,"),
+    ("forward: trusts Known::Address store on protected space", "ir/forward", "known == Known::Fast || (known == Known::Address && !s.guarded && s.protect.is_none())", "known == Known::Fast || known == Known::Address"),
 ]
 
 # The same, for code that only Windows runs.
@@ -738,7 +749,7 @@ def attempt(copy, bug):
     if file in ("shape", "heaps", "hash"):
         cargo += ["--lib"]
     if "ir" in crates:
-        cargo += ["--test", "checks", "--test", "rules"]
+        cargo += ["--test", "checks", "--test", "forward", "--test", "rules"]
     if "x64" in crates:
         cargo += ["--test", "vectors"]
     if "arm64" in crates:

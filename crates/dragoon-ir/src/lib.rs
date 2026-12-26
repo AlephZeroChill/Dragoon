@@ -7,6 +7,7 @@
 //! - [`builder`]: how a decoder makes a region, writing guest registers as if they were variables;
 //! - [`shape`]: what decoders share when they choose a region;
 //! - [`checks`]: a pass that merges the checks of memory accesses;
+//! - [`forward`]: a pass that forwards fast stores to later fast loads in the same block;
 //! - [`polls`]: a pass that merges polls;
 //! - [`verify`]: the rules every region obeys, before and after each pass;
 //! - [`sem`] and [`eval`]: what every operation means. Every other engine is tested against these.
@@ -17,6 +18,7 @@ pub mod builder;
 mod cfg;
 pub mod checks;
 pub mod eval;
+pub mod forward;
 pub mod guest;
 pub mod hash;
 pub mod ir;

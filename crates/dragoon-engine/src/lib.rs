@@ -120,6 +120,9 @@ pub struct Config {
     pub shape: Shape,
     /// Whether to merge polls, and from how many on: see [`dragoon_ir::polls::merge`].
     pub polls: Option<f64>,
+    /// True if no other thread or device changes plain memory while a region runs (single core, taking turns, or rounds
+    /// between polls). Allows [`dragoon_ir::forward::forward`] to forward fast stores to later fast loads in the same block.
+    pub isolated: bool,
     /// Bytes of executable memory, at least 4 MiB for each thread and for the guest. All regions go when it is full.
     pub memory: usize,
     /// Threads for [`Engine::precompile`].

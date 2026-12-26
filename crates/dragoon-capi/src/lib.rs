@@ -52,6 +52,7 @@ pub struct Options {
     pub margin: bool,
     pub uncounted: bool,
     pub begin: Option<Begin>,
+    pub isolated: bool,
 }
 
 /// `dragoon_event`.
@@ -270,6 +271,7 @@ fn x64_slow(
         fetch: (options.fetch, options.user),
         shape: Shape::BEST,
         polls: None,
+        isolated: options.isolated,
         memory: options.memory as usize,
         threads: options.threads as usize,
         begin: options.begin,

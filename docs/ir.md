@@ -303,6 +303,23 @@ Only a space whose plain memory is one piece without mirrors, of a power-of-two 
 space needs only `check.tables`, for a range no longer than an entry. **The last protection entry of an open space must never be 0,** because that is what stops
 a range from going past the window's end.
 
+### Store-to-load forwarding (`forward.rs`)
+
+When the emulator promises that no other thread or device modifies plain memory while a region runs (`Config::isolated`,
+`isolated` in C — true for single-core guests, taking turns, or rounds between polls:
+[memory-ordering.md](memory-ordering.md)), `forward::forward` may run after `checks::merge`.
+
+- **All stores stay in place.** Guest memory contents, dirty marks and rollback snapshots do not change.
+- **Only `known fast` loads in a single-piece space without mirrors are rewritten:**
+  - Within a basic block, a load contained inside a recent `known fast` store is forwarded directly in registers (exact
+    reloads and wide-to-narrow slices).
+  - A 64-bit load overlapping one or both 32-bit stores in the block is replaced by combining the stored values (loading any
+    untracked half with a non-overlapping 32-bit `known fast` load).
+  - Across blocks, a 64-bit `known fast` load whose `(space, root, offset)` or `offset + 4` was written by a 32-bit
+    `known fast` store in the same region is split into two 32-bit `known fast` loads so hardware store-to-load forwarding
+    succeeds without stalling.
+- **Slow loads, non-`known fast` stores, calls, `cas`, `fence` and `poll`** clear the tracked store window.
+
 ### Guarded spaces
 
 Even a merged check costs time, and it almost always says yes. The emulator can let the processor find the wrong

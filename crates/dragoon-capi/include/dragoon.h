@@ -50,6 +50,9 @@ typedef struct dragoon_options {
     bool uncounted;
     /* What each of dragoon_precompile's threads calls first, or NULL. For example, it gives them a lower priority. */
     void (*begin)(void *user);
+    /* True if no other thread or device modifies plain memory while dragoon_run is running (single core, taking turns, or
+     * rounds between polls). Lets Dragoon forward fast stores to later fast loads in the same block. */
+    bool isolated;
 } dragoon_options;
 
 /* Why dragoon_run came back. The state is exact. */

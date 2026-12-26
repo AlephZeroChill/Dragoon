@@ -312,6 +312,9 @@ impl Inner {
                     let merges = |s: &Space| s.piece().is_some() || s.open() && (!s.flat() || s.dirty.is_some());
                     if self.setup.guest.spaces.iter().any(merges) {
                         dragoon_ir::checks::merge(&self.setup.guest, &mut f, &|at| alone.unmerged.contains(&at));
+                        if self.config.isolated {
+                            dragoon_ir::forward::forward(&self.setup.guest, &mut f);
+                        }
                     }
                     if let Some(least) = self.config.polls.filter(|_| self.config.layout.counts) {
                         dragoon_ir::polls::merge(&mut f, least);

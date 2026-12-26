@@ -123,8 +123,11 @@ and does not show what ordering is worth.
 
 ## Plan
 
-**Now, one rule:** no pass may reorder, merge, split or drop guest memory accesses. Merging address *checks* is fine. This
-costs little, and keeps the first optimizations from depending on how cores are run. With rounds it could be relaxed.
+**Now, one rule:** no pass may reorder, merge, split or drop guest memory accesses by default. Merging address *checks* is
+fine. When an emulator explicitly opts in via `isolated` (promising no other thread or device modifies plain memory while a
+region runs — single-core guests, taking turns, or rounds between polls), `forward::forward` may forward or split `known fast`
+loads while leaving every store untouched. This keeps free-running multi-core guests safe while avoiding hardware
+store-to-load forwarding stalls.
 
 **With the PowerPC slice (step 6):**
 

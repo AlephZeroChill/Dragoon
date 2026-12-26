@@ -95,6 +95,7 @@ fn main() {
         margin: false,
         uncounted: false,
         begin: None,
+        isolated: false,
     };
     let begin = Instant::now();
     let engine = unsafe { &*dragoon_arm64_new(&options, &registers, std::ptr::null(), BASE, None, None) };
