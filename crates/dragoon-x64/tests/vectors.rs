@@ -232,7 +232,8 @@ impl Runner {
     }
 
     fn with(layout: Layout, flat: bool, nan: NanRule, thorough_registers: bool) -> Self {
-        let handlers = Handlers { load, store, helpers: vec![mix, just_blend] };
+        let handlers =
+            Handlers { load, store, helpers: vec![mix, just_blend], fast_user: 0, fast_store: None, pipe: None };
         let guest = guest(flat, nan);
         let setup = Setup { guest: guest.clone(), layout: layout.clone(), handlers };
         let mut compiler = Compiler::new(setup, Tuning { thorough_registers });

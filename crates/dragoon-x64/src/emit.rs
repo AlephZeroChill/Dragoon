@@ -82,6 +82,8 @@ struct Emit<'a> {
     back: Vec<(u64, usize)>,
     /// Set by a call that comes back to such a block, which must be next.
     falls: Option<usize>,
+    /// Whether this region allocates any floating-point or vector register.
+    uses_floats: bool,
 }
 
 const UNKNOWN: usize = usize::MAX;
@@ -106,6 +108,7 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
         ticked: false,
         back: vec![],
         falls: None,
+        uses_floats: false,
     };
     // Blocks that only connect two others, and turned out to have no moves, are left out.
     let mut target: Vec<usize> = (0..c.blocks.len()).collect();
@@ -133,28 +136,42 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
         }
         for x in o.block_insts_and_edits(c, Block::new(b)) {
             match x {
-                InstOrEdit::Edit(Edit::Move { from, to }) => e.shuffle(*from, *to),
-                InstOrEdit::Inst(i) => match c.insts[i.index()] {
-                    M::Jump | M::Enter => {
-                        let to = target[c.succs(b)[entry].index()];
-                        if Some(to) != after {
-                            e.jump(None, to);
-                        }
+                InstOrEdit::Edit(Edit::Move { from, to }) => {
+                    if from.as_reg().is_some_and(|r| r.class() == RegClass::Float)
+                        || to.as_reg().is_some_and(|r| r.class() == RegClass::Float)
+                    {
+                        e.uses_floats = true;
                     }
-                    M::Branch(cond) => {
-                        let [t, u] = [0, 1].map(|i| target[c.succs(b)[i].index()]);
-                        e.test(&cond, o.inst_allocs(i));
-                        if Some(t) == after {
-                            e.jump_unless(&cond, u);
-                        } else {
-                            e.jump_if(&cond, t);
-                            if Some(u) != after {
-                                e.jump(None, u);
+                    e.shuffle(*from, *to);
+                }
+                InstOrEdit::Inst(i) => {
+                    let allocs = o.inst_allocs(i);
+                    if !e.uses_floats && allocs.iter().any(|a| a.as_reg().is_some_and(|r| r.class() == RegClass::Float))
+                    {
+                        e.uses_floats = true;
+                    }
+                    match c.insts[i.index()] {
+                        M::Jump | M::Enter => {
+                            let to = target[c.succs(b)[entry].index()];
+                            if Some(to) != after {
+                                e.jump(None, to);
                             }
                         }
+                        M::Branch(cond) => {
+                            let [t, u] = [0, 1].map(|i| target[c.succs(b)[i].index()]);
+                            e.test(&cond, allocs);
+                            if Some(t) == after {
+                                e.jump_unless(&cond, u);
+                            } else {
+                                e.jump_if(&cond, t);
+                                if Some(u) != after {
+                                    e.jump(None, u);
+                                }
+                            }
+                        }
+                        m => e.inst(m, allocs),
                     }
-                    m => e.inst(m, o.inst_allocs(i)),
-                },
+                }
             }
         }
         if let Some(to) = e.falls.take().filter(|&to| Some(to) != after) {
@@ -1693,6 +1710,92 @@ impl Emit<'_> {
         a.imm(TEMP, u64::MAX / 3);
         self.out.pointer = a.here() - 8;
         self.out.stub = a.jmp();
+
+        // Stateless fast slow-store stubs and optional inline write-gather pipe.
+        if self.s.handlers.fast_store.is_some() || self.s.handlers.pipe.is_some() {
+            let load_place = |a: &mut Asm, constants: &[u64], to: u8, Place(p): Place, pushed: i32| match p {
+                0..16 => a.mov(true, to, p as u8),
+                16..32 => a.mov_from_vector(true, to, (p - 16) as u8),
+                p if p >= 0x8000 => a.imm(to, constants[(p & !0x8000) as usize]),
+                _ => a.load(true, to, Mem { base: RSP, index: None, disp: (p as i32 - 32) * 8 + pushed }),
+            };
+            let stub: Shared = if self.uses_floats { |s| s.fast_store } else { |s| s.fast_store_int };
+            for i in 0..n {
+                let Kind::Store { acc, base, offset, value } = self.out.cold[i].kind else { continue };
+                let space = &self.s.guest.spaces[acc.space.0 as usize];
+                if space.guarded || acc.bytes > 8 {
+                    continue;
+                }
+                let slow_start = starts[i];
+                let wide = space.addr == Type::I64;
+                let entry_start = a.here();
+                let mut pipe_misses = [None, None];
+                if let Some(pipe) = self.s.handlers.pipe
+                    && (!wide || (simm(pipe.mask).is_some() && simm(pipe.value).is_some()))
+                {
+                    load_place(a, &self.out.constants, TEMP, base, 0);
+                    if offset != 0 {
+                        a.lea(wide, TEMP, Mem { base: TEMP, index: None, disp: offset });
+                    } else if !wide {
+                        a.mov(false, TEMP, TEMP);
+                    }
+                    a.alu_imm(Alu::And, wide, Rm::R(TEMP), pipe.mask as i32);
+                    a.alu_imm(Alu::Cmp, wide, Rm::R(TEMP), pipe.value as i32);
+                    pipe_misses[0] = Some(a.skip(Some(Cc::NE)));
+                    a.load(true, TEMP, state(pipe.cur));
+                    a.alu_rm(Alu::Cmp, true, TEMP, Rm::M(state(pipe.end)));
+                    pipe_misses[1] = Some(a.skip(Some(Cc::AE)));
+                    let dst = Mem { base: TEMP, index: None, disp: 0 };
+                    let write_reg = |a: &mut Asm, r: u8| {
+                        if acc.big && acc.bytes > 1 {
+                            a.movbe(acc.bytes, true, r, dst);
+                        } else {
+                            a.store(acc.bytes, dst, r);
+                        }
+                    };
+                    if value.0 < 16 {
+                        write_reg(a, value.0 as u8);
+                    } else {
+                        a.push(RAX);
+                        load_place(a, &self.out.constants, RAX, value, 8);
+                        write_reg(a, RAX);
+                        a.pop(RAX);
+                    }
+                    a.alu_imm(Alu::Add, true, Rm::R(TEMP), i32::from(acc.bytes));
+                    a.store(8, state(pipe.cur), TEMP);
+                    a.back(None, self.out.cold[i].resume as usize);
+                    for from in pipe_misses.into_iter().flatten() {
+                        a.land(from);
+                    }
+                }
+                if self.s.handlers.fast_store.is_some() {
+                    let packed = u32::from(acc.bytes) | (u32::from(acc.big) << 8);
+                    a.push_imm(packed as i32);
+                    load_place(a, &self.out.constants, TEMP, value, 8);
+                    match acc.bytes {
+                        1 => a.alu_imm(Alu::And, false, Rm::R(TEMP), 0xff),
+                        2 => a.alu_imm(Alu::And, false, Rm::R(TEMP), 0xffff),
+                        4 => a.mov(false, TEMP, TEMP),
+                        _ => {}
+                    }
+                    a.push(TEMP);
+                    load_place(a, &self.out.constants, TEMP, base, 16);
+                    if offset != 0 {
+                        a.lea(wide, TEMP, Mem { base: TEMP, index: None, disp: offset });
+                    } else if !wide {
+                        a.mov(false, TEMP, TEMP);
+                    }
+                    a.push(TEMP);
+                    self.out.shared.push((a.call(), stub));
+                    a.alu_imm(Alu::Add, true, Rm::R(RSP), 24);
+                    a.test(true, TEMP, TEMP);
+                    a.back(Some(Cc::E), self.out.cold[i].resume as usize);
+                }
+                a.back(None, slow_start);
+                starts[i] = entry_start;
+            }
+        }
+
         for (at, exit) in self.exits {
             a.patch(at, starts[exit as usize]);
         }

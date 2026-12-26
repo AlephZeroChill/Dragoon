@@ -1,7 +1,7 @@
 //! Finds the instructions of a region and turns them into IR.
 
 use crate::decode::{Carry, FloatOp, Half, Insn, Operand, To, Width, decode};
-use crate::{CA, CR, CTR, FLOATS, GQR, INTERPRET, LR, MEMORY, NONE, PS0, RESERVE, RESERVED};
+use crate::{CA, CR, CTR, FLOATS, GQR, INTERPRET, LR, MEMORY, MSR, NONE, PENDING, PS0, RESERVE, RESERVED};
 use dragoon_ir::guest::{HelperId, Reg};
 use dragoon_ir::hash::Map;
 use dragoon_ir::ir::*;
@@ -23,10 +23,13 @@ pub fn lift(
 ) -> Function {
     let formats = formats.map(|all| all.map(|x| [x >> 16, x].map(Format::new)));
     let known = |gqr: u8, store: bool| formats.and_then(|f| f[gqr as usize][usize::from(store)]);
+    let has_msr = g.regs.len() > usize::from(MSR);
+    let has_pending = g.regs.len() > usize::from(PENDING);
     let read = |pc: u32| {
         Some(match decode(fetch(pc)?, pc) {
             Insn::LoadPair { gqr, .. } if known(gqr, false).is_none() => Insn::Unknown,
             Insn::StorePair { gqr, .. } if known(gqr, true).is_none() => Insn::Unknown,
+            Insn::FromMsr { .. } | Insn::ToMsr { .. } if !has_msr => Insn::Unknown,
             insn => insn,
         })
     };
@@ -77,7 +80,16 @@ pub fn lift(
     }
     let blocks = out.blocks(&mut b);
     let (known, at) = (Known::default(), out.starts()[0]);
-    let mut l = Lift { b, blocks, formats: formats.unwrap_or_default(), known, later: Map::default(), at, out: &out };
+    let mut l = Lift {
+        b,
+        blocks,
+        formats: formats.unwrap_or_default(),
+        known,
+        later: Map::default(),
+        at,
+        out: &out,
+        has_pending,
+    };
     for &start in out.starts() {
         if let Some(&block) = l.blocks.get(&start) {
             l.b.switch(block);
@@ -129,6 +141,8 @@ struct Lift<'g> {
     known: Known,
     /// The same for blocks that only one edge goes to.
     later: Map<Place, Known>,
+    /// Whether the guest has a `PENDING` interrupt flag alongside `MSR`.
+    has_pending: bool,
 }
 
 /// What this block knows about registers.
@@ -501,6 +515,38 @@ impl Lift<'_> {
                 if (GQR..RESERVE).contains(&special) {
                     self.known.formats[usize::from(special - GQR)] = [false; 2];
                 }
+            }
+            Insn::FromMsr { d } => {
+                let v = self.b.read(Reg(MSR));
+                self.set(d, v);
+            }
+            Insn::ToMsr { s } => {
+                let old = self.b.read(Reg(MSR));
+                let new = self.gpr(s);
+                // Any change outside EE (bit 15, 0x8000) stops for the emulator.
+                let diff = self.b.bin(Bin::Xor, old, new);
+                let other = self.b.bin_imm(Bin::And, diff, u64::from(!0x8000u32));
+                // Enabling EE (0 -> 1) also stops if an external interrupt is pending (or always without a pending flag).
+                let not_old = self.b.bin_imm(Bin::Xor, old, 0x8000);
+                let enable = self.b.bin(Bin::And, not_old, new);
+                let enable = self.b.bin_imm(Bin::And, enable, 0x8000);
+                let zero = self.b.iconst(Type::I32, 0);
+                let need_stop = if self.has_pending {
+                    let pend = self.b.read(Reg(PENDING));
+                    let any = self.b.cmp(Cmp::Ne, pend, zero);
+                    let irq = self.b.select(any, enable, zero);
+                    self.b.bin(Bin::Or, other, irq)
+                } else {
+                    self.b.bin(Bin::Or, other, enable)
+                };
+                let ok = self.b.cmp(Cmp::Eq, need_stop, zero);
+                let [yes, no] = [self.b.block(), self.b.block()];
+                self.out.split(&mut self.b, [yes, no]);
+                self.b.branch(ok, yes, no);
+                self.b.switch(no);
+                self.b.leave(Leave::Stop(INTERPRET));
+                self.b.switch(yes);
+                self.b.write(Reg(MSR), new);
             }
             Insn::Load { d, a, y, bytes, signed, big, update } => {
                 let (base, offset) = self.address(a, y);

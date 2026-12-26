@@ -222,7 +222,8 @@ struct Runner {
 
 impl Runner {
     fn new(backend: impl FnOnce(Setup) -> Box<dyn Backend>, links: Option<Links>, link: Linking) -> Self {
-        let handlers = Handlers { load, store, helpers: vec![mix, blend64, blend32] };
+        let handlers =
+            Handlers { load, store, helpers: vec![mix, blend64, blend32], fast_user: 0, fast_store: None, pipe: None };
         let patch = link != Linking::Table;
         let calls = (link == Linking::Calls).then_some(std::mem::offset_of!(State, calls) as i32);
         let mut compiler =

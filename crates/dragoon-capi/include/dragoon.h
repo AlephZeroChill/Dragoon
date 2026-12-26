@@ -96,6 +96,47 @@ typedef struct dragoon_stats {
     uint64_t late_nanoseconds; /* how long it waited, on all of its threads together */
 } dragoon_stats;
 
+/* Where to note what the guest has written: every fast store sets the byte at `table + (address >> shift)` to 1.
+ * That stands for the 1 << shift bytes of memory whose entry it is, and also for `beyond` bytes after them, less than one
+ * entry has. For 64-bit Arm, `table` is in the lower 2 GiB of this process (entry 0 may be left out and even negative), and
+ * it needs one entry for every address the guest writes to and one more on each side. For 32-bit PowerPC, `table` is an
+ * offset from the state structure, or from `memory` when `dirty_in_memory` is set.
+ *
+ * A store's mark may come before the store. So to take marks back, the emulator clears them, waits until every guest thread
+ * has been outside of compiled code since, and only then reads the memory. What it writes itself it has to mark itself. */
+typedef struct dragoon_marks {
+    int32_t table;
+    uint32_t shift;
+    uint32_t beyond;
+} dragoon_marks;
+
+/* What a slow load gives back to compiled code. */
+typedef struct dragoon_loaded {
+    uint64_t value;
+    /* True to leave dragoon_run with DRAGOON_INTERPRET at this instruction. */
+    bool leave;
+} dragoon_loaded;
+
+/* A load or store that missed the fast path of a checked memory space. The state is exact. `bytes` is 1, 2, 4 or 8; `big`
+ * is true for big-endian. Must not call dragoon_run, switch stacks, throw exceptions or jump out. */
+typedef dragoon_loaded (*dragoon_slow_load)(void *user, void *state, uint64_t address, uint32_t bytes, bool big);
+typedef bool (*dragoon_slow_store)(void *user, void *state, uint64_t address, uint64_t value, uint32_t bytes, bool big);
+
+/* A stateless slow store called directly from compiled code without flushing live guest registers to `state`. `acc` packs
+ * `bytes | (big ? 0x100 : 0)`. Return 0 to resume compiled code, or nonzero to leave with DRAGOON_INTERPRET (exact state).
+ * Must not touch guest registers or call dragoon_run, switch stacks, throw exceptions or jump out. */
+typedef uint64_t (*dragoon_fast_store)(void *user, uint64_t address, uint64_t value, uint32_t acc);
+
+/* A memory-mapped write-gather pipe. Slow stores whose address satisfies `(address & mask) == value` append their bytes in
+ * guest byte order to `*cur` and advance `cur` by `bytes` while `cur < end` (`cur` and `end` are byte offsets in the state
+ * structure of `uint8_t*` pointers; leave at least 8 bytes past `end`). When full or unmatched, the store falls through. */
+typedef struct dragoon_pipe {
+    uint64_t mask;
+    uint64_t value;
+    int32_t cur;
+    int32_t end;
+} dragoon_pipe;
+
 /* Where the state structure has the registers of a 32-bit PowerPC with paired singles, as byte offsets. */
 typedef struct dragoon_ppc_registers {
     uint32_t gpr;      /* uint32_t[32] */
@@ -111,10 +152,36 @@ typedef struct dragoon_ppc_registers {
 
 #define DRAGOON_PPC_NONE 1u
 
+/* A checked memory window, optional dirty marks, and optional MSR register for 32-bit PowerPC. An access takes the fast path
+ * when `(address & check_mask) == check_value`, touching `memory + (address & offset_mask)`. Everything else calls `load` or
+ * `store` without leaving compiled code, or leaves with DRAGOON_INTERPRET if NULL. `dirty` may be NULL. When `has_msr` is set,
+ * `mfmsr` and EE-only `mtmsr` run in compiled code using the 32-bit MSR at `msr` (stopping with DRAGOON_INTERPRET if any
+ * non-EE bit changes, or if EE goes 0 -> 1 while `has_pending` is false or the 32-bit flag at `pending` is nonzero). */
+typedef struct dragoon_ppc_memory {
+    uint32_t check_mask;
+    uint32_t check_value;
+    uint32_t offset_mask;
+    dragoon_slow_load load;
+    dragoon_slow_store store;
+    dragoon_fast_store fast_store;
+    const dragoon_pipe *pipe;
+    const dragoon_marks *dirty;
+    bool dirty_in_memory;
+    bool has_msr;
+    uint32_t msr;
+    bool has_pending;
+    uint32_t pending;
+} dragoon_ppc_memory;
+
 /* An engine for such a processor. Every address is plain memory, in one window of 4 GiB. `estimates` are what fres and
  * frsqrte give. The host's floating-point unit must round to nearest whenever dragoon_run is called. */
 dragoon_engine *dragoon_ppc_new(const dragoon_options *options, const dragoon_ppc_registers *registers,
                                 const dragoon_compute estimates[2]);
+
+/* Like dragoon_ppc_new, with a checked memory window, slow-path handlers and optional dirty marks. `memory` may be NULL for
+ * the same open 4 GiB space as dragoon_ppc_new. */
+dragoon_engine *dragoon_ppc_memory_new(const dragoon_options *options, const dragoon_ppc_registers *registers,
+                                       const dragoon_compute estimates[2], const dragoon_ppc_memory *memory);
 
 /* A field of the condition register as four bits, from less (8) to summary overflow (1), and the other way round. */
 uint32_t dragoon_ppc_field(uint64_t field);
@@ -135,20 +202,6 @@ typedef struct dragoon_arm64_registers {
 } dragoon_arm64_registers;
 
 #define DRAGOON_ARM64_NOTHING UINT64_MAX
-
-/* Where to note what the guest has written, for savestates: every store sets the byte at `table + (address >> shift)` to 1.
- * That stands for the 1 << shift bytes of memory whose entry it is, and also for `beyond` bytes after them, less than one
- * entry has. The table is in the lower 2 GiB of this process, where its entry for address 0 may be left out and even have a
- * negative address. It needs one for every address the guest writes to, and one more on each side of those: a store whose
- * entry is missing faults.
- *
- * A store's mark may come before the store. So to take marks back, the emulator clears them, waits until every guest thread
- * has been outside of compiled code since, and only then reads the memory. What it writes itself it has to mark itself. */
-typedef struct dragoon_marks {
-    int32_t table;
-    uint32_t shift;
-    uint32_t beyond;
-} dragoon_marks;
 
 /* An engine for such a processor. Its addresses are those of this process, and nothing checks them. Code is only compiled in
  * the 4 GiB from `code` on: dragoon_run comes back with DRAGOON_INTERPRET everywhere else. The host's floating-point unit must

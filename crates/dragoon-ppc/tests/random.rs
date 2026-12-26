@@ -93,3 +93,19 @@ fn x64_quick() {
 fn x64_thorough() {
     programs(How::X64(dragoon_x64::Tuning { thorough_registers: true }), 400..600);
 }
+
+#[test]
+fn icbi_stops() {
+    let f = dragoon_ppc::lift(
+        &PLAN.guest(),
+        &|pc| Some(if pc == 0x1000 { 0x7c00_1fac } else { 0x4e80_0020 }),
+        &dragoon_ir::Around::NONE,
+        None,
+        0x1000,
+        Shape { entries: false, ..Shape::BEST },
+    );
+    assert!(matches!(
+        f.blocks[0].term,
+        dragoon_ir::ir::Term::Leave(dragoon_ir::ir::Leave::Stop(dragoon_ppc::INTERPRET), _)
+    ));
+}

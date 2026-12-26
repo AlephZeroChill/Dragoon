@@ -670,6 +670,20 @@ BUGS = [
     ("marks: one entry too far", "x64/emit", "Mem { base: TEMP, index: None, disp: t.offset }, 1", "Mem { base: TEMP, index: None, disp: t.offset + 1 }, 1"),
     ("marks: an interpreted store has none", "capi/arm64", "self.0.store(addr, bytes, value);\n        self.mark(addr, bytes);", "self.0.store(addr, bytes, value);"),
     ("marks: an interpreted exchange has none", "capi/arm64", "self.0.exchange(addr, bytes, old, new);\n        self.mark(addr, bytes);", "self.0.exchange(addr, bytes, old, new);"),
+    ("capi: slow load skips resume", "capi/lib", "unsafe { exit.resume(state, &slow.layout) };\n    Loaded { value: r.value, leave: 0 }", "Loaded { value: r.value, leave: 0 }"),
+    ("capi: slow store ignores leave", "capi/lib", "if unsafe { store(slow.user, state, address, value, u32::from(acc.bytes), acc.big) } {\n        return 1;\n    }", "let _ = unsafe { store(slow.user, state, address, value, u32::from(acc.bytes), acc.big) };"),
+    ("capi: slow load flips endianness", "capi/lib", "load(slow.user, state, address, u32::from(acc.bytes), acc.big)", "load(slow.user, state, address, u32::from(acc.bytes), !acc.big)"),
+    ("capi: PPC dirty marks always in state", "capi/ppc", "base: if m.dirty_in_memory { Base::Memory } else { Base::State },", "base: Base::State,"),
+    ("capi: PPC checked space loses check mask", "capi/ppc", "check_mask: self.check_mask.into(),", "check_mask: 0,"),
+    ("ppc: icbi stays a nop", "ppc/decode", "54 | 86 | 246 | 278 | 470 | 598 | 854 => Nop,", "54 | 86 | 246 | 278 | 470 | 598 | 854 | 982 => Nop,"),
+    ("ppc: mtmsr ignores non-EE bit changes", "ppc/lift", "let other = self.b.bin_imm(Bin::And, diff, u64::from(!0x8000u32));", "let other = self.b.iconst(Type::I32, 0);"),
+    ("ppc: mtmsr ignores pending interrupt", "ppc/lift", "let irq = self.b.select(any, enable, zero);", "let irq = zero;"),
+    ("capi: PPC MSR option ignored", "capi/ppc", "let msr = m.has_msr.then_some((m.msr, m.has_pending.then_some(m.pending)));", "let msr = None;"),
+    ("x64: fast store skips resume", "x64/emit", "a.back(Some(Cc::E), self.out.cold[i].resume as usize);", "let _ = self.out.cold[i].resume;"),
+    ("x64: fast store loses big-endian flag", "x64/emit", "let packed = u32::from(acc.bytes) | (u32::from(acc.big) << 8);", "let packed = u32::from(acc.bytes);"),
+    ("x64: pipe ignores buffer end", "x64/emit", "pipe_misses[1] = Some(a.skip(Some(Cc::AE)));", "pipe_misses[1] = None;"),
+    ("x64: pipe does not advance cursor", "x64/emit", "a.alu_imm(Alu::Add, true, Rm::R(TEMP), i32::from(acc.bytes));", "a.alu_imm(Alu::Add, true, Rm::R(TEMP), 0);"),
+    ("x64: pipe stores little-endian for big-endian", "x64/emit", "if acc.big && acc.bytes > 1 {\n                            a.movbe(acc.bytes, true, r, dst);\n                        }", "if false {\n                            a.movbe(acc.bytes, true, r, dst);\n                        }"),
     ("merged checks longer than memory", "ir/checks", "span.min(s.piece().unwrap() as i64)", "span"),
 ]
 
@@ -711,7 +725,15 @@ def attempt(copy, bug):
         cargo += ["--test", "known"]
     if any(w in name for w in ["claims a place", "pieces of", "a hooked instruction", "nobody counts", "nobody has", "nobody looks there", "quick", "does not look"]):
         cargo += ["--test", "engine"]
-    if "whole table" in name or "x64: margin" in name or " among " in name or "(no bug in x64)" == name:
+    if (
+        "whole table" in name
+        or "x64: margin" in name
+        or " among " in name
+        or "fast store" in name
+        or "pipe " in name
+        or "mtmsr" in name
+        or "(no bug in x64)" == name
+    ):
         crates += ["capi"]
         cargo += ["-pdragoon-capi", "--test", "header"]
     if file == "os":

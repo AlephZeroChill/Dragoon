@@ -617,7 +617,14 @@ impl Known {
 impl Jit {
     pub fn new(mode: Mode, code: std::ops::Range<u64>, near: bool) -> Self {
         let mode = mode.possible();
-        let handlers = Handlers { load: slow_load, store: slow_store, helpers: vec![] };
+        let handlers = Handlers {
+            load: slow_load,
+            store: slow_store,
+            helpers: vec![],
+            fast_user: 0,
+            fast_store: None,
+            pipe: None,
+        };
         let mut guest = guest(OFFSETS, RDRAM_SIZE);
         if near {
             guest.spaces[0].dirty =

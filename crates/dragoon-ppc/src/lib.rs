@@ -50,6 +50,10 @@ pub const GQR: u16 = 107;
 pub const RESERVE: u16 = 115;
 /// Index of what was there.
 pub const RESERVED: u16 = 116;
+/// Optional index of the machine state register (MSR), 32 bits.
+pub const MSR: u16 = 117;
+/// Optional index of a 32-bit flag that is nonzero while an external interrupt is pending.
+pub const PENDING: u16 = 118;
 /// See [`RESERVE`].
 pub const NONE: u32 = 1;
 /// The memory space.
@@ -104,6 +108,17 @@ pub fn guest(at: Offsets, memory: Space) -> Guest {
             .into(),
         ..Default::default()
     }
+}
+
+/// Like [`guest`], with the machine state register (`msr`) and an optional external-interrupt pending flag (`pending`)
+/// so `mfmsr` and EE-only `mtmsr` run in compiled code.
+pub fn guest_with_msr(at: Offsets, memory: Space, msr: u32, pending: Option<u32>) -> Guest {
+    let mut g = guest(at, memory);
+    g.regs.push(RegDesc { name: "msr".into(), ty: Type::I32, offset: msr });
+    if let Some(offset) = pending {
+        g.regs.push(RegDesc { name: "pending".into(), ty: Type::I32, offset });
+    }
+    g
 }
 
 /// A field of the condition register as four bits: less, greater, equal, and summary overflow or unordered.

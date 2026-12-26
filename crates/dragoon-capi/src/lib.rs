@@ -11,10 +11,14 @@ mod ppc;
 pub use arm64::*;
 use dragoon_engine::{Begin, Config, Decoder, Engine, Event, Fetch, Hook, Replacement};
 use dragoon_ir::Shape;
-use dragoon_runtime::{Direct, Exit, Handlers, Layout, Links, Loaded};
+use dragoon_runtime::{Direct, Exit, Handlers, Layout, Links, Loaded, Pipe, Why};
 use dragoon_x64::{Compiler, Tuning};
 pub use ppc::*;
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 #[cfg(windows)]
 #[global_allocator]
@@ -95,6 +99,87 @@ pub struct Stats {
 /// `dragoon_compute`.
 pub type Compute = unsafe extern "C" fn(*mut u8, *const Exit, u64, u64, u64, u64) -> u64;
 
+/// `dragoon_loaded`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs, reason = "the header has them")]
+pub struct SlowLoaded {
+    pub value: u64,
+    pub leave: bool,
+}
+
+/// `dragoon_slow_load`.
+pub type SlowLoad = unsafe extern "C" fn(*mut c_void, *mut u8, u64, u32, bool) -> SlowLoaded;
+
+/// `dragoon_slow_store`.
+pub type SlowStore = unsafe extern "C" fn(*mut c_void, *mut u8, u64, u64, u32, bool) -> bool;
+
+/// `dragoon_fast_store`.
+pub type FastStore = unsafe extern "C" fn(usize, u64, u64, u32) -> u64;
+
+/// `dragoon_pipe`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs, reason = "the header has them")]
+pub struct CapiPipe {
+    pub mask: u64,
+    pub value: u64,
+    pub cur: i32,
+    pub end: i32,
+}
+
+/// Per-engine slow-path context for checked memory spaces.
+struct Slow {
+    user: *mut c_void,
+    layout: Layout,
+    load: Option<SlowLoad>,
+    store: Option<SlowStore>,
+}
+
+// What belongs to the emulator may be used on any thread: see `dragoon.h`.
+unsafe impl Send for Slow {}
+unsafe impl Sync for Slow {}
+
+static HAS_SLOW: AtomicBool = AtomicBool::new(false);
+static SLOW_EPOCH: AtomicU64 = AtomicU64::new(1);
+static SLOW: OnceLock<RwLock<HashMap<usize, usize>>> = OnceLock::new();
+
+thread_local! {
+    static ACTIVE_SLOW: Cell<*const Slow> = const { Cell::new(std::ptr::null()) };
+    static CACHED_SLOW: Cell<(u64, usize, *const Slow)> = const { Cell::new((0, 0, std::ptr::null())) };
+}
+
+struct SlowGuard(*const Slow);
+
+impl SlowGuard {
+    fn enter(engine: &Engine) -> Self {
+        let prev = ACTIVE_SLOW.get();
+        if HAS_SLOW.load(Ordering::Relaxed) {
+            let key = (&raw const *engine) as usize;
+            let epoch = SLOW_EPOCH.load(Ordering::Acquire);
+            let cached = CACHED_SLOW.get();
+            let ptr = if cached.0 == epoch && cached.1 == key {
+                cached.2
+            } else {
+                let ptr = SLOW
+                    .get()
+                    .and_then(|map| map.read().unwrap().get(&key).copied())
+                    .map_or(std::ptr::null(), |p| p as *const Slow);
+                CACHED_SLOW.set((epoch, key, ptr));
+                ptr
+            };
+            ACTIVE_SLOW.set(ptr);
+        }
+        Self(prev)
+    }
+}
+
+impl Drop for SlowGuard {
+    fn drop(&mut self) {
+        ACTIVE_SLOW.set(self.0);
+    }
+}
+
 unsafe extern "C" fn no_load(_: *mut u8, _: *const Exit, _: u64) -> Loaded {
     unreachable!("every address is plain memory")
 }
@@ -103,8 +188,58 @@ unsafe extern "C" fn no_store(_: *mut u8, _: *const Exit, _: u64, _: u64) -> u64
     unreachable!("every address is plain memory")
 }
 
+unsafe extern "C" fn capi_slow_load(state: *mut u8, exit: *const Exit, address: u64) -> Loaded {
+    let slow = unsafe { &*ACTIVE_SLOW.get() };
+    let exit = unsafe { &*exit };
+    let Why::Slow(acc) = exit.why else { unreachable!("slow load without Slow exit") };
+    unsafe { exit.apply(state, &slow.layout) };
+    let Some(load) = slow.load else {
+        return Loaded { value: 0, leave: 1 };
+    };
+    let r = unsafe { load(slow.user, state, address, u32::from(acc.bytes), acc.big) };
+    if r.leave {
+        return Loaded { value: 0, leave: 1 };
+    }
+    unsafe { exit.resume(state, &slow.layout) };
+    Loaded { value: r.value, leave: 0 }
+}
+
+unsafe extern "C" fn capi_slow_store(state: *mut u8, exit: *const Exit, address: u64, value: u64) -> u64 {
+    let slow = unsafe { &*ACTIVE_SLOW.get() };
+    let exit = unsafe { &*exit };
+    let Why::Slow(acc) = exit.why else { unreachable!("slow store without Slow exit") };
+    unsafe { exit.apply(state, &slow.layout) };
+    let Some(store) = slow.store else {
+        return 1;
+    };
+    if unsafe { store(slow.user, state, address, value, u32::from(acc.bytes), acc.big) } {
+        return 1;
+    }
+    unsafe { exit.resume(state, &slow.layout) };
+    0
+}
+
 /// An engine on this machine, for a guest whose addresses are all plain memory. Its code is in the 4 GiB from `start` on.
 fn x64(decoder: Box<dyn Decoder>, options: &Options, start: u64, helpers: Vec<Compute>) -> *mut Engine {
+    x64_slow(decoder, options, start, helpers, None)
+}
+
+/// Optional slow-path handlers passed to [`x64_slow`].
+struct SlowHandlers {
+    load: Option<SlowLoad>,
+    store: Option<SlowStore>,
+    fast_store: Option<FastStore>,
+    pipe: Option<Pipe>,
+}
+
+/// Like [`x64`], with optional slow-path load and store callbacks for checked memory spaces.
+fn x64_slow(
+    decoder: Box<dyn Decoder>,
+    options: &Options,
+    start: u64,
+    helpers: Vec<Compute>,
+    slow: Option<SlowHandlers>,
+) -> *mut Engine {
     let at = options.layout;
     let layout = Layout {
         cycles: at.cycles,
@@ -118,9 +253,20 @@ fn x64(decoder: Box<dyn Decoder>, options: &Options, start: u64, helpers: Vec<Co
         counts: !options.uncounted,
         calls: (at.calls != 0).then_some(at.calls),
     };
+    let handlers = match &slow {
+        Some(s) => Handlers {
+            load: capi_slow_load,
+            store: capi_slow_store,
+            helpers,
+            fast_user: options.user as usize,
+            fast_store: s.fast_store,
+            pipe: s.pipe,
+        },
+        None => Handlers { load: no_load, store: no_store, helpers, fast_user: 0, fast_store: None, pipe: None },
+    };
     let config = Config {
-        layout,
-        handlers: Handlers { load: no_load, store: no_store, helpers },
+        layout: layout.clone(),
+        handlers,
         fetch: (options.fetch, options.user),
         shape: Shape::BEST,
         polls: None,
@@ -129,7 +275,14 @@ fn x64(decoder: Box<dyn Decoder>, options: &Options, start: u64, helpers: Vec<Co
         begin: options.begin,
         backend: Box::new(|setup| Box::new(Compiler::new(setup, Tuning { thorough_registers: true }))),
     };
-    Box::into_raw(Box::new(Engine::new(decoder, config)))
+    let engine = Box::into_raw(Box::new(Engine::new(decoder, config)));
+    if let Some(s) = slow {
+        let ptr = Box::into_raw(Box::new(Slow { user: options.user, layout, load: s.load, store: s.store })) as usize;
+        SLOW.get_or_init(Default::default).write().unwrap().insert(engine as usize, ptr);
+        SLOW_EPOCH.fetch_add(1, Ordering::Release);
+        HAS_SLOW.store(true, Ordering::Release);
+    }
+    engine
 }
 
 /// Ends an engine.
@@ -139,7 +292,14 @@ fn x64(decoder: Box<dyn Decoder>, options: &Options, start: u64, helpers: Vec<Co
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dragoon_free(engine: *mut Engine) {
     if !engine.is_null() {
+        let slow = SLOW.get().and_then(|map| map.write().unwrap().remove(&(engine as usize)));
+        if slow.is_some() {
+            SLOW_EPOCH.fetch_add(1, Ordering::Release);
+        }
         drop(unsafe { Box::from_raw(engine) });
+        if let Some(ptr) = slow {
+            drop(unsafe { Box::from_raw(ptr as *mut Slow) });
+        }
     }
 }
 
@@ -155,6 +315,7 @@ pub extern "C" fn dragoon_table(engine: &Engine) -> *mut u64 {
 /// See [`Engine::run`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dragoon_run(engine: &Engine, state: *mut u8) -> Happened {
+    let _guard = SlowGuard::enter(engine);
     unsafe { engine.run(state) }.into()
 }
 
@@ -164,6 +325,7 @@ pub unsafe extern "C" fn dragoon_run(engine: &Engine, state: *mut u8) -> Happene
 /// See [`Engine::run`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dragoon_run_original(engine: &Engine, state: *mut u8) -> Happened {
+    let _guard = SlowGuard::enter(engine);
     unsafe { engine.run_original(state) }.into()
 }
 

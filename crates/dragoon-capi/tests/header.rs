@@ -35,7 +35,13 @@ fn the_header_matches() {
             regions instructions code tables wasted changed context flushes nanoseconds longest entered waiting
             late late_nanoseconds
         }
+        dragoon_marks = Marks { table shift beyond }
+        dragoon_loaded = SlowLoaded { value leave }
+        dragoon_pipe = CapiPipe { mask value cur end }
         dragoon_ppc_registers = Registers { gpr fpr cr lr ctr ca gqr reserve reserved }
+        dragoon_ppc_memory = PpcMemory {
+            check_mask check_value offset_mask load store fast_store pipe dirty dirty_in_memory has_msr msr has_pending pending
+        }
         dragoon_arm64_registers = Arm64Registers { x sp v flags fpcr fpsr tpidr tpidrro exclusive value }
         dragoon_arm64_step = Arm64Step { kind number line }
     };
@@ -729,5 +735,331 @@ fn arm_modules_and_switches() {
             assert_eq!(s.cycles, if uncounted { 0 } else { cycles });
             dragoon_free(made);
         }
+    }
+}
+
+/// A checked 32-bit PowerPC memory window routes out-of-window accesses to slow handlers and marks fast stores.
+#[test]
+fn ppc_checked_memory_and_dirty_marks() {
+    #[repr(C)]
+    struct CheckedState {
+        inner: State,
+        dirty: [u8; 0x101],
+    }
+    struct SlowLog {
+        ram: Vec<u8>,
+        loads: Vec<(u64, u32, bool, u64)>,
+        stores: Vec<(u64, u64, u32, bool, u64)>,
+        leave_at: u64,
+    }
+    unsafe extern "C" fn fetch_ram(user: *mut c_void, pc: u64, word: *mut u32) -> bool {
+        let log = unsafe { &*user.cast::<SlowLog>() };
+        let off = pc.wrapping_sub(0x8000_0000);
+        if off + 4 > log.ram.len() as u64 {
+            return false;
+        }
+        unsafe { *word = u32::from_be_bytes(log.ram[off as usize..][..4].try_into().unwrap()) };
+        true
+    }
+    unsafe extern "C" fn on_load(user: *mut c_void, state: *mut u8, addr: u64, bytes: u32, big: bool) -> SlowLoaded {
+        let log = unsafe { &mut *user.cast::<SlowLog>() };
+        let s = unsafe { &*state.cast::<CheckedState>() };
+        log.loads.push((addr, bytes, big, s.inner.pc));
+        if addr == log.leave_at {
+            return SlowLoaded { value: 0, leave: true };
+        }
+        let value = match (addr, bytes, big) {
+            (0xcc00_2000, 2, true) => 0x8005, // sign-extended by lha to 0xffff_8005
+            (0xcc00_2004, 4, false) => 0x1234_5678,
+            _ => 0xdead_beef,
+        };
+        SlowLoaded { value, leave: false }
+    }
+    unsafe extern "C" fn on_store(
+        user: *mut c_void,
+        state: *mut u8,
+        addr: u64,
+        val: u64,
+        bytes: u32,
+        big: bool,
+    ) -> bool {
+        let log = unsafe { &mut *user.cast::<SlowLog>() };
+        let s = unsafe { &*state.cast::<CheckedState>() };
+        log.stores.push((addr, val, bytes, big, s.inner.pc));
+        addr == log.leave_at
+    }
+
+    for dirty_in_memory in [false, true] {
+        // 64 KiB plain window at 0x8000_0000..0x8001_0000, plus space after it for an in-memory dirty table.
+        let mut log =
+            Box::new(SlowLog { ram: vec![0u8; 0x1_0200], loads: vec![], stores: vec![], leave_at: 0xcc00_9000 });
+        let put = |ram: &mut [u8], at: usize, words: &[u32]| {
+            for (i, w) in words.iter().enumerate() {
+                ram[at + i * 4..][..4].copy_from_slice(&w.to_be_bytes());
+            }
+        };
+        // Fast stores in blocks 0x20 (0x2000) and 0x21 (0x2100), slow store to 0xcc00_8000, slow lha from 0xcc00_2000,
+        // slow lwbrx from 0xcc00_2004, then sc.
+        // r3 = 0x8000_2000, r4 = 0xcc00_8000, r5 = 0xcc00_2000, r6 = 4, r7 = 0x1122_3344
+        put(
+            &mut log.ram,
+            0x1000,
+            &[
+                0x90e3_0000, // stw r7, 0(r3)          -> fast store block 0x20
+                0x90e3_0104, // stw r7, 0x104(r3)      -> fast store block 0x21
+                0x90e4_0000, // stw r7, 0(r4)          -> slow store 0xcc00_8000 (4, big=true)
+                0xa905_0000, // lha r8, 0(r5)          -> slow load 0xcc00_2000 (2, big=true, signed)
+                0x7d25_342c, // lwbrx r9, r5, r6       -> slow load 0xcc00_2004 (4, big=false)
+                0x4400_0002, // sc
+            ],
+        );
+        // A second routine whose slow store asks to leave: stw r7, 0(r4); sc
+        put(&mut log.ram, 0x1100, &[0x90e4_0000, 0x4400_0002]);
+
+        let dirty = Marks {
+            table: if dirty_in_memory { 0x1_0000 } else { offset_of!(CheckedState, dirty) as i32 },
+            shift: 8,
+            beyond: 0,
+        };
+        let mem = PpcMemory {
+            check_mask: 0xffff_0000,
+            check_value: 0x8000_0000,
+            offset_mask: 0x0000_ffff,
+            load: Some(on_load),
+            store: Some(on_store),
+            fast_store: None,
+            pipe: std::ptr::null(),
+            dirty: &dirty,
+            dirty_in_memory,
+            has_msr: false,
+            msr: 0,
+            has_pending: false,
+            pending: 0,
+        };
+        let options = Options {
+            layout: LAYOUT,
+            user: (&raw mut *log).cast(),
+            fetch: fetch_ram,
+            memory: 32 << 20,
+            threads: 0,
+            margin: false,
+            uncounted: false,
+            begin: None,
+        };
+        let mut s = unsafe { std::mem::zeroed::<CheckedState>() };
+        (s.inner.pc, s.inner.next, s.inner.deadline, s.inner.reserve) = (0x8000_1000, u64::MAX, 1000, 1);
+        s.inner.memory = log.ram.as_mut_ptr();
+        s.inner.gpr[3] = 0x8000_2000;
+        s.inner.gpr[4] = 0xcc00_8000;
+        s.inner.gpr[5] = 0xcc00_2000;
+        s.inner.gpr[6] = 4;
+        s.inner.gpr[7] = 0x1122_3344;
+
+        unsafe {
+            let made = dragoon_ppc_memory_new(&options, &REGISTERS, &[estimate; 2], &mem);
+            let e = &*made;
+            s.inner.table = dragoon_table(e);
+            let ev = dragoon_run(e, (&raw mut s).cast());
+            assert_eq!((ev.kind, s.inner.pc, s.inner.cycles), (2, 0x8000_1014, 5));
+            assert_eq!((s.inner.gpr[8], s.inner.gpr[9]), (0xffff_8005, 0x1234_5678));
+            assert_eq!(&log.ram[0x2000..0x2004], &0x1122_3344u32.to_be_bytes());
+            assert_eq!(&log.ram[0x2104..0x2108], &0x1122_3344u32.to_be_bytes());
+            assert_eq!(log.stores, vec![(0xcc00_8000, 0x1122_3344, 4, true, 0x8000_1008)]);
+            assert_eq!(log.loads, vec![(0xcc00_2000, 2, true, 0x8000_100c), (0xcc00_2004, 4, false, 0x8000_1010)]);
+            let marks = if dirty_in_memory { &log.ram[0x1_0000..0x1_0100] } else { &s.dirty[..0x100] };
+            let marked: Vec<usize> = (0..0x100).filter(|&i| marks[i] != 0).collect();
+            assert_eq!(marked, vec![0x20, 0x21]);
+
+            // Leaving from a slow store stops with DRAGOON_INTERPRET at that exact instruction.
+            (s.inner.pc, s.inner.cycles, s.inner.gpr[4]) = (0x8000_1100, 0, 0xcc00_9000);
+            let ev = dragoon_run(e, (&raw mut s).cast());
+            assert_eq!((ev.kind, s.inner.pc, s.inner.cycles), (2, 0x8000_1100, 0));
+
+            dragoon_free(made);
+        }
+    }
+}
+
+/// Stateless fast slow-path stores, inline write-gather pipes, and native `mfmsr` / `mtmsr`.
+#[test]
+fn ppc_fast_store_pipe_and_msr() {
+    #[repr(C)]
+    struct FastState {
+        inner: State,
+        msr: u32,
+        pending: u32,
+        pipe_cur: *mut u8,
+        pipe_end: *const u8,
+    }
+    struct Log {
+        ram: Vec<u8>,
+        fast_stores: Vec<(u64, u64, u32)>,
+        slow_stores: usize,
+        leave_at: u64,
+    }
+    unsafe extern "C" fn fetch_ram(user: *mut c_void, pc: u64, word: *mut u32) -> bool {
+        let log = unsafe { &*user.cast::<Log>() };
+        let off = pc.wrapping_sub(0x8000_0000);
+        if off + 4 > log.ram.len() as u64 {
+            return false;
+        }
+        unsafe { *word = u32::from_be_bytes(log.ram[off as usize..][..4].try_into().unwrap()) };
+        true
+    }
+    unsafe extern "C" fn on_slow_store(user: *mut c_void, _: *mut u8, _: u64, _: u64, _: u32, _: bool) -> bool {
+        unsafe { (*user.cast::<Log>()).slow_stores += 1 };
+        true
+    }
+    unsafe extern "C" fn on_fast_store(user: usize, addr: u64, val: u64, acc: u32) -> u64 {
+        let log = unsafe { &mut *(user as *mut Log) };
+        log.fast_stores.push((addr, val, acc));
+        u64::from(addr == log.leave_at)
+    }
+
+    let mut log =
+        Box::new(Log { ram: vec![0u8; 0x1_0000], fast_stores: vec![], slow_stores: 0, leave_at: 0xcc00_9000 });
+    let put = |ram: &mut [u8], at: usize, words: &[u32]| {
+        for (i, w) in words.iter().enumerate() {
+            ram[at + i * 4..][..4].copy_from_slice(&w.to_be_bytes());
+        }
+    };
+    // 0x8000_1000: pipe stores (stb, sth, stw, stfs, stwbrx) + non-pipe fast_store (0xcc00_2000) + sc
+    // r3 = 0xcc00_8000 (pipe), r4 = 0xcc00_2000 (non-pipe), r5 = 0x1122_3344, r6 = 0xaabb_ccdd, f1 = 1.5 (0x3fc0_0000)
+    put(
+        &mut log.ram,
+        0x1000,
+        &[
+            0x98a3_0000, // stb r5, 0(r3)         -> pipe: [0x44]
+            0xb0a3_0000, // sth r5, 0(r3)         -> pipe: [0x33, 0x44]
+            0x90a3_0000, // stw r5, 0(r3)         -> pipe: [0x11, 0x22, 0x33, 0x44]
+            0xd023_0000, // stfs f1, 0(r3)        -> pipe: [0x3f, 0xc0, 0x00, 0x00]
+            0x7cc0_1d2c, // stwbrx r6, 0, r3      -> pipe (little-endian): [0xdd, 0xcc, 0xbb, 0xaa]
+            0x90a4_0000, // stw r5, 0(r4)         -> non-pipe fast_store (0xcc00_2000, 0x11223344, 0x104)
+            0x7cc0_252c, // stwbrx r6, 0, r4      -> non-pipe fast_store (0xcc00_2000, 0xaabbccdd, 0x004)
+            0x4400_0002, // sc
+        ],
+    );
+    // 0x8000_1100: fast_store that asks to leave (r4 = 0xcc00_9000), must preserve r5 and not double-call slow store.
+    put(&mut log.ram, 0x1100, &[0x90a4_0000, 0x4400_0002]);
+    // 0x8000_1200: mfmsr r8; mtmsr r9; mfmsr r10; sc
+    put(
+        &mut log.ram,
+        0x1200,
+        &[
+            0x7d00_00a6, // mfmsr r8
+            0x7d20_0124, // mtmsr r9
+            0x7d40_00a6, // mfmsr r10
+            0x4400_0002, // sc
+        ],
+    );
+
+    let mut pipe_buf = [0u8; 32];
+    let pipe = CapiPipe {
+        mask: 0xffff_c000,
+        value: 0xcc00_8000,
+        cur: offset_of!(FastState, pipe_cur) as i32,
+        end: offset_of!(FastState, pipe_end) as i32,
+    };
+    let mem = PpcMemory {
+        check_mask: 0xffff_0000,
+        check_value: 0x8000_0000,
+        offset_mask: 0x0000_ffff,
+        load: None,
+        store: Some(on_slow_store),
+        fast_store: Some(on_fast_store),
+        pipe: &pipe,
+        dirty: std::ptr::null(),
+        dirty_in_memory: false,
+        has_msr: true,
+        msr: offset_of!(FastState, msr) as u32,
+        has_pending: true,
+        pending: offset_of!(FastState, pending) as u32,
+    };
+    let options = Options {
+        layout: LAYOUT,
+        user: (&raw mut *log).cast(),
+        fetch: fetch_ram,
+        memory: 32 << 20,
+        threads: 0,
+        margin: false,
+        uncounted: false,
+        begin: None,
+    };
+    let mut s = unsafe { std::mem::zeroed::<FastState>() };
+    (s.inner.pc, s.inner.next, s.inner.deadline, s.inner.reserve) = (0x8000_1000, u64::MAX, 1000, 1);
+    s.inner.memory = log.ram.as_mut_ptr();
+    s.inner.gpr[3] = 0xcc00_8000;
+    s.inner.gpr[4] = 0xcc00_2000;
+    s.inner.gpr[5] = 0x1122_3344;
+    s.inner.gpr[6] = 0xaabb_ccdd;
+    s.inner.fpr[1] = [1.5, 1.5];
+    s.pipe_cur = pipe_buf.as_mut_ptr();
+    s.pipe_end = unsafe { pipe_buf.as_ptr().add(24) };
+
+    unsafe {
+        let made = dragoon_ppc_memory_new(&options, &REGISTERS, &[estimate; 2], &mem);
+        let e = &*made;
+        s.inner.table = dragoon_table(e);
+
+        // 1. Pipe appends all 15 bytes in exact guest byte order; non-pipe hits fast_store directly.
+        let ev = dragoon_run(e, (&raw mut s).cast());
+        assert_eq!((ev.kind, s.inner.pc), (2, 0x8000_101c));
+        assert_eq!(s.pipe_cur.offset_from(pipe_buf.as_ptr()), 15);
+        assert_eq!(
+            &pipe_buf[..15],
+            &[0x44, 0x33, 0x44, 0x11, 0x22, 0x33, 0x44, 0x3f, 0xc0, 0x00, 0x00, 0xdd, 0xcc, 0xbb, 0xaa]
+        );
+        assert_eq!(log.fast_stores, vec![(0xcc00_2000, 0x1122_3344, 0x104), (0xcc00_2000, 0xaabb_ccdd, 0x004)]);
+        assert_eq!(log.slow_stores, 0);
+        // Live FP register survived fast_store calls untouched.
+        assert_eq!(s.inner.fpr[1][0], 1.5);
+
+        // 2. When the pipe buffer is full (`cur >= end`), pipe stores fall through to fast_store.
+        log.fast_stores.clear();
+        s.pipe_cur = pipe_buf.as_mut_ptr().add(24);
+        (s.inner.pc, s.inner.cycles) = (0x8000_1000, 0);
+        let ev = dragoon_run(e, (&raw mut s).cast());
+        assert_eq!((ev.kind, s.inner.pc), (2, 0x8000_101c));
+        assert_eq!(s.pipe_cur.offset_from(pipe_buf.as_ptr()), 24);
+        assert_eq!(log.fast_stores.len(), 7);
+        assert_eq!(log.fast_stores[0], (0xcc00_8000, 0x44, 0x101));
+
+        // 3. fast_store returning nonzero leaves with DRAGOON_INTERPRET at exact PC without calling slow store.
+        log.fast_stores.clear();
+        (s.inner.pc, s.inner.cycles, s.inner.gpr[4]) = (0x8000_1100, 0, 0xcc00_9000);
+        let ev = dragoon_run(e, (&raw mut s).cast());
+        assert_eq!((ev.kind, s.inner.pc, s.inner.cycles), (2, 0x8000_1100, 0));
+        assert_eq!(log.fast_stores, vec![(0xcc00_9000, 0x1122_3344, 0x104)]);
+        assert_eq!(log.slow_stores, 0);
+
+        // 4. mfmsr + EE-only mtmsr (1 -> 0 and 0 -> 1 with pending == 0) stay in compiled code.
+        (s.msr, s.pending) = (0x0000_a032, 0);
+        (s.inner.pc, s.inner.cycles, s.inner.gpr[9]) = (0x8000_1200, 0, 0x0000_2032);
+        let ev = dragoon_run(e, (&raw mut s).cast());
+        assert_eq!(
+            (ev.kind, s.inner.pc, s.msr, s.inner.gpr[8], s.inner.gpr[10]),
+            (2, 0x8000_120c, 0x2032, 0xa032, 0x2032)
+        );
+
+        (s.inner.pc, s.inner.cycles, s.inner.gpr[9]) = (0x8000_1200, 0, 0x0000_a032);
+        let ev = dragoon_run(e, (&raw mut s).cast());
+        assert_eq!(
+            (ev.kind, s.inner.pc, s.msr, s.inner.gpr[8], s.inner.gpr[10]),
+            (2, 0x8000_120c, 0xa032, 0x2032, 0xa032)
+        );
+
+        // 5. Enabling EE (0 -> 1) when pending != 0 stops at mtmsr without updating MSR.
+        (s.msr, s.pending) = (0x0000_2032, 1);
+        (s.inner.pc, s.inner.cycles, s.inner.gpr[9]) = (0x8000_1200, 0, 0x0000_a032);
+        let ev = dragoon_run(e, (&raw mut s).cast());
+        assert_eq!((ev.kind, s.inner.pc, s.msr, s.inner.gpr[8]), (2, 0x8000_1204, 0x2032, 0x2032));
+
+        // 6. Changing any non-EE MSR bit (e.g. clearing FP 0x2000) stops at mtmsr without updating MSR.
+        (s.msr, s.pending) = (0x0000_a032, 0);
+        (s.inner.pc, s.inner.cycles, s.inner.gpr[9]) = (0x8000_1200, 0, 0x0000_8032);
+        let ev = dragoon_run(e, (&raw mut s).cast());
+        assert_eq!((ev.kind, s.inner.pc, s.msr), (2, 0x8000_1204, 0xa032));
+
+        dragoon_free(made);
     }
 }

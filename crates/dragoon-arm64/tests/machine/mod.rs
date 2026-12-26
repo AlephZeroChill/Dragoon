@@ -266,7 +266,14 @@ impl Runner {
         let ram = Ram::new(number);
         let marks = Marks::new(number, &ram);
         let guest = guest(AT, flat(marks.as_ref().map(|m| m.map)));
-        let handlers = Handlers { load, store, helpers: vec![helper::<0>, helper::<1>, helper::<2>] };
+        let handlers = Handlers {
+            load,
+            store,
+            helpers: vec![helper::<0>, helper::<1>, helper::<2>],
+            fast_user: 0,
+            fast_store: None,
+            pipe: None,
+        };
         let setup = Setup { guest: guest.clone(), layout: layout(), handlers };
         let mut compiler = Compiler::new(setup, Tuning { thorough_registers });
         let mut memory = dragoon_runtime::Memory::new(1 << 24);

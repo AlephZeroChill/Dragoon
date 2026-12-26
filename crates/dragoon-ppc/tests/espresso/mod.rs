@@ -254,7 +254,14 @@ struct Compiled {
 
 /// The emulator's functions.
 pub fn handlers() -> Handlers {
-    Handlers { load: slow_load, store: slow_store, helpers: vec![reciprocal, root] }
+    Handlers {
+        load: slow_load,
+        store: slow_store,
+        helpers: vec![reciprocal, root],
+        fast_user: 0,
+        fast_store: None,
+        pipe: None,
+    }
 }
 
 /// The compiled code of one window.

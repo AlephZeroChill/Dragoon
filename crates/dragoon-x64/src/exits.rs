@@ -274,9 +274,15 @@ unsafe extern "sysv64" fn slow(frame: *mut Frame) -> usize {
             (r.leave == 0).then_some(Some((result, to.cut(x))))
         }
         Kind::Store { acc, base, offset, value } => {
-            let x = get(value) & (u64::MAX >> (64 - u32::from(acc.bytes) * 8));
-            let leave = unsafe { (handlers.store)(state, exit, address(acc, base, offset), x) };
-            (leave == 0).then_some(None)
+            if handlers.fast_store.is_some() && !guest.spaces[acc.space.0 as usize].guarded {
+                // Fast cold stub already ran `fast_store` and it requested to leave.
+                unsafe { exit.apply(state, layout) };
+                None
+            } else {
+                let x = get(value) & (u64::MAX >> (64 - u32::from(acc.bytes) * 8));
+                let leave = unsafe { (handlers.store)(state, exit, address(acc, base, offset), x) };
+                (leave == 0).then_some(None)
+            }
         }
         _ => {
             unsafe { exit.apply(state, layout) };
@@ -417,6 +423,10 @@ pub(crate) struct Stubs {
     /// With [`calls`]: goes on at the pc in [`TEMP`], for guest returns to where no call has noted. The state has everything
     /// but that pc.
     pub search: usize,
+    /// Stateless slow-path store saving caller-saved integer and float registers, calling `Handlers::fast_store` directly.
+    pub fast_store: usize,
+    /// The same for regions that use no floating-point or vector registers.
+    pub fast_store_int: usize,
 }
 
 /// Before the stack grows by this many bytes at once. Windows adds one page at a time, when the next one is touched. Beyond
@@ -587,11 +597,69 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
         find(&mut a, s, offset, out);
     }
 
+    let mut emit_fast_store = |save_fp: bool| -> usize {
+        a.code.resize(a.code.len().next_multiple_of(32), 0xcc);
+        let here = a.here();
+        let Some(fast_fn) = s.handlers.fast_store else {
+            return here;
+        };
+        let shadow: i32 = if cfg!(windows) { 32 } else { 0 };
+        let gpr_off: i32 = shadow + if save_fp { 240 } else { 0 };
+        let rsp_off: i32 = gpr_off + 64;
+        let total: i32 = rsp_off + 16; // multiple of 16 bytes
+        let saved_gprs = [RAX, RCX, RDX, RSI, RDI, R8, R9, R10];
+        let at_rsp = |disp: i32| Mem { base: RSP, index: None, disp };
+        let at_orig = |disp: i32| Mem { base: TEMP, index: None, disp };
+
+        a.mov(true, TEMP, RSP);
+        a.alu_imm(Alu::And, true, Rm::R(RSP), -16);
+        a.alu_imm(Alu::Sub, true, Rm::R(RSP), total);
+        a.store(8, at_rsp(rsp_off), TEMP);
+        for (i, &r) in saved_gprs.iter().enumerate() {
+            a.store(8, at_rsp(gpr_off + i as i32 * 8), r);
+        }
+        if save_fp {
+            for r in 0..FTEMP {
+                a.v_store(at_rsp(shadow + r as i32 * 16), r);
+            }
+        }
+        if cfg!(windows) {
+            a.imm(RCX, s.handlers.fast_user as u64);
+            a.load(true, RDX, at_orig(8));
+            a.load(true, R8, at_orig(16));
+            a.load(false, R9, at_orig(24));
+        } else {
+            a.imm(RDI, s.handlers.fast_user as u64);
+            a.load(true, RSI, at_orig(8));
+            a.load(true, RDX, at_orig(16));
+            a.load(false, RCX, at_orig(24));
+        }
+        a.imm(RAX, fast_fn as *const () as u64);
+        a.call_rm(Rm::R(RAX));
+        a.load(true, TEMP, at_rsp(rsp_off));
+        a.store(8, at_orig(24), RAX);
+        if save_fp {
+            for r in 0..FTEMP {
+                a.v_load(r, Rm::M(at_rsp(shadow + r as i32 * 16)));
+            }
+        }
+        for (i, &r) in saved_gprs.iter().enumerate() {
+            a.load(true, r, at_rsp(gpr_off + i as i32 * 8));
+        }
+        a.mov(true, RSP, TEMP);
+        a.load(true, TEMP, Mem { base: RSP, index: None, disp: 24 });
+        a.ret();
+        here
+    };
+    let fast_store = emit_fast_store(true);
+    let fast_store_int = emit_fast_store(false);
+
     let at = memory.add(&a.code);
     // What the code above does with its arguments is what `Entry` says.
     let entry = unsafe { std::mem::transmute::<*const u8, Enter>(at) };
-    let [leave, cut, fma, nan, search] = [stub, cut, fma, nan, start].map(|x| at as usize + x);
-    (Entry(entry), Stubs { leave, cut, fma, nan, search })
+    let [leave, cut, fma, nan, search, fast_store, fast_store_int] =
+        [stub, cut, fma, nan, start, fast_store, fast_store_int].map(|x| at as usize + x);
+    (Entry(entry), Stubs { leave, cut, fma, nan, search, fast_store, fast_store_int })
 }
 
 /// [`Stubs::search`]. `out` is the way back to whoever ran compiled code.

@@ -1,13 +1,19 @@
-use crate::{Compute, Options, x64};
+use crate::{CapiPipe, Compute, FastStore, Marks, Options, SlowHandlers, SlowLoad, SlowStore, x64_slow};
 use dragoon_engine::{Context, Decoder, Engine};
-use dragoon_ir::guest::{Space, Storage};
+use dragoon_ir::guest::{Base, ByteMap, Space, Storage};
 use dragoon_ir::{Around, Function, Guest, Shape, Type};
 use dragoon_ppc::Offsets;
+use dragoon_runtime::Pipe;
 
 /// 32-bit PowerPC code with paired singles, for the engine.
 struct Decode {
     at: Offsets,
+    check_mask: u32,
+    check_value: u32,
+    offset_mask: u32,
     margin: bool,
+    dirty: Option<ByteMap>,
+    msr: Option<(u32, Option<u32>)>,
 }
 
 impl Decoder for Decode {
@@ -15,17 +21,20 @@ impl Decoder for Decode {
         let memory = Space {
             name: "memory".into(),
             addr: Type::I32,
-            check_mask: 0,
-            check_value: 0,
-            offset_mask: u32::MAX.into(),
+            check_mask: self.check_mask.into(),
+            check_value: self.check_value.into(),
+            offset_mask: self.offset_mask.into(),
             storage: Storage::Bytes,
             unaligned: true,
             margin: self.margin,
             guarded: false,
-            dirty: None,
+            dirty: self.dirty,
             protect: None,
         };
-        dragoon_ppc::guest(self.at, memory)
+        match self.msr {
+            Some((msr, pending)) => dragoon_ppc::guest_with_msr(self.at, memory, msr, pending),
+            None => dragoon_ppc::guest(self.at, memory),
+        }
     }
 
     unsafe fn context(&self, state: *const u8) -> Context {
@@ -61,6 +70,26 @@ pub struct Registers {
     pub reserved: u32,
 }
 
+/// `dragoon_ppc_memory`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs, reason = "the header has them")]
+pub struct PpcMemory {
+    pub check_mask: u32,
+    pub check_value: u32,
+    pub offset_mask: u32,
+    pub load: Option<SlowLoad>,
+    pub store: Option<SlowStore>,
+    pub fast_store: Option<FastStore>,
+    pub pipe: *const CapiPipe,
+    pub dirty: *const Marks,
+    pub dirty_in_memory: bool,
+    pub has_msr: bool,
+    pub msr: u32,
+    pub has_pending: bool,
+    pub pending: u32,
+}
+
 /// An engine for PowerPC code.
 ///
 /// # Safety
@@ -71,11 +100,50 @@ pub unsafe extern "C" fn dragoon_ppc_new(
     registers: *const Registers,
     estimates: *const [Compute; 2],
 ) -> *mut Engine {
-    let (options, r, estimates) = unsafe { (&*options, &*registers, &*estimates) };
+    unsafe { dragoon_ppc_memory_new(options, registers, estimates, std::ptr::null()) }
+}
+
+/// An engine for PowerPC code with a checked memory window, slow-path handlers and optional dirty marks.
+///
+/// # Safety
+/// See `dragoon.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dragoon_ppc_memory_new(
+    options: *const Options,
+    registers: *const Registers,
+    estimates: *const [Compute; 2],
+    memory: *const PpcMemory,
+) -> *mut Engine {
+    let (options, r, estimates, mem) = unsafe { (&*options, &*registers, &*estimates, memory.as_ref()) };
     let Registers { gpr, fpr, cr, lr, ctr, ca, gqr, reserve, reserved } = *r;
     let at = Offsets { gpr, fpr, cr, lr, ctr, ca, gqr, reserve, reserved };
-    let decode = Decode { at, margin: options.margin };
-    x64(Box::new(decode), options, 0, estimates.to_vec())
+    let (check_mask, check_value, offset_mask, dirty, slow, msr) = match mem {
+        Some(m) => {
+            let dirty = unsafe { m.dirty.as_ref() }.map(|d| ByteMap {
+                base: if m.dirty_in_memory { Base::Memory } else { Base::State },
+                offset: d.table,
+                shift: d.shift.try_into().unwrap(),
+                beyond: d.beyond.try_into().unwrap(),
+            });
+            let pipe =
+                unsafe { m.pipe.as_ref() }.map(|p| Pipe { mask: p.mask, value: p.value, cur: p.cur, end: p.end });
+            let checked =
+                m.check_mask != 0 || m.load.is_some() || m.store.is_some() || m.fast_store.is_some() || pipe.is_some();
+            let msr = m.has_msr.then_some((m.msr, m.has_pending.then_some(m.pending)));
+            (
+                m.check_mask,
+                m.check_value,
+                m.offset_mask,
+                dirty,
+                checked.then_some(SlowHandlers { load: m.load, store: m.store, fast_store: m.fast_store, pipe }),
+                msr,
+            )
+        }
+        None => (0, 0, u32::MAX, None, None, None),
+    };
+    let margin = options.margin && check_mask == 0 && offset_mask == u32::MAX;
+    let decode = Decode { at, check_mask, check_value, offset_mask, margin, dirty, msr };
+    x64_slow(Box::new(decode), options, 0, estimates.to_vec(), slow)
 }
 
 /// A field of the condition register as four bits.

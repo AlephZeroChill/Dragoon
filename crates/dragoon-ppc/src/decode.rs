@@ -168,6 +168,14 @@ pub(crate) enum Insn {
         s: u8,
         special: u16,
     },
+    /// Reads the machine state register (`mfmsr`).
+    FromMsr {
+        d: u8,
+    },
+    /// Writes the machine state register (`mtmsr`).
+    ToMsr {
+        s: u8,
+    },
     /// Memory accesses are at `a + y`. `update`: that is `a` afterwards.
     Load {
         d: u8,
@@ -426,11 +434,13 @@ fn registers(w: u32) -> Insn {
         922 => unary(Un::SExt16),
         954 => unary(Un::SExt8),
         19 => FromCr { d },
+        83 => FromMsr { d },
         144 => ToCr { s: d, fields: (w >> 12) as u8 },
+        146 => ToMsr { s: d },
         339 => which.map_or(Unknown, |special| FromSpecial { d, special }),
         467 => which.map_or(Unknown, |special| ToSpecial { s: d, special }),
-        // dcbst, dcbf, dcbtst, dcbt, dcbi, sync, eieio, icbi. Changed code is noticed when it is stored.
-        54 | 86 | 246 | 278 | 470 | 598 | 854 | 982 => Nop,
+        // dcbst, dcbf, dcbtst, dcbt, dcbi, sync, eieio. `icbi` (982) is left to the emulator so it can drop changed code.
+        54 | 86 | 246 | 278 | 470 | 598 | 854 => Nop,
         1014 => Clear { a: base, y: Reg(b) },
         // The same as the instructions with an offset, in the same order.
         x @ (23 | 55 | 87 | 119 | 151 | 183 | 215 | 247 | 279 | 311 | 343 | 375 | 407 | 439) => {
