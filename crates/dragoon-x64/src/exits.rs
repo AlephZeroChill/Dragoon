@@ -565,6 +565,7 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
 
     // Lock-free exact / TwoSum fast path: avoids serializing `ldmxcsr` whenever rounding is to nearest-even,
     // `a * b` is exact in f64 (always true for 24-bit single-precision factors), and no operand overflows.
+    // (No test finds a wrong result with other roundings either, but nobody has proven that there is none.)
     a.mxcsr(true, stack(0));
     a.load(false, RAX, stack(0));
     a.test_imm(false, RAX, 0x6000);
@@ -630,7 +631,10 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
     a.mov(true, RCX, RAX);
     a.shift_imm(Shift::Shl, true, RCX, 1);
     let exact = a.skip(Some(Cc::E));
-    // Nonzero exact residual e2: nudge s by 1 f64 ULP in the direction of e2.
+    // Nonzero exact residual e2: nudge s by 1 f64 ULP in the direction of e2, unless its last bit is set. Then s is not in
+    // the middle between two single numbers, not even subnormal ones, but the nudge could put it there.
+    a.test_imm(false, TEMP, 1);
+    let odd = a.skip(Some(Cc::NE));
     // `xor` clears OF, so `Cc::L` tests SF == 1 (opposite signs).
     a.alu(Alu::Xor, true, RAX, TEMP);
     let opp = a.skip(Some(Cc::L));
@@ -638,8 +642,7 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
     let nudged = a.skip(None);
     a.land(opp);
     a.alu_imm(Alu::Sub, true, Rm::R(TEMP), 1);
-    a.land(nudged);
-    a.land(exact);
+    [nudged, odd, exact].into_iter().for_each(|from| a.land(from));
     a.mov_to_vector(true, FTEMP, TEMP);
     a.convert(false, FTEMP, FTEMP);
     a.mov_from_vector(false, TEMP, FTEMP);

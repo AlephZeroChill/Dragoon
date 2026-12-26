@@ -690,7 +690,7 @@ BUGS = [
     ("engine: failed check never unmerged", "engine/regions", "if *fails == CHECK_FAILS {", "if *fails == u32::MAX {"),
     ("x64: 32-bit direct bias ignores wrap", "x64/lower", "if off > v {", "if false && off > v {"),
     ("x64: 32-bit direct store uses wrong offset", "x64/emit", "disp: p.direct_disp", "disp: to.offset"),
-    ("x64: fma fast path runs under directed rounding", "x64/exits", "a.test_imm(false, RAX, 0x6000);\n    let slow0 = a.jcc(Cc::NE);", "a.test_imm(false, RAX, 0x6000);\n    let slow0 = a.jcc(Cc::O);"),
+    ("x64: multiply-add nudged across a middle", "x64/exits", "let odd = a.skip(Some(Cc::NE));", "let odd = a.skip(Some(Cc::P));"),
     ("x64: fma fast path nudges the wrong way", "x64/exits", "let opp = a.skip(Some(Cc::L));", "let opp = a.skip(Some(Cc::GE));"),
     ("x64: fma fast path ignores inexact product", "x64/exits", "let slow2 = a.jcc(Cc::NE);", "let slow2 = a.jcc(Cc::O);"),
     ("x64: fma fast path ignores subnormal c under FTZ", "x64/exits", "let slow4 = a.jcc(Cc::A);", "let slow4 = a.jcc(Cc::O);"),
