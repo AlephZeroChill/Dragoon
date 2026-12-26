@@ -11,8 +11,8 @@ mod ppc;
 pub use arm64::*;
 use dragoon_engine::{Begin, Config, Decoder, Engine, Event, Fetch, Hook, Replacement};
 use dragoon_ir::Shape;
-use dragoon_runtime::{Direct, Exit, Handlers, Layout, Links, Loaded, Pipe, Why};
-use dragoon_x64::{Compiler, Tuning};
+use dragoon_runtime::{Direct, Exit, Handlers, Layout, Links, Loaded, Why};
+use dragoon_x64::{Compiler, Pipe, Quick, Tuning};
 pub use ppc::*;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -249,22 +249,17 @@ fn x64_slow(
         next: at.next,
         bases: decoder.guest().spaces.iter().filter(|s| !s.flat()).map(|_| at.memory).collect(),
         stop: Some(at.stop),
-        links: Some(Links::Direct(Direct { table: at.table, start, count: 1 << 30, shift: 2 })),
+        links: Some(Links::Direct(Direct { table: at.table, start, count: 1 << 30, shift: 2, twice: false })),
         patch: true,
         counts: !options.uncounted,
         calls: (at.calls != 0).then_some(at.calls),
     };
     let handlers = match &slow {
-        Some(s) => Handlers {
-            load: capi_slow_load,
-            store: capi_slow_store,
-            helpers,
-            fast_user: options.user as usize,
-            fast_store: s.fast_store,
-            pipe: s.pipe,
-        },
-        None => Handlers { load: no_load, store: no_store, helpers, fast_user: 0, fast_store: None, pipe: None },
+        Some(_) => Handlers { load: capi_slow_load, store: capi_slow_store, helpers },
+        None => Handlers { load: no_load, store: no_store, helpers },
     };
+    let quick = slow.as_ref().map(|s| Quick { user: options.user as usize, store: s.fast_store, pipe: s.pipe });
+    let quick = quick.unwrap_or_default();
     let config = Config {
         layout: layout.clone(),
         handlers,
@@ -275,7 +270,7 @@ fn x64_slow(
         memory: options.memory as usize,
         threads: options.threads as usize,
         begin: options.begin,
-        backend: Box::new(|setup| Box::new(Compiler::new(setup, Tuning { thorough_registers: true }))),
+        backend: Box::new(move |setup| Box::new(Compiler::with(setup, Tuning { thorough_registers: true }, quick))),
     };
     let engine = Box::into_raw(Box::new(Engine::new(decoder, config)));
     if let Some(s) = slow {
@@ -309,6 +304,12 @@ pub unsafe extern "C" fn dragoon_free(engine: *mut Engine) {
 #[unsafe(no_mangle)]
 pub extern "C" fn dragoon_table(engine: &Engine) -> *mut u64 {
     engine.table()
+}
+
+/// Where compiled code notes which code runs.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_seen(engine: &Engine, start: u64, count: u64) -> *mut u8 {
+    engine.seen(start, count)
 }
 
 /// Runs the guest.

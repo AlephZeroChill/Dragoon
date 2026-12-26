@@ -311,7 +311,7 @@ BUGS = [
     ("entries: any pc", "ir/verify", "check!(pcs.is_sorted_by(|x, y| x < y)", "check!(pcs.is_sorted()"),
     ("x64: entries: all go to the first block", "x64/emit", "target[c.succs(b)[entry].index()]", "target[c.succs(b)[0 * entry].index()]"),
     ("x64: entries: frame made for the first only", "x64/emit", "if b == 0 && extra > 0 {", "if b == 0 && extra > 0 && entry == 0 {"),
-    ("x64: entries: each falls through to the first block", "x64/emit", "if i + 1 == pcs.len() { kept.get(1).copied() } else { None }", "kept.get(1).copied()"),
+    ("x64: entries: each falls through to the first block", "x64/emit", "(pc, block(0, i, None))", "(pc, block(0, i, kept.get(1).copied()))"),
     ("region: a function goes on where it was called first", "ir/shape", "let call = &self.calls[at.copy.checked_sub(1)? as usize];", "let call = &self.calls[at.copy.checked_sub(1)? as usize * 0];"),
     ("return to the caller not compared", "mips/lift", "self.b.cmp(Cmp::Eq, to, same)", "self.b.cmp(Cmp::Eq, same, same)"),
     ("return address written by a delay slot", "mips/lift", "relinks: slot.writes() == 31", "relinks: false"),
@@ -690,7 +690,6 @@ BUGS = [
     ("engine: failed check never unmerged", "engine/regions", "if *fails == CHECK_FAILS {", "if *fails == u32::MAX {"),
     ("x64: 32-bit direct bias ignores wrap", "x64/lower", "if off > v {", "if false && off > v {"),
     ("x64: 32-bit direct store uses wrong offset", "x64/emit", "disp: p.direct_disp", "disp: to.offset"),
-    ("x64: multiply-add nudged across a middle", "x64/exits", "let odd = a.skip(Some(Cc::NE));", "let odd = a.skip(Some(Cc::P));"),
     ("x64: fma fast path nudges the wrong way", "x64/exits", "let opp = a.skip(Some(Cc::L));", "let opp = a.skip(Some(Cc::GE));"),
     ("x64: fma fast path ignores inexact product", "x64/exits", "let slow2 = a.jcc(Cc::NE);", "let slow2 = a.jcc(Cc::O);"),
     ("x64: fma fast path ignores subnormal c under FTZ", "x64/exits", "let slow4 = a.jcc(Cc::A);", "let slow4 = a.jcc(Cc::O);"),
@@ -716,6 +715,20 @@ BUGS = [
     ("forward: half-hit loads wrong offset", "ir/forward", "Op::Load { acc: half_acc, base, offset: hi_offset, known: Known::Fast, exit }", "Op::Load { acc: half_acc, base, offset, known: Known::Fast, exit }"),
     ("forward: 64-bit low half drops 32-bit mask", "ir/forward", "None => {\n            let mask = push_inst(f, out, Op::Const(0xffff_ffff), Type::I64);\n            push_inst(f, out, Op::Bin(Bin::And, lo, mask), Type::I64)\n        }", "None => lo,"),
     ("forward: trusts Known::Address store on protected space", "ir/forward", "known == Known::Fast || (known == Known::Address && !s.guarded && s.protect.is_none())", "known == Known::Fast || known == Known::Address"),
+    ("x64: multiply-add nudged across a middle", "x64/exits", "let odd = a.skip(Some(Cc::NE));", "let odd = a.skip(Some(Cc::P));"),
+    ("notes: parts of an instruction have always run", "ir/ir", "notes[to] = Some(notes[to].map_or(own, |other| own.and(other)));", "let _ = own;"),
+    ("notes: one that has run before does not count", "ir/ir", "own.and(other)", "other"),
+    ("x64: what never runs is in the way", "x64/emit", "kept[1..].sort_by_key(|&b| c.blocks[b].note.is_some());", ""),
+    ("x64: nobody notes what runs", "x64/emit", "e.asm().set_bits(note.byte, 1 << note.bit, TEMP);", "let _ = note;"),
+    ("x64: note in the wrong place", "x64/asm", "if let Some(near) = self.distance(at as u64) {\n            self.code", "if let Some(near) = self.distance(at as u64 + 1) {\n            self.code"),
+    ("x64: near constant one off", "x64/asm", "let end = self.base? + self.code.len() + 7;", "let end = self.base? + self.code.len() + 6;"),
+    ("x64: no jump is short", "x64/emit", "to - (at + 4) <= 127 - 12", "to == at"),
+    ("x64: short jump one off", "x64/emit", "a.code[at - 1] = distance as u8;", "a.code[at - 1] = distance as u8 + 1;"),
+    ("engine: marks of what runs are ignored", "engine/seen", ">> spot.side & 1 == 0", ">> spot.side & 1 < 2"),
+    ("engine: marks of one side stand for both", "engine/seen", ">> spot.side & 1 == 0", "& 7 == 0"),
+    ("engine: marks for the instruction after", "engine/seen", "let byte = self.bytes().wrapping_add(i as usize);", "let byte = self.bytes().wrapping_add(i as usize + 1);"),
+    ("engine: whole table at twice the wrong address", "engine/table", "first: first as usize * 2 };", "first: first as usize };"),
+    ("x64: whole table has misaligned code", "x64/emit", "a.rorx(true, found, Rm::R(pc), 34);\n                a.alu_imm(Alu::Cmp, false, Rm::R(found), (links.start >> 34) as i32);", "a.rorx(true, found, Rm::R(pc), 32);\n                a.alu_imm(Alu::Cmp, false, Rm::R(found), (links.start >> 32) as i32);"),
 ]
 
 # The same, for code that only Windows runs.
@@ -764,10 +777,13 @@ def attempt(copy, bug):
         or "pipe " in name
         or "unmerged" in name
         or "mtmsr" in name
+        or "marks " in name
         or "(no bug in x64)" == name
     ):
         crates += ["capi"]
         cargo += ["-pdragoon-capi", "--test", "header"]
+    if file == "seen":
+        cargo += ["-pdragoon-engine", "--lib"]
     if file == "os":
         cargo += ["-pdragoon-runtime", "--lib"]
     if "others can" in name:

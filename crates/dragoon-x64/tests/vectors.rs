@@ -232,8 +232,7 @@ impl Runner {
     }
 
     fn with(layout: Layout, flat: bool, nan: NanRule, thorough_registers: bool) -> Self {
-        let handlers =
-            Handlers { load, store, helpers: vec![mix, just_blend], fast_user: 0, fast_store: None, pipe: None };
+        let handlers = Handlers { load, store, helpers: vec![mix, just_blend] };
         let guest = guest(flat, nan);
         let setup = Setup { guest: guest.clone(), layout: layout.clone(), handlers };
         let mut compiler = Compiler::new(setup, Tuning { thorough_registers });
@@ -631,7 +630,7 @@ fn shuffles() {
 fn links_with_many_values() {
     const DONE: Leave = Leave::Stop(5);
     let place = offset_of!(State, links) as i32;
-    let direct = Links::Direct(Direct { table: place, start: 0, count: 8, shift: 2 });
+    let direct = Links::Direct(Direct { table: place, start: 0, count: 8, shift: 2, twice: false });
     let hashed = Links::Hashed(Hashed { table: place, bits: 3, shift: 2 });
     for (links, thorough, known) in (0..8).map(|k| ([direct, hashed][k & 1], k & 2 != 0, k & 4 != 0)) {
         let mut r = Runner::with(Layout { links: Some(links), ..layout(true) }, true, NanRule::First, thorough);
@@ -1153,4 +1152,62 @@ macro_rules! programs {
 programs! {
     flat_fast 0 checked_fast 1 flat_signaling_fast 2 checked_signaling_fast 3
     flat_thorough 4 checked_thorough 5 flat_signaling_thorough 6 checked_signaling_thorough 7
+}
+
+/// What has never run is behind the rest, and says when it runs after all. Jumps to what is near are short.
+#[test]
+fn blocks_that_never_ran() {
+    let runner = |thorough| Runner::new(true, NanRule::First, thorough);
+    let mut usual = [0; 3];
+    for (mut r, unseen) in [false, true].into_iter().flat_map(|t| (0..8u32).map(move |unseen| (runner(t), unseen))) {
+        let g = r.guest.clone();
+        // One of two blocks, each with a number that shows where it is, and then the last one.
+        let numbers = [0x1234_5678, 0x2345_6789, 0x3456_789a];
+        let pcs = [0x100, 0x200, 0x300];
+        let mut b = Builder::new(&g, 0);
+        let blocks = [0, 1, 2].map(|_| b.block());
+        let which = b.read(Reg(C));
+        b.branch(which, blocks[0], blocks[1]);
+        for (i, block) in blocks.into_iter().enumerate() {
+            b.switch(block);
+            b.at(pcs[i]);
+            let (old, k) = (b.read(Reg(X + 2 + i as u16)), b.iconst(Type::I64, numbers[i]));
+            let v = b.bin(Bin::Xor, old, k);
+            b.write(Reg(X + 2 + i as u16), v);
+            if i < 2 { b.jump(blocks[2]) } else { b.leave(Leave::Jump) }
+        }
+        let mut f = b.finish();
+        // Far from the code, or within reach of it.
+        r.memory = Memory::new(1 << 20);
+        let mut far = Box::new([0u8; 3]);
+        let near = Memory::new(4096);
+        let bytes = if unseen % 2 == 0 { far.as_mut_ptr() } else { near.next() as *mut u8 };
+        let which = |pc| pcs.iter().position(|&x| x == pc).filter(|i| unseen >> i & 1 != 0);
+        let note = |i| Note { byte: bytes.wrapping_add(i) as usize, bit: i as u8 };
+        f.note(|spot| which(spot.pc).map(note));
+        r.check(&f);
+        let region = r.compile(&f);
+        let code = unsafe { std::slice::from_raw_parts(region.address as *const u8, region.cost.bytes) };
+        let place = |i: usize| code.windows(4).position(|w| w == (numbers[i] as u32).to_le_bytes()).unwrap();
+        // Otherwise they keep their order.
+        let mut order = [0, 1, 2];
+        order.sort_by_key(|&i| place(i));
+        if unseen == 0 {
+            usual = order;
+        }
+        let mut want = usual;
+        want.sort_by_key(|i| unseen >> i & 1);
+        assert_eq!(order, want, "{unseen}");
+        assert!(!code.windows(2).any(|w| w[0] == 0x0f && w[1] & 0xf0 == 0x80), "a long jump");
+
+        let mut ran = 0;
+        for taken in [true, true, false] {
+            let mut m = r.fresh();
+            m.set(Reg(C), taken.into());
+            r.compare(&f, &region, &m);
+            ran |= if taken { 0b101 } else { 0b110 };
+            let set = (0..3).fold(0, |all, i| all | u32::from(unsafe { *bytes.add(i) }));
+            assert_eq!(set, ran & unseen);
+        }
+    }
 }

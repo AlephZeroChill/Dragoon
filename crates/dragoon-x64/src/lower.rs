@@ -445,6 +445,8 @@ pub(crate) struct MBlock {
     /// Arguments of the only edge that may have some, or of a branch's two edges.
     args: [(u32, u32); 2],
     pub edge: bool,
+    /// What to set when it runs, unless it has before: see [`Function::note`].
+    pub note: Option<Note>,
 }
 
 /// Machine code before register allocation.
@@ -1009,7 +1011,8 @@ impl Lower<'_> {
                 self.inst(v);
             }
             let first = self.c.lists.len() as u32;
-            let mut block = MBlock { params, ..MBlock::default() };
+            let note = |b: usize| f.notes.get(b).copied().flatten();
+            let mut block = MBlock { params, note: note(b), ..MBlock::default() };
             match &data.term {
                 Term::Leave(how, s) => {
                     let mut ops = vec![];
@@ -1065,7 +1068,9 @@ impl Lower<'_> {
                 let args = [self.args(e), (0, 0)];
                 self.push(M::Jump, &[]);
                 let (insts, succs) = ((from, self.c.insts.len() as u32), (first, first + 1));
-                self.c.blocks.push(MBlock { insts, succs, args, edge: true, ..MBlock::default() });
+                // An edge has run at most as often as what is at its ends.
+                let note = note(b).or(note(e.to.0 as usize));
+                self.c.blocks.push(MBlock { insts, succs, args, edge: true, note, ..MBlock::default() });
             }
         }
         // Predecessors, now that every edge is known.

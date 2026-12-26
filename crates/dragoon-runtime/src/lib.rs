@@ -109,6 +109,9 @@ pub struct Direct {
     pub count: u32,
     /// Low pc bits that are always zero.
     pub shift: u8,
+    /// Whether the entry for each pc is at twice that address, which is quicker to find. Then there must be readable memory for
+    /// the 16 GiB of code around `start`, a multiple of that, all zero but for the entries. `shift` has to be 2.
+    pub twice: bool,
 }
 
 impl Direct {
@@ -147,24 +150,6 @@ pub struct Loaded {
     pub leave: u64,
 }
 
-/// A memory-mapped write-gather pipe for fast inline slow-path stores.
-///
-/// When a non-guarded slow store's address satisfies `(address & mask) == value`, compiled code appends the store's bytes in
-/// guest byte order to `*cur` and advances `cur` by `bytes` while `cur < end`. Both `cur` and `end` are byte offsets in the
-/// guest state structure of `uint8_t*` pointers; the emulator must leave at least 8 bytes past `end`. When `cur >= end`, or
-/// when the address does not match, the store falls through to `fast_store` / `store`.
-#[derive(Clone, Copy, Debug)]
-pub struct Pipe {
-    /// Address bits that select the pipe.
-    pub mask: u64,
-    /// Value those bits must have.
-    pub value: u64,
-    /// Byte offset in the state structure of the current write pointer (`*mut u8`).
-    pub cur: i32,
-    /// Byte offset in the state structure of the end pointer (`*const u8`, at least 8 bytes before buffer end).
-    pub end: i32,
-}
-
 /// The emulator's functions. Each gets its state structure and the exit. It must call [`Exit::apply`] first, which makes
 /// the state exact, and may then do what `docs/ir.md` allows. Unless it leaves the region, it must call [`Exit::resume`]
 /// last.
@@ -176,13 +161,6 @@ pub struct Handlers {
     pub store: unsafe extern "C" fn(*mut u8, *const Exit, u64, u64) -> u64,
     /// The guest's helpers, in order: `(state, exit, arguments)`. One that only computes gets null for the first two.
     pub helpers: Vec<unsafe extern "C" fn(*mut u8, *const Exit, u64, u64, u64, u64) -> u64>,
-    /// Opaque first argument passed to [`Self::fast_store`].
-    pub fast_user: usize,
-    /// Optional stateless slow store: `(fast_user, address, value, acc)` where `acc = bytes | (u32::from(big) << 8)`.
-    /// Called directly without flushing live guest registers to `state`. Returning nonzero leaves via `Why::Slow`.
-    pub fast_store: Option<unsafe extern "C" fn(usize, u64, u64, u32) -> u64>,
-    /// Optional memory-mapped write-gather pipe checked inline before calling `fast_store` / `store`.
-    pub pipe: Option<Pipe>,
 }
 
 /// Why compiled code may leave at a point.

@@ -706,7 +706,10 @@ fn arm_modules_and_switches() {
 
     let mut user = 0u8;
     let known = Some(table as dragoon_engine::Fetch);
-    for (uncounted, data) in [(false, known), (true, known), (true, None)] {
+    // What the engine before has noted, and how much code it had.
+    let mut before = (vec![], 0);
+    let ways = [(false, known), (true, known), (true, None)];
+    for (uncounted, data, again) in ways.into_iter().flat_map(|(u, d)| [false, true].map(|again| (u, d, again))) {
         let options = Options {
             layout: ARM_LAYOUT,
             user: (&raw mut user).cast(),
@@ -725,6 +728,11 @@ fn arm_modules_and_switches() {
             let made = dragoon_arm64_new(&options, &ARM_REGISTERS, std::ptr::null(), WINDOW + PLACE, None, data);
             let e = &*made;
             s.table = dragoon_table(e);
+            let marks = std::slice::from_raw_parts_mut(dragoon_seen(e, WINDOW + PLACE, 0x2000), 0x2000);
+            assert!(marks.iter().all(|&x| x == 0));
+            if again {
+                marks.copy_from_slice(&before.0);
+            }
             let ahead = [0x1000, 0x2100].map(|at| WINDOW + PLACE + at);
             dragoon_precompile(e, ahead.as_ptr(), 2, None);
             dragoon_wait(e);
@@ -735,9 +743,27 @@ fn arm_modules_and_switches() {
             let ready = data.is_some();
             assert_eq!((stats.late == 0, stats.late_nanoseconds == 0), (ready, ready), "{uncounted}");
             assert!(!ready || regions(e) == ahead);
+            // Compiled code finds everything itself.
+            assert!(!ready || stats.entered == 1, "{}", stats.entered);
             // One for every instruction, unless nobody counts.
             let cycles = 1 + 12 * (3 + 2) + 2 * (8 + 2) + 3 * (8 + 1101) + 3 * (8 + 2) + 20 * (1 + 4 + 2 + 2);
             assert_eq!(s.cycles, if uncounted { 0 } else { cycles });
+            // Everything here runs, so there is nothing left to note the second time.
+            let first = [0x1000, 0x1024, 0x102c, 0x1100, 0x2100, 0x4000, 0x5200].map(|at: usize| marks[at / 4]);
+            assert_eq!((first.map(|x| x & 1), marks[0x1034 / 4]), ([1; 7], 0));
+            // Both sides of a branch.
+            assert_eq!([0x100c, 0x1040].map(|at: usize| marks[at / 4] & 6), [6; 2]);
+            if again {
+                assert!(marks == before.0 && stats.code < before.1, "{} is not less than {}", stats.code, before.1);
+            }
+            before = (marks.to_vec(), stats.code);
+            // No jump may get to the middle of an instruction, though the table is not empty there.
+            let to = |pc: u64| ((WINDOW + PLACE + 0x9008) as *mut u64).write(WINDOW + PLACE + pc);
+            to(0x2102);
+            s.pc = WINDOW + PLACE + 0x1100;
+            assert_eq!(dragoon_run(e, (&raw mut s).cast()), Happened { kind: 2, reason: 0 });
+            assert_eq!((s.pc, s.x[2]), (WINDOW + PLACE + 0x2102, 20));
+            to(0x2100);
             dragoon_free(made);
         }
     }

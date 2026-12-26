@@ -361,3 +361,37 @@ fn margins_end() {
     }
     assert!(!space.in_margin(i32::MIN) && !space.in_margin(i32::MAX));
 }
+
+/// Which blocks ever run: parts of an instruction go with what comes before them.
+#[test]
+fn notes_on_blocks() {
+    let g = guest();
+    let mut b = Builder::new(&g, 0x1000);
+    b.at(0x1000);
+    let [yes, no, part] = [0; 3].map(|_| b.block());
+    let c = b.read(Reg(3));
+    let zero = b.iconst(Type::I32, 0);
+    let c = b.cmp(Cmp::Eq, c, zero);
+    b.sides([yes, no]);
+    b.branch(c, yes, no);
+    b.switch(yes);
+    b.jump(part);
+    b.switch(no);
+    b.at(0x1008);
+    b.jump(part);
+    b.switch(part);
+    b.leave(Leave::Return);
+    let mut f = b.finish();
+    assert_eq!(f.notes, []);
+    let note = |s: Spot| Note { byte: s.pc as usize, bit: s.side };
+    let [first, yes, no] = [0, 1, 2].map(|bit| Some(Note { byte: 0x1000, bit }));
+    // The last block comes after both sides.
+    f.note(|s| (s.side == 1).then(|| note(s)));
+    assert_eq!(f.notes, [None, yes, None, None]);
+    f.note(|s| (s.side == 2).then(|| note(s)));
+    assert_eq!(f.notes, [None, None, no, None]);
+    f.note(|s| (s.side != 0).then(|| note(s)));
+    assert_eq!(f.notes, [None, yes, no, yes]);
+    f.note(|s| Some(note(s)));
+    assert_eq!(f.notes, [first, yes, no, yes]);
+}

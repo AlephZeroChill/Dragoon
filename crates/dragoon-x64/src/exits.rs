@@ -7,6 +7,7 @@
 //! A call would be the obvious way to tell exits apart. But the processor predicts returns by counting calls, so calls
 //! that never return made it mispredict two or three returns per exit, which cost more than everything else here.
 
+use crate::Own;
 use crate::asm::*;
 use crate::lower::RETURN;
 use dragoon_ir::guest::NanRule;
@@ -138,7 +139,7 @@ pub(crate) const EXTENDED: [u16; 2] = [1 << 14, 2 << 14];
 /// Everything a region's exits need.
 #[derive(Debug)]
 pub(crate) struct Tables {
-    pub setup: Arc<Setup>,
+    pub setup: Arc<Own>,
     pub cold: Vec<Cold>,
     /// Guest registers and where they are. If only the lower part of a vector register is there, the rest of it is zero, and
     /// [`EXTENDED`] says how much.
@@ -206,7 +207,7 @@ impl Frame {
 unsafe extern "sysv64" fn slow(frame: *mut Frame) -> usize {
     let f = unsafe { &mut *frame };
     let t = unsafe { &*(f.int[TEMP as usize] as *const Tables) };
-    let Setup { guest, layout, handlers } = &*t.setup;
+    let Setup { guest, layout, handlers } = &**t.setup;
     let c = &t.cold[f.exit];
     let state = (f.int[STATE as usize] as *mut u8).wrapping_offset(-(STATE_BIAS as isize));
     let at = |offset: i32| unsafe { state.offset(offset as isize) };
@@ -283,8 +284,8 @@ unsafe extern "sysv64" fn slow(frame: *mut Frame) -> usize {
             (r.leave == 0).then_some(Some((result, to.cut(x))))
         }
         Kind::Store { acc, base, offset, value, .. } => {
-            if handlers.fast_store.is_some() && !guest.spaces[acc.space.0 as usize].guarded {
-                // Fast cold stub already ran `fast_store` and it requested to leave.
+            if t.setup.quick.store.is_some() && !guest.spaces[acc.space.0 as usize].guarded {
+                // The region has called the quick store, which asked to leave.
                 unsafe { exit.apply(state, layout) };
                 None
             } else {
@@ -432,7 +433,7 @@ pub(crate) struct Stubs {
     /// With [`calls`]: goes on at the pc in [`TEMP`], for guest returns to where no call has noted. The state has everything
     /// but that pc.
     pub search: usize,
-    /// Stateless slow-path store saving caller-saved integer and float registers, calling `Handlers::fast_store` directly.
+    /// Stateless slow-path store saving caller-saved integer and float registers, calling [`crate::Quick::store`] directly.
     pub fast_store: usize,
     /// The same for regions that use no floating-point or vector registers.
     pub fast_store_int: usize,
@@ -447,7 +448,7 @@ pub(crate) fn probe(a: &mut Asm, bytes: i32) {
 }
 
 /// The way in, and the stubs.
-pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs) {
+pub(crate) fn stubs(s: &Own, bias: i64, memory: &mut Memory) -> (Entry, Stubs) {
     let mut a = Asm::default();
     let state = |offset| Mem { base: RDI, index: None, disp: offset };
     SAVED.iter().for_each(|&r| a.push(r));
@@ -706,7 +707,7 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
     let mut emit_fast_store = |save_fp: bool| -> usize {
         a.code.resize(a.code.len().next_multiple_of(32), 0xcc);
         let here = a.here();
-        let Some(fast_fn) = s.handlers.fast_store else {
+        let Some(fast_fn) = s.quick.store else {
             return here;
         };
         let shadow: i32 = if cfg!(windows) { 32 } else { 0 };
@@ -730,12 +731,12 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
             }
         }
         if cfg!(windows) {
-            a.imm(RCX, s.handlers.fast_user as u64);
+            a.imm(RCX, s.quick.user as u64);
             a.load(true, RDX, at_orig(8));
             a.load(true, R8, at_orig(16));
             a.load(false, R9, at_orig(24));
         } else {
-            a.imm(RDI, s.handlers.fast_user as u64);
+            a.imm(RDI, s.quick.user as u64);
             a.load(true, RSI, at_orig(8));
             a.load(true, RDX, at_orig(16));
             a.load(false, RCX, at_orig(24));

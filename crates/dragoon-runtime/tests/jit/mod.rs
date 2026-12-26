@@ -222,8 +222,7 @@ struct Runner {
 
 impl Runner {
     fn new(backend: impl FnOnce(Setup) -> Box<dyn Backend>, links: Option<Links>, link: Linking) -> Self {
-        let handlers =
-            Handlers { load, store, helpers: vec![mix, blend64, blend32], fast_user: 0, fast_store: None, pipe: None };
+        let handlers = Handlers { load, store, helpers: vec![mix, blend64, blend32] };
         let patch = link != Linking::Table;
         let calls = (link == Linking::Calls).then_some(std::mem::offset_of!(State, calls) as i32);
         let mut compiler =
@@ -331,7 +330,7 @@ pub fn links(mut backend: impl FnMut(Setup) -> Box<dyn Backend>, link: Linking) 
     // The hashed table is in the memory of the second space, whose pointer then serves for it.
     let mut places = [0u64; 18];
     let table = std::mem::offset_of!(State, links) as i32;
-    let direct = |start| Links::Direct(Direct { table, start, count: 16, shift: 2 });
+    let direct = |start| Links::Direct(Direct { table, start, count: 16, shift: 2, twice: false });
     let table = std::mem::offset_of!(State, bases) as i32 + 8;
     let hashed = Links::Hashed(Hashed { table, bits: 4, shift: 2 });
     let starts = [0, 0x8000_1000, 0xffff_ffff_8000_1000];
@@ -429,7 +428,7 @@ pub fn calls(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
     let g = guest();
     let mut places = [0u64; 0x200];
     let table = std::mem::offset_of!(State, links) as i32;
-    let links = Links::Direct(Direct { table, start: 0, count: 0x200, shift: 2 });
+    let links = Links::Direct(Direct { table, start: 0, count: 0x200, shift: 2, twice: false });
     let mut r = Runner::new(backend, Some(links), Linking::Calls);
     r.state.links = places.as_mut_ptr();
     // How often each piece ran is in a register of its own.

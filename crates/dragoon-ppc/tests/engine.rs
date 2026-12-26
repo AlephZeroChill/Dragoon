@@ -179,7 +179,7 @@ fn interpret(s: &mut State, hooks: &HashMap<u32, Instead>) {
 fn programs(seeds: std::ops::Range<u64>) {
     let [mut first, mut left, mut right] = std::array::from_fn(|_| Window::new(PLAN));
     let (mut start, mut want, mut got) = (first.core(), left.core(), right.core());
-    let (mut events, mut sum, mut ran) = (Events::default(), Stats::default(), 0);
+    let (mut events, mut sum, mut ran, mut noted) = (Events::default(), Stats::default(), 0, 0);
     for seed in seeds {
         let mut rng = Rng(seed);
         let end = begin(&mut rng, &mut first, &mut start);
@@ -194,6 +194,8 @@ fn programs(seeds: std::ops::Range<u64>) {
             let code = Code { core: &raw const *got, range: START..end };
             let engine = engine_with(Box::new(Decode), &code, shape, polls, 8 << 20, 1, layout(seed % 4 > 0));
             got.use_links(engine.table());
+            // What has run comes first in regions that are made again.
+            let marks = (seed % 2 == 0).then(|| engine.seen(START.into(), 1 << 14));
             let mut hooks = HashMap::new();
             let count = AtomicU64::new(0);
             for stop in 0..10 {
@@ -240,6 +242,9 @@ fn programs(seeds: std::ops::Range<u64>) {
                     break;
                 }
             }
+            if let Some(marks) = marks {
+                noted += (0..1 << 14).filter(|&i| unsafe { *marks.add(i) } != 0).count();
+            }
             let s = engine.stats();
             sum.regions += s.regions;
             sum.changed += s.changed;
@@ -250,7 +255,7 @@ fn programs(seeds: std::ops::Range<u64>) {
         }
     }
     println!("deadline, stopped, interpret, hook: {events:?}; {ran} times the original; {sum:?}");
-    assert!(events.iter().all(|&n| n > 100) && ran > 100);
+    assert!(events.iter().all(|&n| n > 100) && ran > 100 && noted > 100, "{noted}");
     assert!(sum.changed > 100 && sum.context > 100 && sum.flushes > 10);
 }
 

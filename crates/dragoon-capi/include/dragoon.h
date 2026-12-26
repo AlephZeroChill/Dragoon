@@ -249,6 +249,15 @@ void dragoon_free(dragoon_engine *engine);
 /* What the state must have at `layout.table`. */
 uint64_t *dragoon_table(const dragoon_engine *engine);
 
+/* Has compiled code note where the guest comes by, so that code compiled later has everything else out of the way. That is
+ * quicker, because less code goes through the processor's caches. Gives the first of `count` bytes, one for each instruction
+ * from `start` on. They say what has run. An emulator can keep them in a file, and put the same ones there the next time. Zero is
+ * right for what nobody knows, but noting it takes time. No byte ever changes what the guest does. Dragoon uses the lowest three
+ * bits, the others are free. `count` should be no more than 2 GB less the memory for code, or noting takes longer still.
+ * Only the first call for an engine counts, and it has to come before anything is compiled. Bytes from a file have to come
+ * before the code there is compiled. */
+uint8_t *dragoon_seen(const dragoon_engine *engine, uint64_t start, uint64_t count);
+
 /* Runs the guest until something happens that the emulator has to see to. Nothing of the engine is on the stack after that,
  * so the emulator may do anything before it calls this again, or never call it again for this state. */
 dragoon_event dragoon_run(const dragoon_engine *engine, void *state);

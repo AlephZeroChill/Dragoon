@@ -106,7 +106,7 @@ fn fma_inexact_product_and_wrap_bias() {
     unsafe extern "C" fn store(_: *mut u8, _: *const dragoon_runtime::Exit, _: u64, _: u64) -> u64 {
         1
     }
-    let handlers = Handlers { load, store, fast_store: None, fast_user: 0, pipe: None, helpers: vec![] };
+    let handlers = Handlers { load, store, helpers: vec![] };
     let setup = Setup { guest: guest.clone(), layout: layout.clone(), handlers };
     let mut compiler = Compiler::new(setup, Tuning { thorough_registers: false });
     let mut mem = Memory::new(1 << 20);
@@ -204,7 +204,7 @@ fn fma_rounds_once() {
     unsafe extern "C" fn store(_: *mut u8, _: *const dragoon_runtime::Exit, _: u64, _: u64) -> u64 {
         unreachable!()
     }
-    let handlers = Handlers { load, store, fast_store: None, fast_user: 0, pipe: None, helpers: vec![] };
+    let handlers = Handlers { load, store, helpers: vec![] };
     let setup = Setup { guest: guest.clone(), layout: layout.clone(), handlers };
     let mut compiler = Compiler::new(setup, Tuning { thorough_registers: false });
     let mut memory = Memory::new(1 << 20);

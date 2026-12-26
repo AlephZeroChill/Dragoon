@@ -12,6 +12,7 @@
 #![allow(unsafe_code)]
 
 mod regions;
+mod seen;
 mod table;
 
 use dragoon_ir::guest::{Helper, HelperId, Reg};
@@ -19,11 +20,12 @@ use dragoon_ir::ir::{Leave, Type};
 use dragoon_ir::{Around, Function, Guest, Shape};
 use dragoon_runtime::*;
 use regions::{Alone, Compiler, Shared};
+use seen::Seen;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use table::Table;
@@ -240,6 +242,7 @@ struct Inner {
     /// The guest's helper for [`Hook::Call`].
     replace: HelperId,
     table: Table,
+    seen: OnceLock<Seen>,
     /// The way into compiled code.
     entry: AtomicUsize,
     /// The offset of the stop byte.
@@ -283,16 +286,19 @@ impl Engine {
             writes: (0..guest.regs.len() as u16).map(Reg).collect(),
         });
         config.handlers.helpers.push(regions::replacement);
-        let setup = Setup { guest, layout: config.layout.clone(), handlers: config.handlers.clone() };
+        let table = Table::new(links);
+        let layout = Layout { links: Some(Links::Direct(table.links())), ..config.layout.clone() };
+        let setup = Setup { guest, layout, handlers: config.handlers.clone() };
         let threads = config.threads;
         let inner = Arc::new(Inner {
             id: ID.fetch_add(1, Relaxed),
-            shared: Mutex::new(Shared::new(config.memory)),
+            shared: Mutex::new(Shared::new(config.memory, links.start)),
             config,
             setup,
             decoder,
             replace,
-            table: Table::new(links),
+            table,
+            seen: OnceLock::new(),
             entry: AtomicUsize::new(0),
             stop,
             alone: RwLock::default(),
@@ -316,6 +322,18 @@ impl Engine {
     /// What the state has to have at the offset of [`Direct::table`].
     pub fn table(&self) -> *mut u64 {
         self.inner.table.start()
+    }
+
+    /// Has compiled code note where the guest comes by, so that regions compiled later have everything else out of the way.
+    /// Gives the first of `count` bytes, one for each instruction from `start` on. They say what has run. An emulator can keep
+    /// them, and put the same ones there the next time before it compiles the code there. Zero is right for what nobody knows,
+    /// and no byte ever changes what the guest does. The upper five bits are the emulator's.
+    ///
+    /// Only the first call counts, and it has to come before anything is compiled.
+    pub fn seen(&self, start: u64, count: u64) -> *mut u8 {
+        let make =
+            || Seen::new(start, count, self.inner.table.links().shift, self.inner.shared.lock().unwrap().before());
+        self.inner.seen.get_or_init(make).bytes()
     }
 
     /// Runs the guest until something happens that the emulator has to see to.

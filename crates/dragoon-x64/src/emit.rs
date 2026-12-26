@@ -1,5 +1,6 @@
 //! Machine instructions with allocated registers to bytes, and exits to tables.
 
+use crate::Own;
 use crate::asm::*;
 use crate::exits::{COUNT, Cold, DEEP, EXTENDED, FTEMP, Kind, Nan, NanOp, Place, RAM, STATE, STATE_BIAS, Stubs, TEMP};
 use crate::exits::{calls, frame, probe};
@@ -8,7 +9,7 @@ use crate::lower::{
 };
 use dragoon_ir::guest::{Base, ByteMap, NanRule, Reg};
 use dragoon_ir::ir::{Access, Ask, Bin, Cast, Function, Leave, Op, Pc, Snap, Type, Value};
-use dragoon_runtime::{Direct, Exit, Hashed, Links, NO_NEXT, Setup, Why};
+use dragoon_runtime::{Direct, Exit, Hashed, Links, NO_NEXT, Why};
 use regalloc2::{Allocation, AllocationKind, Block, Edit, Inst, InstOrEdit, Output, ProgPoint, RegClass};
 
 /// Picks one of the pieces of code that all regions share.
@@ -41,6 +42,10 @@ pub(crate) struct Emitted {
     pub calls: Vec<(Exit, usize)>,
     /// Calls of code that all regions share, and which.
     pub shared: Vec<(usize, Shared)>,
+    /// Which jumps ahead inside the region could be short ones.
+    near: Vec<bool>,
+    /// One that is short should not be.
+    failed: bool,
 }
 
 /// Rare parts of instructions, which come after everything else.
@@ -61,7 +66,7 @@ enum Rare {
 }
 
 struct Emit<'a> {
-    s: &'a Setup,
+    s: &'a Own,
     f: &'a Function,
     c: &'a Code,
     out: Emitted,
@@ -70,6 +75,8 @@ struct Emit<'a> {
     /// Jumps to exits and to blocks that still need their distance.
     exits: Vec<(usize, u32)>,
     jumps: Vec<(usize, usize)>,
+    /// See [`once`].
+    near: Vec<bool>,
     blocks: Vec<usize>,
     /// Jumps to rare parts, and where those go on.
     rare: Vec<(usize, Rare, usize)>,
@@ -90,11 +97,22 @@ struct Emit<'a> {
 
 const UNKNOWN: usize = usize::MAX;
 
-pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
+pub(crate) fn emit(s: &Own, f: &Function, c: &Code, o: &Output, base: usize) -> Emitted {
+    let far = once(s, f, c, o, base, vec![]);
+    if !far.near.iter().any(|&near| near) {
+        return far;
+    }
+    // Nothing gets longer the second time, but for a few prefixes. If those are too many after all, all jumps stay long.
+    let near = once(s, f, c, o, base, far.near.clone());
+    if near.failed { far } else { near }
+}
+
+/// `near` says which jumps ahead inside the region take two bytes, in order. None do if it is empty.
+fn once(s: &Own, f: &Function, c: &Code, o: &Output, base: usize, near: Vec<bool>) -> Emitted {
     // Spill slots beyond what every region has. The stack stays aligned to 16 bytes.
     let extra = (o.num_spillslots * 8).saturating_sub(frame(s) as usize).next_multiple_of(16) as i32;
     let unbias = bias(s).map_or(0, |b| -b as i32);
-    let out = Emitted { extra, ..Emitted::default() };
+    let out = Emitted { extra, asm: Asm { base: Some(base), ..Asm::default() }, ..Emitted::default() };
     let mut e = Emit {
         s,
         f,
@@ -103,6 +121,7 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
         pool: vec![],
         exits: vec![],
         jumps: vec![],
+        near,
         rare: vec![],
         large: vec![],
         blocks: vec![UNKNOWN; c.blocks.len()],
@@ -122,7 +141,9 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
             target[b] = c.succs(b)[0].index();
         }
     }
-    let kept: Vec<usize> = (0..c.blocks.len()).filter(|&b| target[b] == b).collect();
+    let mut kept: Vec<usize> = (0..c.blocks.len()).filter(|&b| target[b] == b).collect();
+    // What has never run comes last, so that what runs is close together in the processor's caches.
+    kept[1..].sort_by_key(|&b| c.blocks[b].note.is_some());
     let pcs = f.entries();
     // An entry has no code but for the stack.
     let bare = matches!(c.insts[range(c.blocks[0].insts)], [M::Enter]);
@@ -135,6 +156,9 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
         if b == 0 && extra > 0 {
             probe(e.asm(), extra);
             e.asm().alu_imm(Alu::Sub, true, Rm::R(RSP), extra);
+        }
+        if let Some(note) = c.blocks[b].note.filter(|_| !c.blocks[b].edge) {
+            e.asm().set_bits(note.byte, 1 << note.bit, TEMP);
         }
         for x in o.block_insts_and_edits(c, Block::new(b)) {
             match x {
@@ -181,16 +205,18 @@ pub(crate) fn emit(s: &Setup, f: &Function, c: &Code, o: &Output) -> Emitted {
         }
         e.blocks[b]
     };
-    // The first block does the same for every entry, up to where it goes.
-    let first = |i: usize| if i + 1 == pcs.len() { kept.get(1).copied() } else { None };
-    // It often does nothing but that. Then the guest can go straight there.
+    // The first block does the same for every entry, up to where it goes. It often does nothing but that. Then the guest can
+    // go straight there.
     let straight = bare && extra == 0;
-    let mut entries: Vec<_> = match straight {
-        true => vec![],
-        false => pcs.iter().enumerate().map(|(i, &pc)| (pc, block(0, i, first(i)))).collect(),
-    };
+    let mut entries = vec![];
+    if !straight {
+        entries.push((pcs[0], block(0, 0, kept.get(1).copied())));
+    }
     for (i, &b) in kept.iter().enumerate().skip(1) {
         block(b, 0, kept.get(i + 1).copied());
+    }
+    if !straight {
+        entries.extend(pcs.iter().enumerate().skip(1).map(|(i, &pc)| (pc, block(0, i, None))));
     }
     if straight {
         entries = pcs.iter().zip(c.succs(0)).map(|(&pc, to)| (pc, e.blocks[target[to.index()]])).collect();
@@ -257,9 +283,12 @@ impl Emit<'_> {
             let at = self.blocks[to];
             return self.asm().back(cc, at);
         }
+        let near = self.near.get(self.jumps.len()).copied().unwrap_or(false);
+        let a = &mut self.out.asm;
         let at = match cc {
-            Some(cc) => self.asm().jcc(cc),
-            None => self.asm().jmp(),
+            _ if near => a.skip(cc),
+            Some(cc) => a.jcc(cc),
+            None => a.jmp(),
         };
         self.jumps.push((at, to));
     }
@@ -695,6 +724,13 @@ impl Emit<'_> {
         let mut none = |a: &mut Asm, cc| self.exits.push((a.jcc(cc), exit));
         let a = &mut self.out.asm;
         match self.s.layout.links.expect("there are no calls without links") {
+            Links::Direct(links) if links.twice => {
+                // The lowest two bits come right above the upper 30.
+                a.rorx(true, found, Rm::R(pc), 34);
+                a.alu_imm(Alu::Cmp, false, Rm::R(found), (links.start >> 34) as i32);
+                none(a, Cc::NE);
+                a.load(true, found, Mem { base: pc, index: Some((pc, 0)), disp: 0 });
+            }
             Links::Direct(links) => {
                 a.imm(found, links.start.wrapping_neg());
                 a.alu(Alu::Add, true, found, pc);
@@ -1113,7 +1149,7 @@ impl Emit<'_> {
         let mut piped = false;
         if self.locate(&to, &p, base, temp, p.tables != [None, None] && !p.flat) {
             self.write_memory(&to, &p, (value, from), (base, index), pointer, temps);
-        } else if let Some(pipe) = self.s.handlers.pipe
+        } else if let Some(pipe) = self.s.quick.pipe
             && let Some(f) = to.fixed
             && !self.s.guest.spaces[acc.space.0 as usize].guarded
             && acc.bytes <= 8
@@ -1797,7 +1833,7 @@ impl Emit<'_> {
         self.out.stub = a.jmp();
 
         // Stateless fast slow-store stubs and optional inline write-gather pipe.
-        if self.s.handlers.fast_store.is_some() || self.s.handlers.pipe.is_some() {
+        if self.s.quick.store.is_some() || self.s.quick.pipe.is_some() {
             let load_place = |a: &mut Asm, constants: &[u64], to: u8, Place(p): Place, pushed: i32| match p {
                 0..16 => a.mov(true, to, p as u8),
                 16..32 => a.mov_from_vector(true, to, (p - 16) as u8),
@@ -1816,7 +1852,7 @@ impl Emit<'_> {
                 let entry_start = a.here();
                 let mut pipe_misses = [None, None];
                 if !piped
-                    && let Some(pipe) = self.s.handlers.pipe
+                    && let Some(pipe) = self.s.quick.pipe
                     && (!wide || (simm(pipe.mask).is_some() && simm(pipe.value).is_some()))
                 {
                     load_place(a, &self.out.constants, TEMP, base, 0);
@@ -1866,7 +1902,7 @@ impl Emit<'_> {
                         a.land(from);
                     }
                 }
-                if self.s.handlers.fast_store.is_some() {
+                if self.s.quick.store.is_some() {
                     let packed = u32::from(acc.bytes) | (u32::from(acc.big) << 8);
                     a.push_imm(packed as i32);
                     load_place(a, &self.out.constants, TEMP, value, 8);
@@ -1900,8 +1936,17 @@ impl Emit<'_> {
         let (jumps, faults) =
             (self.out.jumps.iter_mut().map(|j| &mut j.2), self.out.faults.iter_mut().map(|f| &mut f.1));
         jumps.chain(faults).for_each(|exit| *exit = starts[*exit]);
-        for (at, block) in self.jumps {
-            a.patch(at, self.blocks[block]);
+        for (i, (at, block)) in self.jumps.into_iter().enumerate() {
+            let to = self.blocks[block];
+            if self.near.get(i) == Some(&true) {
+                let distance = to - at;
+                self.out.failed |= distance > 127;
+                a.code[at - 1] = distance as u8;
+            } else {
+                a.patch(at, to);
+                // The room is for prefixes.
+                self.out.near.push(to - (at + 4) <= 127 - 12);
+            }
         }
         if !self.pool.is_empty() {
             a.code.resize(a.code.len().next_multiple_of(16), 0xcc);

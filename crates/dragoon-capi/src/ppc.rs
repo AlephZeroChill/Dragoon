@@ -3,7 +3,7 @@ use dragoon_engine::{Context, Decoder, Engine};
 use dragoon_ir::guest::{Base, ByteMap, Space, Storage};
 use dragoon_ir::{Around, Function, Guest, Shape, Type};
 use dragoon_ppc::Offsets;
-use dragoon_runtime::Pipe;
+use dragoon_x64::Pipe;
 
 /// 32-bit PowerPC code with paired singles, for the engine.
 struct Decode {

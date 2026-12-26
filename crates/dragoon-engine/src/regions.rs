@@ -12,6 +12,7 @@ use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering::*};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, TryLockError};
@@ -149,9 +150,14 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn new(memory: usize) -> Self {
+    /// Where there may be something that all code reaches.
+    pub(crate) fn before(&self) -> Range<usize> {
+        self.arena.before()
+    }
+
+    pub(crate) fn new(memory: usize, near: u64) -> Self {
         Self {
-            arena: Arena::new(memory),
+            arena: Arena::below(near as usize, memory),
             age: 0,
             regions: Parts::default(),
             pages: Map::default(),
@@ -269,7 +275,7 @@ impl Inner {
     ) -> Option<Vec<(u64, Kind)>> {
         let start = Instant::now();
         let mut compiler = self.compiler();
-        let (function, source, context, called, version) = {
+        let (mut function, source, context, called, version) = {
             let alone = self.alone.read().unwrap();
             let hook = alone.hooks.get(&pc).filter(|_| kind != Kind::Original);
             if let Some(&hook) = hook {
@@ -300,7 +306,8 @@ impl Inner {
                     For::Emulator | For::Region => 0,
                 };
                 let size = (self.config.shape.size >> (2 * quarters).min(16)).max(1);
-                let join_entries = self.config.shape.join_entries && self.config.layout.counts;
+                let join_entries = self.config.shape.join_entries
+                    && (self.config.layout.counts || self.setup.guest.spaces.iter().all(Space::flat));
                 let shape =
                     if kind == Kind::Original { one } else { Shape { size, join_entries, ..self.config.shape } };
                 let mut f = self.decoder.lift(&self.setup.guest, &fetch, &around, context.as_ref(), pc, shape);
@@ -324,6 +331,9 @@ impl Inner {
                 (f, Source::new(words.into_inner()), context, None, alone.version)
             }
         };
+        if let Some(seen) = self.seen.get() {
+            function.note(|spot| seen.missing(spot));
+        }
         let region = compiler.backend.compile(&function, &mut compiler.memory);
         assert!(region.cost.bytes < ROOM, "a region with {} bytes of code", region.cost.bytes);
         let took = start.elapsed();
@@ -656,7 +666,12 @@ impl Inner {
         shared.regions.iter().for_each(|((pc, _), _)| self.table.set(*pc, 0));
         let changes = std::mem::take(&mut shared.changes);
         let check_fails = std::mem::take(&mut shared.check_fails);
-        *shared = Shared { age: shared.age + 1, changes, check_fails, ..Shared::new(self.config.memory) };
+        *shared = Shared {
+            age: shared.age + 1,
+            changes,
+            check_fails,
+            ..Shared::new(self.config.memory, self.table.links().start)
+        };
         self.compilers.lock().unwrap().clear();
         self.stats.lock().unwrap().flushes += 1;
         self.closed.store(OPEN, SeqCst);

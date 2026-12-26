@@ -74,6 +74,7 @@ drops it and compiles it again. If that happens four times at one instruction, t
   between. With one pc at a time, twelve threads did 2.7 times the work. `begin` can give these threads a lower priority.
 - **Keeping a list:** `regions` gives the pcs that the guest or `precompile` wanted. An emulator can write them to a file and
   precompile them at the next start, so that play begins with the code it needs.
+- **[What has run](#what-has-run)** goes into a file as well.
 - **Links** are one 64-bit entry for each pc, or jumps that are changed with one store. Other threads may run them at the
   same moment, and may go to the old region a moment later. So regions that are dropped stay in memory.
 - **Calls that are still open** when the code they came from is dropped come back to the new code: `Region::retire` changes
@@ -117,6 +118,34 @@ code. The longest region took 5 to 10 ms and not 34 to 59.
 **One large table is a hitch, too.** A full hash table moves everything to one of twice the size. With 1.8 million pcs that
 took 59 and 115 ms in the middle of a fight, and every thread that needed a region waited. So the engine's table and the table
 of links are 1,024 small ones (`Parts`), and each grows on its own.
+
+## What has run
+
+Most of a game's code never runs: errors, special cases, other modes. If it lies between the code that does, the processor
+fetches it for nothing. So the engine can put it at the end of each region. It needs to know what has run, and a JIT that compiles
+ahead cannot know that by itself.
+
+`Engine::seen` (`dragoon_seen` in C) gives a byte for each guest instruction. Three bits say whether a block there has run,
+and each side of a branch. **An emulator keeps these bytes in a file and puts them back before the code there is compiled.** A
+block that has never run sets its bit when it does, and all others need no such thing.
+
+One fight in [Super Smash Bros. Ultimate](opensmash.md#code-that-never-runs), with two engines in the same process that took turns
+every 60 frames:
+
+| Main thread and frame time | Against no marks at all |
+| --- | --- |
+| **With the bytes of a fight between other fighters on another stage** | **-11.5%** (±0.7) |
+| Only whole blocks and not the sides of branches | -7.6% (±0.5) |
+| With nothing known yet | +16.6% (±0.7) |
+
+- **So a file should come with the emulator** or the game's port. Whoever plays without one pays for it the first time. The bytes
+  are the same on every computer, and one fight's are good for another.
+- **The bytes should be near the code** for short instructions. The engine takes memory right below its own if there is room.
+  Asking for more than 480 MB of them with 1,536 MB for code leaves none.
+- **They matter where code is large.** Melee's frame time stays the same within 2%, because the code it needs fits into the
+  processor's caches.
+- **Leaving out code that never ran,** until it does, made fights only 2% faster. But the game then waited for code 750 times in
+  one fight and not 20 times.
 
 ## A whole game at once
 

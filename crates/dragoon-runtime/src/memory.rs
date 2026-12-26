@@ -1,5 +1,6 @@
 use crate::faults::{self, Sites};
-use crate::os::{PAGE, Reserved, Rights};
+use crate::os::{LARGE, PAGE, Reserved, Rights};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -29,21 +30,43 @@ pub struct Memory {
 
 unsafe impl Send for Memory {}
 
-/// Bytes in a huge page. Game code is spread over several megabytes, more than the processor knows small pages for.
-const HUGE: usize = 2 << 20;
+/// How far 32-bit distances go.
+const REACH: usize = 2 << 30;
 
 impl Arena {
     /// Reserves `size` bytes, less than 2 GiB because regions jump to each other with 32-bit distances.
     pub fn new(size: usize) -> Arc<Self> {
-        assert!(size < 2 << 30, "too much executable memory");
+        Self::from(Reserved::new(Self::whole(size)), size)
+    }
+
+    /// The same, but if there is room not far below this address, so that code reaches what is there with 32-bit distances.
+    pub fn below(end: usize, size: usize) -> Arc<Self> {
+        match Reserved::within(end.saturating_sub(REACH)..end, Self::whole(size)) {
+            Some(space) => Self::from(space, size),
+            None => Self::new(size),
+        }
+    }
+
+    fn whole(size: usize) -> usize {
+        assert!(size < REACH, "too much executable memory");
+        size.next_multiple_of(PAGE) + LARGE
+    }
+
+    fn from(space: Reserved, size: usize) -> Arc<Self> {
         let whole = size.next_multiple_of(PAGE);
-        let space = Reserved::new(whole + HUGE);
-        let first = space.start().align_offset(HUGE);
+        // Game code is spread over several megabytes, more than the processor knows small pages for.
+        let first = space.start().align_offset(LARGE);
         if cfg!(unix) {
             space.allow(first..first + whole, Rights::Execute);
         }
         space.prefer_large(first..first + whole);
         Arc::new(Self { space, first, size, taken: AtomicUsize::new(0) })
+    }
+
+    /// The addresses before it that all of its code reaches with 32-bit distances.
+    pub fn before(&self) -> Range<usize> {
+        let start = self.space.start() as usize;
+        (start + self.space.size()).saturating_sub(REACH)..start
     }
 
     /// Bytes that no piece has yet.

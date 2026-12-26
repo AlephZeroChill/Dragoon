@@ -30,9 +30,53 @@ pub struct Tuning {
     pub thorough_registers: bool,
 }
 
+/// Shorter ways to the emulator for stores that miss the fast path. None of this is needed.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Quick {
+    /// The first argument of [`Self::store`].
+    pub user: usize,
+    /// Replaces [`Handlers::store`](dragoon_runtime::Handlers::store) where a space is not guarded and the store has at
+    /// most 8 bytes: `(user, address, value, acc)`, where `acc` is the number of bytes, plus 256 for big-endian. It gets no
+    /// state, which is out of date by then. Nonzero to leave with [`Why::Slow`](dragoon_runtime::Why::Slow).
+    pub store: Option<unsafe extern "C" fn(usize, u64, u64, u32) -> u64>,
+    /// Comes before both.
+    pub pipe: Option<Pipe>,
+}
+
+/// A place in the guest's memory that collects what is written there.
+///
+/// If a store's address satisfies `address & mask == value`, compiled code appends the bytes at `*cur`, in the guest's
+/// order, and moves `cur` past them. If `cur` has reached `end`, the store takes the usual way. `cur` and `end` are offsets
+/// of `*mut u8` in the state. The buffer needs 8 more bytes behind `end`.
+#[derive(Clone, Copy, Debug)]
+pub struct Pipe {
+    /// The bits of the address to compare.
+    pub mask: u64,
+    /// What they are for this place.
+    pub value: u64,
+    /// Where the state has the address for the next byte.
+    pub cur: i32,
+    /// Where the state has the end of the buffer.
+    pub end: i32,
+}
+
+/// What a [`Compiler`] compiles for.
+#[derive(Debug)]
+struct Own {
+    setup: Setup,
+    quick: Quick,
+}
+
+impl std::ops::Deref for Own {
+    type Target = Setup;
+    fn deref(&self) -> &Setup {
+        &self.setup
+    }
+}
+
 /// Compiles to x86-64.
 pub struct Compiler {
-    setup: Arc<Setup>,
+    setup: Arc<Own>,
     env: MachineEnv,
     options: RegallocOptions,
     stubs: exits::Stubs,
@@ -44,6 +88,11 @@ pub struct Compiler {
 impl Compiler {
     /// A compiler for this machine. Panics if it is too old.
     pub fn new(setup: Setup, tuning: Tuning) -> Self {
+        Self::with(setup, tuning, Quick::default())
+    }
+
+    /// Like [`Self::new`], with shorter ways for some stores.
+    pub fn with(setup: Setup, tuning: Tuning, quick: Quick) -> Self {
         let new = is_x86_feature_detected!("avx2")
             && is_x86_feature_detected!("bmi1")
             && is_x86_feature_detected!("bmi2")
@@ -85,7 +134,7 @@ impl Compiler {
         let algorithm = if tuning.thorough_registers { Algorithm::Ion } else { Algorithm::Fastalloc };
         let options = RegallocOptions { verbose_log: false, validate_ssa: cfg!(debug_assertions), algorithm };
         Self {
-            setup: Arc::new(setup),
+            setup: Arc::new(Own { setup, quick }),
             env,
             options,
             stubs: Default::default(),
@@ -120,7 +169,7 @@ impl Backend for Compiler {
             checker.prepare(places);
             checker.run().unwrap_or_else(|e| panic!("wrong registers: {e:?}\n{:?}", self.code));
         }
-        let out = emit::emit(&self.setup, f, &self.code, places);
+        let out = emit::emit(&self.setup, f, &self.code, places, memory.next());
         let emit::Emitted {
             mut asm,
             cold,

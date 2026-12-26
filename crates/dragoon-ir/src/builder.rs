@@ -18,6 +18,8 @@ struct State {
     entry: Vec<Option<Value>>,
     /// Registers written since the block's start or its last helper call.
     dirty: Vec<bool>,
+    /// The first pc that [`Builder::at`] gave, or what [`Builder::sides`] did.
+    begin: Option<Spot>,
     /// Whether a helper call has brought the guest state up to date in this block.
     synced: bool,
     /// The exit map for the current registers, if made.
@@ -68,6 +70,7 @@ impl<'g> Builder<'g> {
             now: vec![None; n],
             entry: vec![None; n],
             dirty: vec![false; n],
+            begin: None,
             synced: false,
             map: None,
             params: vec![],
@@ -92,6 +95,7 @@ impl<'g> Builder<'g> {
     /// Sets the guest pc that later exits report.
     pub fn at(&mut self, pc: u64) {
         (self.pc, self.next) = (pc, None);
+        self.blocks[self.cur].begin.get_or_insert(Spot { pc, side: 0 });
     }
 
     /// As [`Self::at`], for an instruction after which the guest goes to `next`.
@@ -143,6 +147,13 @@ impl<'g> Builder<'g> {
             assert!(to.insts.is_empty() && to.gets.is_empty() && to.term.is_none(), "block {} is not empty", b.0);
             assert!(complete || !to.reload, "block {} would read a register that may be dirty", b.0);
             (to.now, to.dirty, to.complete, to.pending) = (now.clone(), dirty.clone(), complete, pending);
+        }
+    }
+
+    /// Says that these blocks are what follows the branch at the current pc: where its condition holds, and where not.
+    pub fn sides(&mut self, blocks: [Block; 2]) {
+        for (side, b) in (1..).zip(blocks) {
+            self.blocks[b.0 as usize].begin = Some(Spot { pc: self.pc, side });
         }
     }
 
@@ -637,6 +648,7 @@ impl<'g> Builder<'g> {
             self.blocks[b].term = Some(term);
         }
 
+        self.f.begins = self.blocks.iter().map(|b| b.begin).collect();
         self.f.blocks = self
             .blocks
             .into_iter()

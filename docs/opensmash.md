@@ -106,8 +106,40 @@ last row has this in both versions.
 - **Not counting cycles,** which nobody needs here, as long as calls stay as they are.
 - **Blocks in the order of the guest's code,** and registers written back once before a branch and not on both sides.
 - **Calls of library functions straight to them,** past the stub that the linker made.
-- **Shorter jumps, and constants near the code** that uses them.
-- **Leaving out the question whether a computed jump has a target** in the table of links.
+- **Leaving out writes to registers that nobody reads again.** A frame took 0.3% less (±0.6).
+- **Not compiling code that never ran.** A frame took 2.1% less (±0.6), but one fight had to wait for the compiler 750 times
+  and not 20.
+
+### Code that never runs
+
+**About 10% less time for a frame with nothing drawn,** once Dragoon knows what the game runs. Most of the game's code never
+runs in a fight, but it sat between the code that does. Now each run [marks what it ran](engine.md#what-has-run), and the
+next one puts the rest last in its region. The fork ships such a list, so the first start has it too.
+
+Two fights without a limit, in turns with the version before. The new one had no list of its own, only one from five other
+fights:
+
+| A frame with nothing drawn | Before | Now | |
+| --- | --- | --- | --- |
+| Two players, 5 runs of each | 1.66 ms (1.44 to 1.96) | **1.44 ms** (1.37 to 1.51) | −12% (−25 to 0) |
+| Four players, 7 runs of each | 2.55 ms (2.33 to 2.84) | **2.33 ms** (2.18 to 2.46) | −8% (−14 to +1) |
+| The slowest in a hundred, two players | 3.42 ms | 2.83 ms | |
+| The slowest in a hundred, four players | 5.10 ms | 4.63 ms | |
+
+Machine code grew by about 6%, and compiling takes about 4% longer. Single runs differ a lot, so
+the ranges are wide. Two engines that take turns within one fight show more exactly what each part does:
+
+| | Time for a frame |
+| --- | --- |
+| [Shorter jumps, constants near the code, a quicker table](x64.md#less-code) | −4.0% (±0.7) |
+| Code that never ran goes last, with a list from another fight | **−11.5%** (±0.7) |
+| The same, but known for whole blocks and not for each side of a branch | −7.6% (±0.5) |
+| Marking with no list at all, as in a first start without the shipped one | +16.6% (±0.7) |
+
+The last row is why the list is shipped.
+
+**The results are the same.** A fight at four times the speed went move for move as before, all 6,448 lines. So did one with 98
+rollbacks of four frames, in all 612 settled frames.
 
 ## Speed of small programs
 

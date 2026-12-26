@@ -222,6 +222,8 @@ pub(crate) enum VShiftOp {
 #[derive(Default, Debug)]
 pub(crate) struct Asm {
     pub code: Vec<u8>,
+    /// Where the first byte will be, if that is known.
+    pub base: Option<usize>,
 }
 
 /// No mandatory prefix.
@@ -372,6 +374,18 @@ impl Asm {
         }
     }
 
+    /// Sets bits of the byte at an address. Changes `temp` if that is far away.
+    pub fn set_bits(&mut self, at: usize, bits: u8, temp: u8) {
+        if let Some(near) = self.distance(at as u64) {
+            self.code.extend([0x80, 0x0d]);
+            self.d(near);
+        } else {
+            self.imm(temp, at as u64);
+            self.op(NONE, false, NONE, 0x80, 1, M(Mem { base: temp, index: None, disp: 0 }), false);
+        }
+        self.b(bits);
+    }
+
     /// Loads or stores 2, 4 or 8 bytes in the other byte order. A 2-byte load keeps the rest of the register.
     pub fn movbe(&mut self, bytes: u8, store: bool, reg: u8, mem: Mem) {
         let prefix = if bytes == 2 { 0x66 } else { NONE };
@@ -393,11 +407,22 @@ impl Asm {
                 self.b(0xb8 | (to & 7));
             }
             self.d(x as i32);
+        } else if let Some(near) = self.distance(x) {
+            // Three bytes less than the whole number.
+            self.op(NONE, true, NONE, 0x8d, to, Pool, false);
+            let at = self.code.len() - 4;
+            self.code[at..].copy_from_slice(&near.to_le_bytes());
         } else {
             self.b(0x48 | to >> 3);
             self.b(0xb8 | (to & 7));
             self.code.extend(x.to_le_bytes());
         }
+    }
+
+    /// How far an address is from the end of an instruction of seven bytes, if that takes only four.
+    fn distance(&self, x: u64) -> Option<i32> {
+        let end = self.base? + self.code.len() + 7;
+        i32::try_from(x.wrapping_sub(end as u64) as i64).ok()
     }
 
     // Integer arithmetic.
@@ -1125,6 +1150,18 @@ mod tests {
                 s.patch_pool(end, 1, 0x100);
             });
             assert_eq!(near, format!("vblendps xmm{a},xmm3,[rip+0xf6],0x5"));
+        }
+        for (a, r) in Q.iter().enumerate() {
+            let near = |by: u64| {
+                text(|s| {
+                    s.base = Some(0x71_0000_0001);
+                    s.imm(a as u8, (0x71_0000_0008_u64).wrapping_add(by));
+                })
+            };
+            assert_eq!(near(0x7fff_ffff), format!("lea {r},[rip+0x7fffffff]"));
+            assert_eq!(near(0x8000_0000), format!("mov {r},0x7180000008"));
+            assert_eq!(near(0x8000_0000_u64.wrapping_neg()), format!("lea {r},[rip-0x80000000]"));
+            assert_eq!(near(0x8000_0001_u64.wrapping_neg()), format!("mov {r},0x7080000007"));
         }
         assert_eq!(text(|s| s.fence()), "lock or [rsp],0x0");
         assert_eq!(text(|s| s.ret_pop()), "ret 0x8");

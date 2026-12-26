@@ -90,7 +90,7 @@ pub struct Plan {
 impl Plan {
     fn links(self) -> Direct {
         let table = offset_of!(State, links) as i32;
-        Direct { table, start: self.start.into(), count: 1 << (self.bits - 2), shift: 2 }
+        Direct { table, start: self.start.into(), count: 1 << (self.bits - 2), shift: 2, twice: false }
     }
 
     /// Bytes before the window.
@@ -254,14 +254,7 @@ struct Compiled {
 
 /// The emulator's functions.
 pub fn handlers() -> Handlers {
-    Handlers {
-        load: slow_load,
-        store: slow_store,
-        helpers: vec![reciprocal, root],
-        fast_user: 0,
-        fast_store: None,
-        pipe: None,
-    }
+    Handlers { load: slow_load, store: slow_store, helpers: vec![reciprocal, root] }
 }
 
 /// The compiled code of one window.

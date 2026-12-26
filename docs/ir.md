@@ -81,11 +81,19 @@ s1: pc=0x80001008, cycles+1, r4=v7, others=clean
 
 - **An entry's block reads its registers from the guest state,** so other blocks must `sync` before they go there.
 - **`shape.rs` chooses the entries:** the code after a call or after an instruction that the emulator runs, loops, and
-  blocks where paths join (when `join_entries` is enabled; uncounted engines disable internal join entries so merged checks
-  dominate across branches). A real game showed that they are [necessary](registers.md#several-entries).
+  blocks where paths join (`join_entries`; an engine that counts no cycles leaves those out unless memory is flat, so that
+  merged checks hold across branches). A real game showed that they are [necessary](registers.md#several-entries).
 - **If a function is too large, a region has the part right behind its entry,** with both sides of the branches there. That
   keeps regions of one function from having the same code ([why](registers.md#how-large-should-regions-be)).
 - **`Function::code` lists the region's guest instructions,** without delay slots, so an emulator knows which code is compiled already.
+
+### What has run
+
+`Function::begins` says for each block which guest code it begins with, its `Spot`: an instruction, or one side of the branch
+there. The decoder gives that with `Builder::at` and `Builder::sides`. A backend may put code that has never run out of the
+way of the rest. For that, `Function::note` asks about every spot. A block whose spot has not run before gets a `Note`, a bit in
+memory that it sets when it runs. A block that only goes on for the one before it, as in an instruction with several blocks, has
+the note of that one. Notes never change what the guest does.
 
 ### An exchange and a computing helper
 

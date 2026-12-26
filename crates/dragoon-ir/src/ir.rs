@@ -558,6 +558,24 @@ pub struct Assumption {
     pub value: u64,
 }
 
+/// Where a block begins.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Spot {
+    /// The first instruction in it, or the branch that it belongs to.
+    pub pc: u64,
+    /// For a branch: 1 for the side where its condition holds, 2 for the other. Otherwise 0.
+    pub side: u8,
+}
+
+/// What a block sets when it runs, for whoever wants to know that.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Note {
+    /// The address of a byte. Other threads may change its other bits, and it does not matter if one of them gets lost.
+    pub byte: usize,
+    /// The bit in there, from 0 to 7.
+    pub bit: u8,
+}
+
 /// One region of guest code.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct Function {
@@ -583,6 +601,10 @@ pub struct Function {
     /// Pcs where the guest probably goes on some time after it has left the region, besides those that its exits name. They
     /// only help to compile ahead.
     pub onward: Vec<u64>,
+    /// Where each block begins. None if the decoder made it for a part of an instruction.
+    pub begins: Vec<Option<Spot>>,
+    /// Those of which nobody knows whether they ever run: see [`Self::note`]. Empty if nobody wants to know.
+    pub notes: Vec<Option<Note>>,
 }
 
 impl Function {
@@ -592,6 +614,24 @@ impl Function {
             Term::Enter(all) => all.iter().map(|e| e.0).collect(),
             _ => vec![self.entry],
         }
+    }
+
+    /// Finds out which blocks ever run, so that code for the others can be out of the way. `find` says what code for a block that
+    /// begins there has to set, or None if it has run before. This lists them for all blocks.
+    ///
+    /// Backends may ignore that. The guest does the same, whatever has run.
+    pub fn note(&mut self, find: impl Fn(Spot) -> Option<Note>) {
+        // Parts of an instruction have run if anything before them has. They come after that.
+        let mut notes: Vec<_> = self.begins.iter().map(|spot| spot.map(&find)).collect();
+        for b in 0..notes.len() {
+            let own = *notes[b].get_or_insert(None);
+            for to in self.blocks[b].term.edges().map(|e| e.to.0 as usize) {
+                if to > b && self.begins[to].is_none() {
+                    notes[to] = Some(notes[to].map_or(own, |other| own.and(other)));
+                }
+            }
+        }
+        self.notes = notes.into_iter().map(Option::flatten).collect();
     }
 
     /// The instruction defining `v`.

@@ -384,6 +384,7 @@ impl Outline {
 
     /// Before a branch: its two sides are blocks of their own that belong to this one.
     pub fn split(&self, b: &mut Builder, sides: [Block; 2]) {
+        b.sides(sides);
         b.pass(&sides);
     }
 

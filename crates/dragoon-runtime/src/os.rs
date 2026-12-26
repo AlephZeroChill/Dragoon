@@ -19,6 +19,8 @@ pub enum Rights {
 
 /// Bytes in a page.
 pub const PAGE: usize = 4096;
+/// The same for a large one.
+pub(crate) const LARGE: usize = 2 << 20;
 
 /// Address space. It goes when this is dropped.
 #[derive(Debug)]
@@ -40,6 +42,14 @@ impl Reserved {
     /// The same at this address, a multiple of 64 KiB. None if something is there.
     pub fn at(address: usize, size: usize) -> Option<Self> {
         Self::reserve(address, size)
+    }
+
+    /// The same somewhere in this range, as far up as there is room.
+    pub fn within(range: Range<usize>, size: usize) -> Option<Self> {
+        const STEP: usize = 64 << 20;
+        let last = range.end.checked_sub(size)? / LARGE * LARGE;
+        let places = (0..=last / STEP).map(|i| last - i * STEP).take_while(|&at| at > 0 && at >= range.start);
+        places.take(32).find_map(|at| Self::at(at, size))
     }
 
     /// The first byte.
@@ -149,9 +159,22 @@ pub struct Sparse(Reserved);
 impl Sparse {
     /// `size` bytes, a multiple of [`PAGE`].
     pub fn new(size: usize) -> Self {
-        let space = Reserved::new(size);
+        Self::from(Reserved::new(size))
+    }
+
+    /// The same at this address, a multiple of 64 KiB. None if something is there.
+    pub fn at(address: usize, size: usize) -> Option<Self> {
+        Reserved::at(address, size).map(Self::from)
+    }
+
+    /// The same somewhere in this range, if there is room.
+    pub fn within(range: Range<usize>, size: usize) -> Option<Self> {
+        Reserved::within(range, size).map(Self::from)
+    }
+
+    fn from(space: Reserved) -> Self {
         #[cfg(unix)]
-        space.allow(0..size, Rights::Write);
+        space.allow(0..space.size, Rights::Write);
         #[cfg(windows)]
         touched::add(&space);
         Self(space)
