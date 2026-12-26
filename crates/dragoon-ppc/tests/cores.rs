@@ -178,7 +178,7 @@ impl Drop for Gone<'_> {
 }
 
 const MODE: Mode = Mode {
-    shape: Shape { size: 99, follow: true, live: Live::Loops, inline: 20, entries: true },
+    shape: Shape { size: 99, follow: true, live: Live::Loops, inline: 20, entries: true, join_entries: true },
     merge: true,
     guard: false,
     polls: Some(1.0),

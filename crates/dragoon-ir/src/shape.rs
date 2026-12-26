@@ -20,11 +20,15 @@ pub struct Shape {
     /// function returns. So can loops, for coming back after an event. Without this, each such place needs a region of its
     /// own, which has most of the same code. Not with [`Live::Everywhere`].
     pub entries: bool,
+    /// Whether blocks where several internal paths join also become entries (useful when cycle-deadline events frequently
+    /// resume inside loops; off when cycles are uncounted so merged checks dominate across branches).
+    pub join_entries: bool,
 }
 
 impl Shape {
     /// The fastest one in the benchmarks (`docs/registers.md`).
-    pub const BEST: Self = Self { size: 1024, follow: true, live: Live::Loops, inline: 32, entries: true };
+    pub const BEST: Self =
+        Self { size: 1024, follow: true, live: Live::Loops, inline: 32, entries: true, join_entries: true };
 }
 
 /// Where registers stay in host registers from one block to the next. Elsewhere every block writes changed ones back to the
@@ -244,7 +248,7 @@ impl Outline {
         o.again = heads.contains(&entry);
         ways.extend(plain.into_iter().filter(|w| heads.contains(&w.to)));
         o.find_loops(&ways);
-        if several {
+        if several && shape.join_entries {
             // Blocks that several ways go to, such as loops. They read what they need from the guest state anyway.
             let mut count: Map<Place, usize> = Map::default();
             for w in ways.iter().filter(|w| w.to.copy == 0 && heads.contains(&w.to)) {
@@ -344,6 +348,11 @@ impl Outline {
     /// Where the blocks start. The region's entry is the first.
     pub fn starts(&self) -> &[Place] {
         &self.starts
+    }
+
+    /// The addresses where the region may be entered from outside.
+    pub fn entries(&self) -> &[u64] {
+        &self.entries
     }
 
     /// Every instruction, in no order.

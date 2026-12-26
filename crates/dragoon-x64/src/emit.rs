@@ -7,7 +7,7 @@ use crate::lower::{
     Code, Cond, M, Plan, RETURN, Range, Stored, Target, Test, bias, fails, host_order, needs, plan, range, simm,
 };
 use dragoon_ir::guest::{Base, ByteMap, NanRule, Reg};
-use dragoon_ir::ir::{Access, Ask, Bin, Function, Leave, Op, Pc, Snap, Type, Value};
+use dragoon_ir::ir::{Access, Ask, Bin, Cast, Function, Leave, Op, Pc, Snap, Type, Value};
 use dragoon_runtime::{Direct, Exit, Hashed, Links, NO_NEXT, Setup, Why};
 use regalloc2::{Allocation, AllocationKind, Block, Edit, Inst, InstOrEdit, Output, ProgPoint, RegClass};
 
@@ -48,12 +48,14 @@ pub(crate) struct Emitted {
 enum Rare {
     /// There is no room for another guest call, so those before are forgotten.
     Deep,
-    /// [`M::FWiden`] for a NaN: the result and the operand.
-    Widen(u8, u8),
+    /// [`M::FWiden`] for a NaN: the result, the operand, and whether to preserve `TEMP`.
+    Widen(u8, u8, bool),
     /// [`M::FCut`] for a small number.
     Cut(u8, u8),
-    /// [`M::FmaSingle`] for a result with zeros at the end, which is in both temporaries.
-    Fma { sub: bool, to: u8, from: [u8; 3] },
+    /// [`M::FmaSingle`] for a midpoint or subnormal single result, which is in `FTEMP`.
+    Fma { sub: bool, to: u8, from: [u8; 3], second: Option<usize> },
+    /// [`M::ToInt`] overflow or NaN.
+    Trunc { wide: bool, double: bool, d: u8, x: u8 },
     /// An instruction whose result is NaN, if the guest's rule is not the processor's.
     Nan(Nan),
 }
@@ -360,10 +362,17 @@ impl Emit<'_> {
     /// What an exit has of a value, and what to add to the register's number in the tables.
     fn source(&self, v: Value) -> (Value, u16) {
         let from = self.c.source(self.f, v);
-        let part = match self.f.inst(from).ty {
-            _ if from == v => 0,
-            Some(Type::I32) => EXTENDED[0],
-            _ => EXTENDED[1],
+        let part = if from == v {
+            0
+        } else {
+            match self.f.inst(v).op {
+                Op::Cast(Cast::FToF, _) => EXTENDED[0],
+                Op::Cast(Cast::FWiden, _) => EXTENDED[1],
+                _ => match self.f.inst(from).ty {
+                    Some(Type::I32) => EXTENDED[0],
+                    _ => EXTENDED[1],
+                },
+            }
         };
         (from, part)
     }
@@ -375,6 +384,7 @@ impl Emit<'_> {
     fn write(&mut self, s: Snap, regs: &[Allocation], free: u8, last: Option<u64>) {
         let (snap, map) = self.f.snap(s);
         let mut large = std::mem::take(&mut self.large);
+        let mut deferred: Vec<(Mem, Value, Allocation)> = vec![];
         let pcs = [Some(snap.pc), snap.next].iter().filter(|pc| matches!(pc, Some(Pc::Value(_)))).count();
         let mut regs = regs[pcs..].iter();
         let mut map = map.iter().peekable();
@@ -388,6 +398,10 @@ impl Emit<'_> {
                     let known = self.constant(from).is_some() || self.vector(from).is_some();
                     let reg = if known { None } else { regs.next().copied() };
                     large.extend(self.write_wide(to, from, reg).map(|x| (to, true, x)));
+                    continue;
+                }
+                Type::I64 if self.c.extended[v.0 as usize] => {
+                    deferred.push((to, v, *regs.next().unwrap()));
                     continue;
                 }
                 Type::I64 => 8,
@@ -429,6 +443,39 @@ impl Emit<'_> {
                     a.fload(bytes == 8, FTEMP, slot(from));
                     a.fstore(bytes == 8, to, FTEMP);
                 }
+            }
+        }
+        // Emit deferred f32 -> f64 exit stores grouped by value so paired halves sharing one value convert once.
+        if !deferred.is_empty() {
+            deferred.sort_by_key(|x| x.1.0);
+            let mut last: Option<Value> = None;
+            for (to, v, from) in deferred {
+                if last != Some(v) {
+                    let widen = matches!(self.f.inst(v).op, Op::Cast(Cast::FWiden, _));
+                    let a = &mut self.out.asm;
+                    let src = match from.as_reg() {
+                        Some(r) if r.class() == RegClass::Int => {
+                            a.mov_to_vector(false, FTEMP, int(from));
+                            FTEMP
+                        }
+                        Some(_) => float(from),
+                        None => {
+                            a.fload(false, FTEMP, slot(from));
+                            FTEMP
+                        }
+                    };
+                    if widen {
+                        a.ucomis(false, src, src);
+                        let nan = a.jcc(Cc::P);
+                        a.convert(true, FTEMP, src);
+                        let next = a.here();
+                        self.rare.push((nan, Rare::Widen(FTEMP, src, true), next));
+                    } else {
+                        a.convert(true, FTEMP, src);
+                    }
+                    last = Some(v);
+                }
+                self.out.asm.fstore(true, to, FTEMP);
             }
         }
         // One store each. Whoever reads the register next, such as a function its return address, would have to wait for
@@ -942,7 +989,7 @@ impl Emit<'_> {
             return Mem { base, index: None, disp: to.offset };
         }
         if p.direct {
-            return Mem { base: RAM, index: Some((base, 0)), disp: to.offset };
+            return Mem { base: RAM, index: Some((base, 0)), disp: p.direct_disp };
         }
         if p.flip != 0 {
             self.asm().alu_imm(Alu::Xor, p.faults, Rm::R(TEMP), p.flip.into());
@@ -1063,8 +1110,39 @@ impl Emit<'_> {
         let pointer = take(usize::from(acc.space.0 != 0)).first().map_or(RAM, |&r| int(r));
         let temps = take(p.temps);
         let temp = temps.first().map(|&r| int(r));
+        let mut piped = false;
         if self.locate(&to, &p, base, temp, p.tables != [None, None] && !p.flat) {
             self.write_memory(&to, &p, (value, from), (base, index), pointer, temps);
+        } else if let Some(pipe) = self.s.handlers.pipe
+            && let Some(f) = to.fixed
+            && !self.s.guest.spaces[acc.space.0 as usize].guarded
+            && acc.bytes <= 8
+            && !p.halves
+            && (f.addr & pipe.mask) == pipe.value
+            && from.is_none_or(|r| r.as_reg().is_some())
+        {
+            let a = &mut self.out.asm;
+            a.load(true, TEMP, state(pipe.cur));
+            a.alu_rm(Alu::Cmp, true, TEMP, Rm::M(state(pipe.end)));
+            self.cold(Some(Cc::AE));
+            let dst = Mem { base: TEMP, index: None, disp: 0 };
+            let a = &mut self.out.asm;
+            match (value, from) {
+                (Stored::Const(x), _) => a.store_imm(acc.bytes, dst, x),
+                (Stored::Float, Some(r)) => a.fstore(acc.bytes == 8, dst, float(r)),
+                (_, Some(r)) => {
+                    let r = int(r);
+                    if p.swap {
+                        a.movbe(acc.bytes, true, r, dst);
+                    } else {
+                        a.store(acc.bytes, dst, r);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            a.alu_imm(Alu::Add, true, Rm::R(TEMP), i32::from(acc.bytes));
+            a.store(8, state(pipe.cur), TEMP);
+            piped = true;
         } else {
             self.cold(None);
         }
@@ -1077,7 +1155,7 @@ impl Emit<'_> {
                 _ => place(from.unwrap()),
             };
             let (base, offset) = self.address(&to, base);
-            self.exit(exit, Kind::Store { acc, base, offset, value }, rest);
+            self.exit(exit, Kind::Store { acc, base, offset, value, piped }, rest);
         }
     }
 
@@ -1332,12 +1410,19 @@ impl Emit<'_> {
                 a.fmov(FTEMP, x(1));
                 a.fma([false, sub, false], true, FTEMP, x(2), Rm::R(x(3)));
                 a.mov_from_vector(true, TEMP, FTEMP);
-                // Rounding again can only go wrong from the middle between two single numbers.
-                a.test_imm(false, TEMP, (1 << 28) - 1);
-                let maybe = a.jcc(Cc::E);
+                // Only an exact midpoint between two single numbers (bits[28:0] == 1<<28) or a nonzero subnormal single
+                // (0 < |r| < 2^-126, exp <= 896) can double-round differently. Exact 0.0 and normal singles stay inline.
+                a.alu_imm(Alu::Xor, false, Rm::R(TEMP), 1 << 28);
+                a.test_imm(false, TEMP, (1 << 29) - 1);
+                let mid = a.jcc(Cc::E);
+                a.mov_from_vector(true, TEMP, FTEMP);
+                a.lea(true, TEMP, Mem { base: TEMP, index: Some((TEMP, 0)), disp: -1 });
+                a.shift_imm(Shift::Shr, true, TEMP, 53);
+                a.alu_imm(Alu::Cmp, false, Rm::R(TEMP), 896);
+                let small = a.jcc(Cc::BE);
                 a.convert(false, x(0), FTEMP);
                 let next = a.here();
-                self.rare.push((maybe, Rare::Fma { sub, to: x(0), from: [x(2), x(1), x(3)] }, next));
+                self.rare.push((mid, Rare::Fma { sub, to: x(0), from: [x(2), x(1), x(3)], second: Some(small) }, next));
             }
             M::FSqrt(double, packed) => {
                 if packed {
@@ -1373,7 +1458,7 @@ impl Emit<'_> {
                 let nan = a.jcc(Cc::P);
                 a.convert(true, x(0), x(1));
                 let next = a.here();
-                self.rare.push((nan, Rare::Widen(x(0), x(1)), next));
+                self.rare.push((nan, Rare::Widen(x(0), x(1), false), next));
             }
             M::FCut => {
                 let (to, from) = (r(0), r(1));
@@ -1616,17 +1701,9 @@ impl Emit<'_> {
         a.cvt_to_int(wide, double, d, x);
         // Only that number overflows here.
         a.alu_imm(Alu::Cmp, wide, Rm::R(d), 1);
-        let fits = a.skip(Some(Cc::NO));
-        a.ucomis(double, x, x);
-        let nan = a.skip(Some(Cc::P));
-        a.fzero(FTEMP);
-        a.ucomis(double, FTEMP, x);
-        let low = a.skip(Some(Cc::AE));
-        a.imm(d, if wide { i64::MAX as u64 } else { i32::MAX as u64 });
-        let high = a.skip(None);
-        a.land(nan);
-        a.imm(d, 0);
-        [fits, low, high].into_iter().for_each(|from| a.land(from));
+        let overflow = a.jcc(Cc::O);
+        let next = a.here();
+        self.rare.push((overflow, Rare::Trunc { wide, double, d, x }, next));
     }
 
     /// Instructions that do rare things.
@@ -1637,15 +1714,33 @@ impl Emit<'_> {
             a.patch(at, start);
             match rare {
                 Rare::Deep => a.load(true, RSP, state(calls(self.s).unwrap())),
-                Rare::Widen(to, from) => {
+                Rare::Widen(to, from, save) => {
+                    if save {
+                        a.push(TEMP);
+                    }
                     a.mov_from_vector(false, TEMP, from);
                     a.convert(true, to, from);
                     // The conversion has made it quiet.
                     a.test_imm(false, TEMP, 1 << 22);
-                    a.back(Some(Cc::NE), next);
+                    let quiet = a.skip(Some(Cc::NE));
                     a.mov_from_vector(true, TEMP, to);
                     a.clear_bit(TEMP, 51);
                     a.mov_to_vector(true, to, TEMP);
+                    a.land(quiet);
+                    if save {
+                        a.pop(TEMP);
+                    }
+                }
+                Rare::Trunc { wide, double, d, x } => {
+                    a.ucomis(double, x, x);
+                    let nan = a.skip(Some(Cc::P));
+                    a.fzero(FTEMP);
+                    a.ucomis(double, FTEMP, x);
+                    a.back(Some(Cc::AE), next);
+                    a.imm(d, if wide { i64::MAX as u64 } else { i32::MAX as u64 });
+                    a.back(None, next);
+                    a.land(nan);
+                    a.imm(d, 0);
                 }
                 Rare::Nan(what) => {
                     a.push_imm(what.code());
@@ -1656,20 +1751,10 @@ impl Emit<'_> {
                     self.out.shared.push((a.call(), |s| s.cut));
                     a.mov(false, to, TEMP);
                 }
-                Rare::Fma { sub, to, from } => {
-                    a.test_imm(false, TEMP, 1 << 28);
-                    let middle = a.skip(Some(Cc::NE));
-                    // Below the smallest normal number there are fewer, so the middle is somewhere else.
-                    a.shift_imm(Shift::Shl, true, TEMP, 1);
-                    let zero = a.skip(Some(Cc::E));
-                    a.shift_imm(Shift::Shr, true, TEMP, 53);
-                    a.alu_imm(Alu::Cmp, false, Rm::R(TEMP), 896);
-                    let small = a.skip(Some(Cc::BE));
-                    a.land(zero);
-                    a.convert(false, to, FTEMP);
-                    a.back(None, next);
-                    a.land(middle);
-                    a.land(small);
+                Rare::Fma { sub, to, from, second } => {
+                    if let Some(at) = second {
+                        a.patch(at, start);
+                    }
                     for (i, x) in from.into_iter().enumerate().rev() {
                         a.mov_from_vector(true, TEMP, x);
                         if sub && i == 2 {
@@ -1721,7 +1806,7 @@ impl Emit<'_> {
             };
             let stub: Shared = if self.uses_floats { |s| s.fast_store } else { |s| s.fast_store_int };
             for i in 0..n {
-                let Kind::Store { acc, base, offset, value } = self.out.cold[i].kind else { continue };
+                let Kind::Store { acc, base, offset, value, piped } = self.out.cold[i].kind else { continue };
                 let space = &self.s.guest.spaces[acc.space.0 as usize];
                 if space.guarded || acc.bytes > 8 {
                     continue;
@@ -1730,7 +1815,8 @@ impl Emit<'_> {
                 let wide = space.addr == Type::I64;
                 let entry_start = a.here();
                 let mut pipe_misses = [None, None];
-                if let Some(pipe) = self.s.handlers.pipe
+                if !piped
+                    && let Some(pipe) = self.s.handlers.pipe
                     && (!wide || (simm(pipe.mask).is_some() && simm(pipe.value).is_some()))
                 {
                     load_place(a, &self.out.constants, TEMP, base, 0);
@@ -1755,6 +1841,18 @@ impl Emit<'_> {
                     };
                     if value.0 < 16 {
                         write_reg(a, value.0 as u8);
+                    } else if value.0 >= 0x8000 && acc.bytes <= 4 {
+                        let raw = self.out.constants[(value.0 & !0x8000) as usize];
+                        let x = match (acc.bytes, acc.big) {
+                            (1, _) => raw as u8 as i32,
+                            (2, true) => (raw as u16).swap_bytes() as i32,
+                            (2, false) => raw as u16 as i32,
+                            (4, true) => (raw as u32).swap_bytes() as i32,
+                            _ => raw as i32,
+                        };
+                        a.store_imm(acc.bytes, dst, x);
+                    } else if value.0 < 32 && !acc.big {
+                        a.fstore(acc.bytes == 8, dst, (value.0 - 16) as u8);
                     } else {
                         a.push(RAX);
                         load_place(a, &self.out.constants, RAX, value, 8);

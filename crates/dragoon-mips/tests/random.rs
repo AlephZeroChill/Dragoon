@@ -300,7 +300,14 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
         .into_iter()
         .enumerate()
         {
-            let shape = Shape { size, follow: i != 4, live, inline, entries: (seed + i as u64).is_multiple_of(2) };
+            let shape = Shape {
+                size,
+                follow: i != 4,
+                live,
+                inline,
+                entries: (seed + i as u64).is_multiple_of(2),
+                join_entries: (seed / 2 + i as u64).is_multiple_of(2),
+            };
             want.restore(&start, 0..0x8000 >> LINE);
             got.restore(&start, 0..0x8000 >> LINE);
             let code = KSEG0 + all.start..KSEG0 + all.end;

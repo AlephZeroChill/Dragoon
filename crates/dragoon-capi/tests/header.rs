@@ -952,6 +952,48 @@ fn ppc_fast_store_pipe_and_msr() {
             0x4400_0002, // sc
         ],
     );
+    // 0x8000_1300: inline constant-address pipe stores (0xcc00_8000), constant non-pipe store (0xcc00_2000),
+    // and variable-address cold pipe immediate store (0xcc00_8000 in r3).
+    put(
+        &mut log.ram,
+        0x1300,
+        &[
+            0x3ce0_cc01, // lis r7, 0xcc01
+            0x38e7_8000, // addi r7, r7, -0x8000 -> r7 = 0xcc00_8000 (constant pipe addr)
+            0x3900_0061, // li r8, 0x61
+            0x9907_0000, // stb r8, 0(r7)        -> inline pipe const byte [0x61]
+            0x90a7_0000, // stw r5, 0(r7)        -> inline pipe reg word [0x11, 0x22, 0x33, 0x44]
+            0x3d20_5566, // lis r9, 0x5566
+            0x6129_7788, // ori r9, r9, 0x7788
+            0x9123_0000, // stw r9, 0(r3)        -> cold pipe immediate word [0x55, 0x66, 0x77, 0x88]
+            0x3ce0_cc00, // lis r7, 0xcc00
+            0x60e7_2000, // ori r7, r7, 0x2000   -> constant non-pipe addr
+            0x90a7_0000, // stw r5, 0(r7)        -> fast_store (0xcc00_2000, 0x11223344, 0x104)
+            0x4400_0002, // sc
+        ],
+    );
+    // 0x8000_1400: callee with four merged stores on r3 (= 0xcc00_8000), called 20 times in a loop from 0x8000_1420.
+    // Merged check fails initially, then engine unmerges all accesses on r3 so subsequent calls stay in compiled code via pipe.
+    put(
+        &mut log.ram,
+        0x1400,
+        &[
+            0x90a3_0000, // stw r5, 0(r3)
+            0x90a3_0004, // stw r5, 4(r3)
+            0x90a3_0008, // stw r5, 8(r3)
+            0x90a3_000c, // stw r5, 12(r3)
+            0x4e80_0020, // blr
+        ],
+    );
+    put(
+        &mut log.ram,
+        0x1420,
+        &[
+            0x4bff_ffe1, // bl 0x8000_1400
+            0x4200_fffc, // bdnz 0x8000_1420
+            0x4400_0002, // sc
+        ],
+    );
 
     let mut pipe_buf = [0u8; 32];
     let pipe = CapiPipe {
@@ -1059,6 +1101,49 @@ fn ppc_fast_store_pipe_and_msr() {
         (s.inner.pc, s.inner.cycles, s.inner.gpr[9]) = (0x8000_1200, 0, 0x0000_8032);
         let ev = dragoon_run(e, (&raw mut s).cast());
         assert_eq!((ev.kind, s.inner.pc, s.msr), (2, 0x8000_1204, 0xa032));
+
+        // 7. Inline constant-address pipe stores + cold pipe immediate stores + non-pipe constant address.
+        log.fast_stores.clear();
+        pipe_buf.fill(0);
+        s.pipe_cur = pipe_buf.as_mut_ptr();
+        s.pipe_end = pipe_buf.as_ptr().add(24);
+        (s.inner.pc, s.inner.cycles, s.inner.gpr[3], s.inner.gpr[5]) = (0x8000_1300, 0, 0xcc00_8000, 0x1122_3344);
+        let ev = dragoon_run(e, (&raw mut s).cast());
+        assert_eq!((ev.kind, s.inner.pc), (2, 0x8000_132c));
+        assert_eq!(s.pipe_cur.offset_from(pipe_buf.as_ptr()), 9);
+        assert_eq!(&pipe_buf[..9], &[0x61, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        assert_eq!(log.fast_stores, vec![(0xcc00_2000, 0x1122_3344, 0x104)]);
+
+        // Inline pipe full (`cur >= end`) falls through cleanly to fast_store.
+        log.fast_stores.clear();
+        s.pipe_cur = pipe_buf.as_mut_ptr().add(24);
+        (s.inner.pc, s.inner.cycles) = (0x8000_1300, 0);
+        let ev = dragoon_run(e, (&raw mut s).cast());
+        assert_eq!((ev.kind, s.inner.pc), (2, 0x8000_132c));
+        assert_eq!(s.pipe_cur.offset_from(pipe_buf.as_ptr()), 24);
+        assert_eq!(
+            log.fast_stores,
+            vec![
+                (0xcc00_8000, 0x61, 0x101),
+                (0xcc00_8000, 0x1122_3344, 0x104),
+                (0xcc00_8000, 0x5566_7788, 0x104),
+                (0xcc00_2000, 0x1122_3344, 0x104),
+            ]
+        );
+
+        // 8. Repeated merged-check failures on slow-path addresses unmerge and stay in compiled code.
+        let mut big_pipe = [0u8; 512];
+        log.fast_stores.clear();
+        s.pipe_cur = big_pipe.as_mut_ptr();
+        s.pipe_end = big_pipe.as_ptr().add(480);
+        let before = dragoon_get_stats(e).entered;
+        (s.inner.pc, s.inner.cycles, s.inner.ctr, s.inner.gpr[3], s.inner.gpr[5]) =
+            (0x8000_1420, 0, 20, 0xcc00_8000, 0x1234_5678);
+        let ev = dragoon_run(e, (&raw mut s).cast());
+        let entered = dragoon_get_stats(e).entered - before;
+        assert_eq!((ev.kind, s.inner.pc, s.inner.ctr), (2, 0x8000_1428, 0));
+        assert_eq!(s.pipe_cur.offset_from(big_pipe.as_ptr()), 320);
+        assert!(entered <= 5, "merged check should unmerge all accesses on base r3 at once, got {entered} entries");
 
         dragoon_free(made);
     }

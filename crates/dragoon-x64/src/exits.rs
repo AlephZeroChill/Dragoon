@@ -110,6 +110,8 @@ pub(crate) enum Kind {
         base: Place,
         offset: i32,
         value: Place,
+        /// Inline pipe path already ran; cold stub only handles buffer-full flush.
+        piped: bool,
     },
 }
 
@@ -222,7 +224,14 @@ unsafe extern "sysv64" fn slow(frame: *mut Frame) -> usize {
                 };
                 unsafe { to.cast::<u128>().write_unaligned(x) };
             }
-            Type::I64 => unsafe { *to.cast() = x },
+            Type::I64 => {
+                let x = match part {
+                    0 => x,
+                    1 => f64::from(f32::from_bits(x as u32)).to_bits(),
+                    _ => sem::widen(x as u32),
+                };
+                unsafe { *to.cast() = x };
+            }
             Type::I32 => unsafe { *to.cast() = x as u32 },
             Type::I1 => unsafe { *to = x as u8 },
         }
@@ -273,7 +282,7 @@ unsafe extern "sysv64" fn slow(frame: *mut Frame) -> usize {
             let x = if acc.signed { ((x as i64) >> shift) as u64 } else { x >> shift };
             (r.leave == 0).then_some(Some((result, to.cut(x))))
         }
-        Kind::Store { acc, base, offset, value } => {
+        Kind::Store { acc, base, offset, value, .. } => {
             if handlers.fast_store.is_some() && !guest.spaces[acc.space.0 as usize].guarded {
                 // Fast cold stub already ran `fast_store` and it requested to leave.
                 unsafe { exit.apply(state, layout) };
@@ -545,20 +554,109 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
     a.code.resize(a.code.len().next_multiple_of(32), 0xcc);
     let fma = a.here();
     let stack = |disp| Mem { base: RSP, index: None, disp };
-    // How to round, how to round here, a vector register, and the caller's address are below the numbers.
-    (0..3).for_each(|_| a.push(RAX));
-    a.fstore(true, stack(8), 0);
-    a.fload(true, FTEMP, stack(32));
-    a.fload(true, 0, stack(40));
-    // Towards zero, with nothing noted yet. Whether it had to round is the note in bit 5. A number whose lowest bit says
-    // so rounds to single precision as the exact one would.
+    // Save RAX, RCX, XMM0..XMM3 and 8 bytes for MXCSR fallback (88 bytes + 8 return address = 96, 16-byte aligned).
+    // Incoming operands on caller stack: a at stack(96), b at stack(104), c at stack(112).
+    a.alu_imm(Alu::Sub, true, Rm::R(RSP), 88);
+    a.store(8, stack(8), RAX);
+    a.store(8, stack(16), RCX);
+    for i in 0..4u8 {
+        a.v_store(stack(24 + i32::from(i) * 16), i);
+    }
+
+    // Lock-free exact / TwoSum fast path: avoids serializing `ldmxcsr` whenever rounding is to nearest-even,
+    // `a * b` is exact in f64 (always true for 24-bit single-precision factors), and no operand overflows.
+    a.mxcsr(true, stack(0));
+    a.load(false, RAX, stack(0));
+    a.test_imm(false, RAX, 0x6000);
+    let slow0 = a.jcc(Cc::NE);
+    a.fload(true, FTEMP, stack(96)); // a
+    a.fload(true, 0, stack(104)); // b
+    a.fload(true, 3, stack(112)); // c
+    a.fp(Fp::Mul, true, 1, FTEMP, 0); // u1 = a * b
+    a.mov_from_vector(true, RAX, 1);
+    a.shift_imm(Shift::Shl, true, RAX, 1);
+    let u1_zero = a.skip(Some(Cc::E));
+    a.shift_imm(Shift::Shr, true, RAX, 53);
+    a.alu_imm(Alu::Sub, false, Rm::R(RAX), 54);
+    a.alu_imm(Alu::Cmp, false, Rm::R(RAX), 2045 - 54);
+    let slow1 = a.jcc(Cc::A);
+    // u2 = fma(a, b, -u1): exact error of a * b when 54 <= exp(u1) <= 2045.
+    a.fma([false, true, false], true, FTEMP, 0, Rm::R(1));
+    a.mov_from_vector(true, RAX, FTEMP);
+    a.shift_imm(Shift::Shl, true, RAX, 1);
+    let slow2 = a.jcc(Cc::NE);
+    let u1_exact = a.skip(None);
+
+    // If u1 == ±0.0, product is exact iff a == ±0.0 or b == ±0.0 (not underflow).
+    a.land(u1_zero);
+    a.mov_from_vector(true, RAX, FTEMP);
+    a.shift_imm(Shift::Shl, true, RAX, 1);
+    let a_zero = a.skip(Some(Cc::E));
+    a.mov_from_vector(true, RAX, 0);
+    a.shift_imm(Shift::Shl, true, RAX, 1);
+    let slow3 = a.jcc(Cc::NE);
+    a.land(a_zero);
+
+    a.land(u1_exact);
+    // Guard against overflow AND f64 subnormal FTZ/DAZ underflow in TwoSum(u1, c):
+    // require c == ±0.0 or 54 <= exp(c) <= 2045, and 54 <= exp(s) <= 2045.
+    // Every f32 value (including subnormals >= 2^-149, exp >= 874) easily satisfies exp >= 54.
+    a.mov_from_vector(true, RAX, 3);
+    a.shift_imm(Shift::Shl, true, RAX, 1);
+    let c_zero = a.skip(Some(Cc::E));
+    a.shift_imm(Shift::Shr, true, RAX, 53);
+    a.alu_imm(Alu::Sub, false, Rm::R(RAX), 54);
+    a.alu_imm(Alu::Cmp, false, Rm::R(RAX), 2045 - 54);
+    let slow4 = a.jcc(Cc::A);
+    a.land(c_zero);
+
+    a.fp(Fp::Add, true, 2, 1, 3); // s = u1 + c
+    a.mov_from_vector(true, TEMP, 2);
+    a.mov(true, RAX, TEMP);
+    a.shift_imm(Shift::Shl, true, RAX, 1);
+    a.shift_imm(Shift::Shr, true, RAX, 53);
+    a.alu_imm(Alu::Sub, false, Rm::R(RAX), 54);
+    a.alu_imm(Alu::Cmp, false, Rm::R(RAX), 2045 - 54);
+    let slow5 = a.jcc(Cc::A);
+
+    // Knuth TwoSum: s + e2 == u1 + c == a * b + c exactly.
+    a.fp(Fp::Sub, true, 0, 2, 1); // v = s - u1
+    a.fp(Fp::Sub, true, FTEMP, 2, 0); // s - v
+    a.fp(Fp::Sub, true, 1, 1, FTEMP); // u1 - (s - v)
+    a.fp(Fp::Sub, true, 3, 3, 0); // c - v
+    a.fp(Fp::Add, true, 1, 1, 3); // e2 = (u1 - (s - v)) + (c - v)
+
+    a.mov_from_vector(true, RAX, 1);
+    a.mov(true, RCX, RAX);
+    a.shift_imm(Shift::Shl, true, RCX, 1);
+    let exact = a.skip(Some(Cc::E));
+    // Nonzero exact residual e2: nudge s by 1 f64 ULP in the direction of e2.
+    // `xor` clears OF, so `Cc::L` tests SF == 1 (opposite signs).
+    a.alu(Alu::Xor, true, RAX, TEMP);
+    let opp = a.skip(Some(Cc::L));
+    a.alu_imm(Alu::Add, true, Rm::R(TEMP), 1);
+    let nudged = a.skip(None);
+    a.land(opp);
+    a.alu_imm(Alu::Sub, true, Rm::R(TEMP), 1);
+    a.land(nudged);
+    a.land(exact);
+    a.mov_to_vector(true, FTEMP, TEMP);
+    a.convert(false, FTEMP, FTEMP);
+    a.mov_from_vector(false, TEMP, FTEMP);
+    let done = a.skip(None);
+
+    // Fallback for inexact a * b, directed rounding, or extreme exponents: round towards zero with MXCSR sticky bit (round-to-odd).
+    let slow_here = a.here();
+    [slow0, slow1, slow2, slow3, slow4, slow5].into_iter().for_each(|j| a.patch(j, slow_here));
+    a.fload(true, FTEMP, stack(96));
+    a.fload(true, 0, stack(104));
     a.mxcsr(true, stack(0));
     a.load(false, RAX, stack(0));
     a.alu_imm(Alu::Or, false, Rm::R(RAX), 0x603f);
     a.alu_imm(Alu::Xor, false, Rm::R(RAX), 0x3f);
     a.store(4, stack(4), RAX);
     a.mxcsr(false, stack(4));
-    a.fma([false; 3], true, FTEMP, 0, Rm::M(stack(48)));
+    a.fma([false; 3], true, FTEMP, 0, Rm::M(stack(112)));
     a.mxcsr(true, stack(4));
     a.mxcsr(false, stack(0));
     a.load(false, RAX, stack(4));
@@ -569,9 +667,14 @@ pub(crate) fn stubs(s: &Setup, bias: i64, memory: &mut Memory) -> (Entry, Stubs)
     a.mov_to_vector(true, FTEMP, TEMP);
     a.convert(false, FTEMP, FTEMP);
     a.mov_from_vector(false, TEMP, FTEMP);
-    a.fload(true, 0, stack(8));
-    a.alu_imm(Alu::Add, true, Rm::R(RSP), 16);
-    a.pop(RAX);
+
+    a.land(done);
+    for i in (0..4u8).rev() {
+        a.v_load(i, Rm::M(stack(24 + i32::from(i) * 16)));
+    }
+    a.load(true, RCX, stack(16));
+    a.load(true, RAX, stack(8));
+    a.alu_imm(Alu::Add, true, Rm::R(RSP), 88);
     a.ret();
 
     a.code.resize(a.code.len().next_multiple_of(32), 0xcc);

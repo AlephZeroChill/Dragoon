@@ -23,14 +23,18 @@ const PAGE: u8 = 12;
 const ROOM: usize = 512 << 10;
 /// How often the context may turn out to be wrong at an instruction before that is left to the emulator for good.
 const CHANGES: u32 = 4;
+/// How often a merged check at an instruction may fail before that access is left unmerged when recompiling.
+const CHECK_FAILS: u32 = 2;
 
-/// Pcs that may only be the first of a region.
+/// Pcs that may only be the first of a region, and pcs whose accesses are left unmerged.
 #[derive(Default)]
 pub(crate) struct Alone {
     pub hooks: Map<u64, Hook>,
     /// Instructions for which the context changes again and again.
     pub restless: Set<u64>,
-    /// Changes with either.
+    /// Instructions whose merged memory check failed repeatedly and should keep their own checks.
+    pub unmerged: Set<u64>,
+    /// Changes with any of the above.
     pub version: u64,
 }
 
@@ -140,6 +144,8 @@ pub(crate) struct Shared {
     full: Vec<Memory>,
     /// How often the context was wrong at an instruction.
     changes: Map<u64, u32>,
+    /// How often a merged memory check failed at an instruction.
+    check_fails: Map<u64, u32>,
 }
 
 impl Shared {
@@ -154,6 +160,7 @@ impl Shared {
             code: BTreeMap::new(),
             full: vec![],
             changes: Map::default(),
+            check_fails: Map::default(),
         }
     }
 
@@ -293,7 +300,9 @@ impl Inner {
                     For::Emulator | For::Region => 0,
                 };
                 let size = (self.config.shape.size >> (2 * quarters).min(16)).max(1);
-                let shape = if kind == Kind::Original { one } else { Shape { size, ..self.config.shape } };
+                let join_entries = self.config.shape.join_entries && self.config.layout.counts;
+                let shape =
+                    if kind == Kind::Original { one } else { Shape { size, join_entries, ..self.config.shape } };
                 let mut f = self.decoder.lift(&self.setup.guest, &fetch, &around, context.as_ref(), pc, shape);
                 if !self.config.layout.counts {
                     dragoon_ir::polls::uncount(&mut f, self.config.layout.limit().is_some());
@@ -302,7 +311,7 @@ impl Inner {
                 if kind == Kind::Usual {
                     let merges = |s: &Space| s.piece().is_some() || s.open() && (!s.flat() || s.dirty.is_some());
                     if self.setup.guest.spaces.iter().any(merges) {
-                        dragoon_ir::checks::merge(&self.setup.guest, &mut f, &|_| false);
+                        dragoon_ir::checks::merge(&self.setup.guest, &mut f, &|at| alone.unmerged.contains(&at));
                     }
                     if let Some(least) = self.config.polls.filter(|_| self.config.layout.counts) {
                         dragoon_ir::polls::merge(&mut f, least);
@@ -603,6 +612,26 @@ impl Inner {
         true
     }
 
+    /// Records a merged memory check failure at `pc`. Once it happens [`CHECK_FAILS`] times, marks `pc` unmerged and drops
+    /// regions containing it so future executions run compiled code without leaving on that check.
+    pub(crate) fn check_failed(&self, pc: u64) {
+        let shared = &mut *self.shared.lock().unwrap();
+        let fails = shared.check_fails.entry(pc).or_default();
+        if *fails >= CHECK_FAILS {
+            return;
+        }
+        *fails += 1;
+        if *fails == CHECK_FAILS {
+            {
+                let mut alone = self.alone.write().unwrap();
+                alone.version += 1;
+                alone.unmerged.insert(pc);
+            }
+            let gone = shared.from(pc, pc);
+            self.remove(shared, gone);
+        }
+    }
+
     /// Drops all regions and their memory, if they are still those of this age.
     pub(crate) fn flush(&self, age: Option<u64>) {
         let shared = &mut *self.shared.lock().unwrap();
@@ -623,7 +652,8 @@ impl Inner {
         }
         shared.regions.iter().for_each(|((pc, _), _)| self.table.set(*pc, 0));
         let changes = std::mem::take(&mut shared.changes);
-        *shared = Shared { age: shared.age + 1, changes, ..Shared::new(self.config.memory) };
+        let check_fails = std::mem::take(&mut shared.check_fails);
+        *shared = Shared { age: shared.age + 1, changes, check_fails, ..Shared::new(self.config.memory) };
         self.compilers.lock().unwrap().clear();
         self.stats.lock().unwrap().flushes += 1;
         self.closed.store(OPEN, SeqCst);

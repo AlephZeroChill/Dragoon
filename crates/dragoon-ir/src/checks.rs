@@ -33,13 +33,16 @@ const TRIES: usize = 8;
 /// Stands for the address 0, the base of all constant addresses. Their offsets are from the start of plain memory.
 const FIXED: Value = Value(u32::MAX);
 
-/// Merges what can be merged. Gives false if that was nothing. Accesses in a guarded space keep a check of their own if `own`
-/// says so for their pc. The emulator asks for that once one of them has faulted, because faults are slow.
+/// Merges what can be merged. Gives false if that was nothing. Non-constant accesses keep a check of their own if `own` says
+/// so for their pc, along with later accesses in the same region sharing that base root. The emulator asks for that once an
+/// access has faulted or a merged check has failed repeatedly, so slow paths and devices stay in compiled code.
 pub fn merge(g: &Guest, f: &mut Function, own: &dyn Fn(u64) -> bool) -> bool {
     let cfg = Cfg::new(f).expect("the region is broken");
     let same = same_values(g, f, &cfg);
     let signed = if g.spaces.iter().any(|s| s.guarded) { signed(g, f, &cfg) } else { vec![] };
-    let mut pass = Pass { g, own, cfg, signed, origins: vec![], groups: vec![], last: vec![], accesses: vec![] };
+    let unmerged = vec![false; f.insts.len()];
+    let mut pass =
+        Pass { g, own, cfg, signed, origins: vec![], unmerged, groups: vec![], last: vec![], accesses: vec![] };
     pass.group(f, &same);
     pass.place(f)
 }
@@ -180,6 +183,8 @@ struct Pass<'g> {
     /// Which values are sign-extended 32-bit numbers, if there is a guarded space.
     signed: Vec<bool>,
     origins: Vec<Origin>,
+    /// Base roots whose accesses have an `own` pc and must not be merged into hoisted checks.
+    unmerged: Vec<bool>,
     groups: Vec<Group>,
     /// The latest group of each root. The last entry is for [`FIXED`].
     last: Vec<Option<usize>>,
@@ -274,10 +279,16 @@ impl Pass<'_> {
             None
         };
         let faulted = matches!(f.snaps[exit.0 as usize].pc, Pc::Const(pc) if (self.own)(pc));
-        if offset.abs() >= FAR || s.guarded && fixed.is_none() && faulted {
+        let mut o = self.origins[base.0 as usize];
+        if offset.abs() >= FAR {
             return;
         }
-        let mut o = self.origins[base.0 as usize];
+        if fixed.is_none() && (faulted || (o.root != FIXED && self.unmerged[o.root.0 as usize])) {
+            if faulted && o.root != FIXED {
+                self.unmerged[o.root.0 as usize] = true;
+            }
+            return;
+        }
         let signed = |x: u64| i32::try_from(x as i64).is_ok();
         if let Some(start) = fixed {
             o = Origin { offset: start - offset, ..Origin::new(FIXED) };

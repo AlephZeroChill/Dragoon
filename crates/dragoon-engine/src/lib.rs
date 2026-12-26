@@ -566,7 +566,10 @@ impl Inner {
                     unsafe { AtomicU8::from_ptr(state.offset(self.stop as isize)) }.store(0, Relaxed);
                     return Event::Stopped;
                 }
-                Why::Check => kind = Kind::Careful,
+                Why::Check => {
+                    self.check_failed(at(layout.pc));
+                    kind = Kind::Careful;
+                }
                 Why::Guard => {
                     let now = at(layout.pc);
                     let outdated = self.outdated(now, &unsafe { self.decoder.context(state) });

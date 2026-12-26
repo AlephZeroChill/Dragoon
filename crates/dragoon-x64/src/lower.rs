@@ -249,6 +249,8 @@ pub(crate) struct Plan {
     pub halves: bool,
     /// The access can use the guest address itself: the space's pointer makes up for `value`.
     pub direct: bool,
+    /// Displacement for a direct access (`to.offset` unless a 32-bit space uses a partial bias).
+    pub direct_disp: i32,
     /// Guest addresses are host addresses.
     pub flat: bool,
     /// The address may be wrong, but touching it faults then. All 64 bits of it matter.
@@ -268,9 +270,36 @@ pub(crate) struct Plan {
 pub(crate) fn bias(s: &Setup) -> Option<i64> {
     let space = s.guest.spaces.first()?;
     let v = space.check_value;
-    let free = !space.check_mask;
-    (space.addr == Type::I64 && free & !space.offset_mask == 0 && v & space.offset_mask == 0 && simm(v).is_some())
-        .then(|| -(v as i64))
+    if space.addr == Type::I64 {
+        let free = !space.check_mask;
+        return (free & !space.offset_mask == 0 && v & space.offset_mask == 0 && simm(v).is_some())
+            .then(|| -(v as i64));
+    }
+    if space.open() || v == 0 {
+        return None;
+    }
+    let piece = space.piece()?;
+    let free = !space.check_mask & u64::from(u32::MAX);
+    if free & !space.offset_mask != 0 || v & space.offset_mask != 0 {
+        return None;
+    }
+    let max_mem_off = [space.protect, space.dirty]
+        .into_iter()
+        .flatten()
+        .filter(|t| t.base == Base::Memory)
+        .map(|t| i64::from(t.offset) + ((piece >> t.shift) as i64) + 16)
+        .chain([piece as i64])
+        .max()
+        .unwrap_or(0);
+    let max_unbias = i64::from(i32::MAX) - max_mem_off;
+    if max_unbias <= 0 {
+        return None;
+    }
+    let unbias = if (v as i64) <= max_unbias { v as i64 } else { max_unbias & !0xffff };
+    if unbias <= 0 || i32::try_from(v as i64 - unbias).is_err() {
+        return None;
+    }
+    Some(-unbias)
 }
 
 /// `x` as a 32-bit immediate that is sign-extended to 64 bits.
@@ -319,7 +348,25 @@ pub(crate) fn plan(s: &Setup, to: &Target, store: Option<bool>, float: bool) -> 
     let halves = acc.bytes == 8 && space.storage == Storage::HostWords;
     // Unless only the lower half of the register counts, but `lower` sees to that.
     let flat = space.flat();
-    let direct = flat || index == 0 && flip == 0 && (bias(s).is_some() || space.in_margin(to.offset));
+    let biased = (index == 0).then(|| bias(s)).flatten().and_then(|b| {
+        let delta = space.check_value as i64 + b;
+        if space.addr == Type::I32 {
+            // 64-bit `base + offset` must match 32-bit wrapping addition whenever the result is in `[v, v + piece)`.
+            let piece = space.piece()? as i64;
+            let off = i64::from(to.offset);
+            let v = space.check_value as i64;
+            if off >= 0 {
+                if off > v {
+                    return None;
+                }
+            } else if -off > (1i64 << 32) - (v + piece) {
+                return None;
+            }
+        }
+        i32::try_from(i64::from(to.offset) - delta).ok()
+    });
+    let direct = flat || index == 0 && flip == 0 && (biased.is_some() || space.in_margin(to.offset));
+    let direct_disp = biased.unwrap_or(to.offset);
     let faults = space.guarded && matches!(to.known, Known::Address | Known::Marked) && to.fixed.is_none();
     // The first one holds large constants and table indexes, the second one a value on its way to memory.
     let fits = |x: u64| !wide || simm(x).is_some();
@@ -339,7 +386,24 @@ pub(crate) fn plan(s: &Setup, to: &Target, store: Option<bool>, float: bool) -> 
     }
     let plus = (value & space.offset_mask) as i32;
     let exit = mask != 0 || faults || to.fixed.is_some_and(|f| f.at.is_none()) || tables[0].is_some();
-    Plan { wide, mask, value, cut, plus, flip, swap, halves, direct, flat, faults, temps, tables, last, exit }
+    Plan {
+        wide,
+        mask,
+        value,
+        cut,
+        plus,
+        flip,
+        swap,
+        halves,
+        direct,
+        direct_disp,
+        flat,
+        faults,
+        temps,
+        tables,
+        last,
+        exit,
+    }
 }
 
 /// Whether a check needs the space's pointer in a register, and a temporary: for a large constant, or if its ends have
@@ -512,6 +576,8 @@ struct Uses {
     cond: u32,
     /// By an exit.
     exit: u32,
+    /// By a hot exit (`Sync`, `Call`, `Leave`) that emits inline register writes.
+    hot_exit: u32,
 }
 
 /// Working memory.
@@ -708,7 +774,7 @@ impl Lower<'_> {
         let data = &f.blocks[b];
         match &data.term {
             Term::Branch(c, ..) => self.count_cond(*c),
-            Term::Leave(_, s) => self.count_exit(*s),
+            Term::Leave(_, s) => self.count_exit(*s, true),
             Term::Jump(_) | Term::Enter(_) => {}
         }
         for e in data.term.edges() {
@@ -724,7 +790,8 @@ impl Lower<'_> {
                 continue;
             }
             if let Some(s) = op.exit().filter(|_| self.leaves(op)) {
-                self.count_exit(s);
+                let hot = matches!(op, Op::Sync { .. } | Op::Call { .. });
+                self.count_exit(s, hot);
             }
             match *op {
                 Op::Bin(op, x, y) if self.ty(x) == Type::V128 => {
@@ -746,10 +813,21 @@ impl Lower<'_> {
                 Op::Cast(Cast::Trunc, x) if self.ty(x) == Type::V128 => self.count_float(x),
                 Op::Cast(Cast::ZExt, x) if f.inst(v).ty == Some(Type::V128) => {
                     let u = self.uses[v.0 as usize];
-                    if u.all == u.exit {
+                    if u.all > 0 && u.all == u.exit {
                         self.c.extended[v.0 as usize] = true;
-                        self.count_exit_value(x);
-                    } else {
+                        self.uses[x.0 as usize].all += 1;
+                    } else if u.all > 0 {
+                        self.count_float(x);
+                    }
+                }
+                Op::Cast(Cast::FToF | Cast::FWiden, x)
+                    if f.inst(v).ty == Some(Type::I64) && self.ty(x) == Type::I32 =>
+                {
+                    let u = self.uses[v.0 as usize];
+                    if u.all > 0 && u.all == u.exit && u.hot_exit <= 2 && self.constant(x).is_none() {
+                        self.c.extended[v.0 as usize] = true;
+                        self.uses[x.0 as usize].all += 1;
+                    } else if u.all > 0 {
                         self.count_float(x);
                     }
                 }
@@ -833,9 +911,14 @@ impl Lower<'_> {
         u.cond += 1;
     }
 
-    fn count_exit(&mut self, s: Snap) {
+    fn count_exit(&mut self, s: Snap, hot: bool) {
         let (snap, map) = self.f.snap(s);
-        map.iter().for_each(|&(_, v)| self.count_exit_value(v));
+        for &(_, v) in map {
+            self.count_exit_value(v);
+            if hot {
+                self.uses[v.0 as usize].hot_exit += 1;
+            }
+        }
         for pc in [Some(snap.pc), snap.next].into_iter().flatten() {
             if let Pc::Value(v) = pc {
                 self.count_int(v);
@@ -1523,7 +1606,8 @@ impl Lower<'_> {
         }
         let to = self.to(acc, base, (offset, known), cas);
         if to.fixed.is_none() {
-            let whole = self.s.guest.spaces[acc.space.0 as usize].margin;
+            let space = &self.s.guest.spaces[acc.space.0 as usize];
+            let whole = space.margin || acc.space.0 == 0 && space.addr == Type::I32 && bias(self.s).is_some();
             ops.push(used(if whole { self.whole(base) } else { self.int(base) }));
         }
         to

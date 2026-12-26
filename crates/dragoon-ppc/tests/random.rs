@@ -36,7 +36,14 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
         .into_iter()
         .enumerate()
         {
-            let shape = Shape { size, follow: i != 4, live, inline, entries: (seed + i as u64).is_multiple_of(2) };
+            let shape = Shape {
+                size,
+                follow: i != 4,
+                live,
+                inline,
+                entries: (seed + i as u64).is_multiple_of(2),
+                join_entries: (seed / 2 + i as u64).is_multiple_of(2),
+            };
             left.copy(&mut first);
             right.copy(&mut first);
             want.copy(&start);
@@ -108,4 +115,82 @@ fn icbi_stops() {
         f.blocks[0].term,
         dragoon_ir::ir::Term::Leave(dragoon_ir::ir::Leave::Stop(dragoon_ppc::INTERPRET), _)
     ));
+}
+
+#[test]
+fn cross_block_single_flow_boundaries() {
+    let mode = Mode {
+        shape: Shape { join_entries: false, ..Shape::BEST },
+        merge: true,
+        guard: false,
+        polls: None,
+        link: Linking::Patch,
+        how: How::X64(dragoon_x64::Tuning { thorough_registers: false }),
+    };
+    let (mut left, mut right) = (Window::new(PLAN), Window::new(PLAN));
+    let (mut want, mut got) = (left.core(), right.core());
+    // Double value with odd f32 LSB and bit 27 set (`1 + 2^-23 + 2^-25`): `factor()` rounds it up to `1 + 2^-23 + 2^-24`,
+    // which rounds to `1 + 2^-22`, whereas skipping `factor()` rounds down to `1 + 2^-23`.
+    let dbl: u64 = 0x3ff0_0000_2800_0000;
+    let one: u64 = 1.0f64.to_bits();
+    let put = |w: &mut espresso::State, at: u32, words: &[u32]| {
+        for (i, &word) in words.iter().enumerate() {
+            w.store(at + i as u32 * 4, 4, word.into());
+        }
+    };
+    // 1. Diamond join: r3 == 0 loads double into f1 (`lfd`), r3 != 0 computes single (`fadds`), then join does `fmuls f4, f2, f1`.
+    let diamond = [
+        0x2c03_0000, // cmpwi r3, 0
+        0x4182_000c, // beq +12 (lfd)
+        0xec22_182a, // fadds f1, f2, f3
+        0x4800_0008, // b +8 (join)
+        0xc824_0000, // lfd f1, 0(r4)
+        0xec82_0072, // fmuls f4, f2, f1
+        0x4e80_0020, // blr
+    ];
+    // 2. Multi-entry region: `sc` at START+0x40 makes START+0x44 a region entry whose backedge writes single f1.
+    let loop_entry = [
+        0x4400_0002, // sc (Unknown -> makes +4 an entry)
+        0xec82_0072, // fmuls f4, f2, f1   <-- region entry & loop header
+        0xec22_182a, // fadds f1, f2, f3
+        0x4200_fff8, // bdnz -8
+        0x4e80_0020, // blr
+    ];
+    for s in [&mut want, &mut got] {
+        put(s, START, &diamond);
+        put(s, START + 0x40, &loop_entry);
+        s.store(0x4000, 8, dbl);
+    }
+    let mut jit = Jit::new(mode, PLAN, START..START + 0x80);
+    let want_f4 = f64::from(f32::from_bits(0x3f80_0002)).to_bits();
+    // Run diamond with r3 = 0 (lfd double path).
+    for s in [&mut want, &mut got] {
+        (s.pc, s.lr, s.gpr[3], s.gpr[4], s.deadline) = (START.into(), HALT as u32, 0, 0x4000, 1000);
+        (s.fpr[2], s.fpr[3]) = ([one; 2], [one; 2]);
+    }
+    want.interpret();
+    jit.run(&mut got);
+    assert_eq!(jit.totals.stepped, 0);
+    assert_eq!(got.fpr[4][0], want_f4);
+    got.compare(&want, &"diamond double path");
+
+    // Compile multi-entry region at START+0x40, then enter directly at START+0x44 with double f1.
+    for s in [&mut want, &mut got] {
+        (s.pc, s.lr, s.ctr, s.deadline) = ((START + 0x40).into(), HALT as u32, 2, 1000);
+        (s.fpr[1], s.fpr[2], s.fpr[3]) = ([dbl; 2], [one; 2], [one; 2]);
+    }
+    want.interpret();
+    jit.run(&mut got);
+    got.compare(&want, &"multi-entry region entry 0");
+
+    let stepped = jit.totals.stepped;
+    for s in [&mut want, &mut got] {
+        (s.pc, s.lr, s.ctr, s.deadline) = ((START + 0x44).into(), HALT as u32, 1, 1000);
+        (s.fpr[1], s.fpr[2], s.fpr[3]) = ([dbl; 2], [one; 2], [one; 2]);
+    }
+    want.interpret();
+    jit.run(&mut got);
+    assert_eq!(jit.totals.stepped, stepped);
+    assert_eq!(got.fpr[4][0], want_f4);
+    got.compare(&want, &"multi-entry region entry 1 with double");
 }

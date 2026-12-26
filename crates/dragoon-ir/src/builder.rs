@@ -551,25 +551,44 @@ impl<'g> Builder<'g> {
     }
 
     /// Registers that may be dirty when each block starts: those dirty at the end of any predecessor.
-    fn dirty_at_entry(&self) -> Vec<Vec<bool>> {
-        let mut dirty = vec![vec![false; self.guest.regs.len()]; self.blocks.len()];
+    fn dirty_at_entry(&self) -> (Vec<u64>, usize) {
+        let words = self.guest.regs.len().div_ceil(64);
+        let mut local = vec![0u64; self.blocks.len() * words];
+        for (b, s) in self.blocks.iter().enumerate() {
+            let row = &mut local[b * words..(b + 1) * words];
+            for (r, &d) in s.dirty.iter().enumerate() {
+                if d {
+                    row[r / 64] |= 1u64 << (r % 64);
+                }
+            }
+        }
+        let mut dirty = vec![0u64; self.blocks.len() * words];
+        let mut in_work = vec![true; self.blocks.len()];
         let mut work: Vec<usize> = (0..self.blocks.len()).rev().collect();
         while let Some(b) = work.pop() {
+            in_work[b] = false;
             let s = &self.blocks[b];
-            let out: Vec<bool> = (0..s.dirty.len()).map(|r| s.dirty[r] || (!s.synced && dirty[b][r])).collect();
+            let base = b * words;
             for e in s.term.as_ref().unwrap().edges() {
                 let to = e.to.0 as usize;
+                let dst = to * words;
                 let mut grew = false;
-                for (d, &o) in dirty[to].iter_mut().zip(&out) {
-                    grew |= o && !*d;
-                    *d |= o;
+                for w in 0..words {
+                    let out = local[base + w] | if s.synced { 0 } else { dirty[base + w] };
+                    let prev = dirty[dst + w];
+                    let next = prev | out;
+                    if next != prev {
+                        dirty[dst + w] = next;
+                        grew = true;
+                    }
                 }
-                if grew {
+                if grew && !in_work[to] {
+                    in_work[to] = true;
                     work.push(to);
                 }
             }
         }
-        dirty
+        (dirty, words)
     }
 
     /// Resolves joins and completes the exit table.
@@ -579,17 +598,22 @@ impl<'g> Builder<'g> {
         }
 
         // An exit must also list registers left dirty by earlier blocks.
-        let dirty = self.dirty_at_entry();
+        let (dirty, words) = self.dirty_at_entry();
         for m in 0..self.maps.len() {
             let (b, synced) = self.maps[m];
             if synced {
                 continue;
             }
-            for r in (0..dirty[b].len()).filter(|&r| dirty[b][r]) {
-                let r = Reg(r as u16);
-                if let Err(i) = self.f.maps[m].binary_search_by_key(&r, |x| x.0) {
-                    let v = self.at_entry(b, r);
-                    self.f.maps[m].insert(i, (r, v));
+            for w in 0..words {
+                let mut bits = dirty[b * words + w];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let r = Reg((w * 64 + tz) as u16);
+                    if let Err(i) = self.f.maps[m].binary_search_by_key(&r, |x| x.0) {
+                        let v = self.at_entry(b, r);
+                        self.f.maps[m].insert(i, (r, v));
+                    }
                 }
             }
         }

@@ -81,7 +81,8 @@ s1: pc=0x80001008, cycles+1, r4=v7, others=clean
 
 - **An entry's block reads its registers from the guest state,** so other blocks must `sync` before they go there.
 - **`shape.rs` chooses the entries:** the code after a call or after an instruction that the emulator runs, loops, and
-  blocks where paths join. A real game showed that they are [necessary](registers.md#several-entries).
+  blocks where paths join (when `join_entries` is enabled; uncounted engines disable internal join entries so merged checks
+  dominate across branches). A real game showed that they are [necessary](registers.md#several-entries).
 - **If a function is too large, a region has the part right behind its entry,** with both sides of the branches there. That
   keeps regions of one function from having the same code ([why](registers.md#how-large-should-regions-be)).
 - **`Function::code` lists the region's guest instructions,** without delay slots, so an emulator knows which code is compiled already.
@@ -283,6 +284,8 @@ accesses themselves stay where they are. Offsets of 1 GiB and more never share a
 A check goes before the first access of its group and covers those it dominates. **If it fails, nothing has happened
 yet,** and the region leaves with an exact state. The emulator then goes on at the same pc in a region that has not been
 through this pass, or interprets. There every access takes its normal path, so device accesses and faults stay exact.
+If a check at some pc fails repeatedly, the emulator may ask `checks::merge` (via `own`) to leave accesses at that pc and
+others sharing its base unmerged when recompiling, so repeated device or slow-path accesses stay in compiled code.
 
 This needs three promises from the emulator, because a check speaks for later accesses:
 

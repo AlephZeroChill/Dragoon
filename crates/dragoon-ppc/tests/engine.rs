@@ -185,7 +185,7 @@ fn programs(seeds: std::ops::Range<u64>) {
         let some = 1 + rng.below32(12) as usize;
         for (size, live, polls) in [(some, Live::Loops, Some(1.0)), (1024, Live::Loops, None)] {
             let entries = rng.below32(2) == 0;
-            let shape = Shape { size, follow: true, live, inline: 20, entries };
+            let shape = Shape { size, follow: true, live, inline: 20, entries, join_entries: rng.below32(2) == 0 };
             left.copy(&mut first);
             right.copy(&mut first);
             want.copy(&start);

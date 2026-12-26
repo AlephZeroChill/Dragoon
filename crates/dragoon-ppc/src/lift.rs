@@ -79,6 +79,7 @@ pub fn lift(
         b.assume(Type::I32, FLOATS, 1);
     }
     let blocks = out.blocks(&mut b);
+    let flow = single_flow(&out, &insn, &known);
     let (known, at) = (Known::default(), out.starts()[0]);
     let mut l = Lift {
         b,
@@ -90,12 +91,15 @@ pub fn lift(
         out: &out,
         has_pending,
     };
-    for &start in out.starts() {
+    for (bi, &start) in out.starts().iter().enumerate() {
         if let Some(&block) = l.blocks.get(&start) {
             l.b.switch(block);
         }
         l.at = start;
-        l.known = l.later.remove(&start).unwrap_or_default();
+        let (any_single, exact_single) = flow[bi];
+        l.known = l.later.remove(&start).unwrap_or_else(|| Known { any_single, exact_single, ..Known::default() });
+        l.known.any_single |= any_single;
+        l.known.exact_single |= exact_single;
         loop {
             l.b.at(l.at.pc);
             match insn(l.at.pc as u32).filter(|_| out.contains(l.at)) {
@@ -152,21 +156,42 @@ struct Known {
     compared: [Compared; 8],
     /// Halves of floating-point registers whose value is a single-precision number that this block has at hand.
     singles: [Option<Single>; 64],
+    /// Halves of floating-point registers whose value in the guest state is a widened single-precision number.
+    any_single: u64,
+    /// Subset of `any_single` whose value came from arithmetic (never a signaling NaN).
+    exact_single: u64,
     /// Quantization registers that have the expected formats for loads and for stores.
     formats: [[bool; 2]; 8],
 }
 
 impl Default for Known {
     fn default() -> Self {
-        Self { compared: [Compared::No; 8], singles: [None; 64], formats: Default::default() }
+        Self {
+            compared: [Compared::No; 8],
+            singles: [None; 64],
+            any_single: 0,
+            exact_single: 0,
+            formats: Default::default(),
+        }
     }
 }
 
-/// A single-precision number. A loaded one may be a signaling NaN.
+/// Where a cached single-precision number came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Result of single-precision arithmetic: exact bits, never a signaling NaN.
+    Exact,
+    /// Loaded from memory: exact bits, may be a signaling NaN.
+    Loaded,
+    /// Narrowed back from a widened loaded number: signaling NaNs have been quieted.
+    Quiet,
+}
+
+/// A single-precision number.
 #[derive(Clone, Copy)]
 struct Single {
     v: Value,
-    loaded: bool,
+    kind: Kind,
 }
 
 /// A number for half of a floating-point register, and the same in single precision if it is at hand.
@@ -174,6 +199,8 @@ struct Single {
 struct Number {
     wide: Value,
     single: Option<Single>,
+    any_single: bool,
+    exact_single: bool,
 }
 
 /// How a quantization register says to load or store.
@@ -651,7 +678,7 @@ impl Lift<'_> {
                 let second = if one {
                     let [wide, v] =
                         [(Type::I64, 0x3ff0 << 48), (Type::I32, 0x3f80_0000)].map(|(t, x)| self.b.iconst(t, x));
-                    Number { wide, single: Some(Single { v, loaded: false }) }
+                    Number { wide, single: Some(Single { v, kind: Kind::Exact }), any_single: true, exact_single: true }
                 } else {
                     self.load_number(format, base, offset + bytes)
                 };
@@ -686,7 +713,7 @@ impl Lift<'_> {
                 } else {
                     let v = self.b.load(Access { bytes: 8, ..WORD }, Type::I64, base, offset);
                     self.update(a, base, offset, update);
-                    self.set_number(d, Number { wide: v, single: None });
+                    self.set_number(d, Number { wide: v, single: None, any_single: false, exact_single: false });
                 }
             }
             Insn::StoreFloat { s, a, y, width, update } => {
@@ -861,12 +888,28 @@ impl Lift<'_> {
     // Floating point.
 
     fn number(&mut self, i: Half) -> Number {
-        Number { wide: self.b.read(Reg(PS0 + u16::from(i))), single: self.known.singles[i as usize] }
+        Number {
+            wide: self.b.read(Reg(PS0 + u16::from(i))),
+            single: self.known.singles[i as usize],
+            any_single: self.known.any_single >> i & 1 != 0,
+            exact_single: self.known.exact_single >> i & 1 != 0,
+        }
     }
 
     fn set_number(&mut self, i: Half, x: Number) {
         self.b.write(Reg(PS0 + u16::from(i)), x.wide);
         self.known.singles[i as usize] = x.single;
+        let bit = 1u64 << i;
+        if x.any_single {
+            self.known.any_single |= bit;
+        } else {
+            self.known.any_single &= !bit;
+        }
+        if x.exact_single {
+            self.known.exact_single |= bit;
+        } else {
+            self.known.exact_single &= !bit;
+        }
     }
 
     /// Sets both halves of a register.
@@ -879,13 +922,36 @@ impl Lift<'_> {
     fn single(&mut self, v: Value, loaded: bool) -> Number {
         // Results of arithmetic are never signaling NaNs, and converting them is simpler.
         let wide = self.b.cast(if loaded { Cast::FWiden } else { Cast::FToF }, Type::I64, v);
-        Number { wide, single: Some(Single { v, loaded }) }
+        let kind = if loaded { Kind::Loaded } else { Kind::Exact };
+        Number { wide, single: Some(Single { v, kind }), any_single: true, exact_single: !loaded }
+    }
+
+    /// A single-precision value suitable for arithmetic (where signaling NaNs are quieted anyway).
+    fn as_single(&mut self, i: Half, x: Number) -> Option<Value> {
+        if let Some(s) = x.single {
+            return Some(s.v);
+        }
+        if !x.any_single {
+            return None;
+        }
+        let v = self.b.cast(Cast::FToF, Type::I32, x.wide);
+        let kind = if x.exact_single { Kind::Exact } else { Kind::Quiet };
+        self.known.singles[i as usize] = Some(Single { v, kind });
+        Some(v)
     }
 
     /// The bits of a number that a single-precision store writes.
     fn cut(&mut self, i: Half) -> Value {
         let x = self.number(i);
-        x.single.map_or_else(|| self.b.cast(Cast::FCut, Type::I32, x.wide), |x| x.v)
+        if let Some(s) = x.single.filter(|s| s.kind != Kind::Quiet) {
+            return s.v;
+        }
+        if x.exact_single {
+            let v = self.b.cast(Cast::FToF, Type::I32, x.wide);
+            self.known.singles[i as usize] = Some(Single { v, kind: Kind::Exact });
+            return v;
+        }
+        self.b.cast(Cast::FCut, Type::I32, x.wide)
     }
 
     /// How a quantization register says to load or store. The region leaves here if it no longer says what it did when the
@@ -946,7 +1012,7 @@ impl Lift<'_> {
 
     /// The second factor of a single-precision multiplication. The hardware only takes 25 bits of it, rounded.
     fn factor(&mut self, x: Number) -> Value {
-        if x.single.is_some() {
+        if x.single.is_some() || x.any_single {
             return x.wide;
         }
         let high = self.b.bin_imm(Bin::And, x.wide, !0x7ff_ffff);
@@ -961,23 +1027,28 @@ impl Lift<'_> {
         let [a, b, c] = from.map(|i| self.number(i));
         let wide = match op {
             FloatOp::Bin(op) => {
-                let y = if op == Bin::FMul { c } else { b };
+                let (yi, y) = if op == Bin::FMul { (from[2], c) } else { (from[1], b) };
                 // With single-precision operands, rounding twice gives the same as rounding once.
-                if let (true, Some(x), Some(y)) = (single, a.single, y.single) {
-                    let v = self.b.bin(op, x.v, y.v);
+                if single && a.any_single && y.any_single {
+                    let x = self.as_single(from[0], a).unwrap();
+                    let y = self.as_single(yi, y).unwrap();
+                    let v = self.b.bin(op, x, y);
                     return self.single(v, false);
                 }
                 let y = if single && op == Bin::FMul { self.factor(y) } else { y.wide };
                 self.b.bin(op, a.wide, y)
             }
             FloatOp::Fused { sub, negate } => {
-                let v = match [a, c, b].map(|x| x.single) {
-                    [Some(x), Some(y), Some(z)] if single => self.b.fma(sub, x.v, y.v, z.v),
-                    _ if single => {
-                        let y = self.factor(c);
-                        self.b.fma_single(sub, a.wide, y, b.wide)
-                    }
-                    _ => self.b.fma(sub, a.wide, c.wide, b.wide),
+                let v = if single && a.any_single && c.any_single && b.any_single {
+                    let x = self.as_single(from[0], a).unwrap();
+                    let y = self.as_single(from[2], c).unwrap();
+                    let z = self.as_single(from[1], b).unwrap();
+                    self.b.fma(sub, x, y, z)
+                } else if single {
+                    let y = self.factor(c);
+                    self.b.fma_single(sub, a.wide, y, b.wide)
+                } else {
+                    self.b.fma(sub, a.wide, c.wide, b.wide)
                 };
                 let v = if negate {
                     // But a NaN keeps its sign.
@@ -987,12 +1058,18 @@ impl Lift<'_> {
                 } else {
                     v
                 };
-                return if single { self.single(v, false) } else { Number { wide: v, single: None } };
+                return if single {
+                    self.single(v, false)
+                } else {
+                    Number { wide: v, single: None, any_single: false, exact_single: false }
+                };
             }
-            FloatOp::Round => match b.single {
-                Some(Single { loaded: false, .. }) => return b,
-                _ => b.wide,
-            },
+            FloatOp::Round => {
+                if b.exact_single {
+                    return b;
+                }
+                b.wide
+            }
             FloatOp::ToInt { nearest } => {
                 let x = b.single.map_or(b.wide, |x| x.v);
                 let whole = if nearest { self.b.un(Un::FNearest, x) } else { x };
@@ -1011,7 +1088,7 @@ impl Lift<'_> {
                     _ => self.b.bin_imm(Bin::Or, v, sign),
                 };
                 let single = b.single.map(|x| Single { v: change(x.v, 1 << 31), ..x });
-                return Number { wide: change(b.wide, 1 << 63), single };
+                return Number { wide: change(b.wide, 1 << 63), single, ..b };
             }
             FloatOp::Select => {
                 let (x, ty) = a.single.map_or((a.wide, Type::I64), |x| (x.v, Type::I32));
@@ -1019,9 +1096,18 @@ impl Lift<'_> {
                 let positive = self.b.cmp(Cmp::FLe, zero, x);
                 let single = b.single.zip(c.single).map(|(no, yes)| Single {
                     v: self.b.select(positive, yes.v, no.v),
-                    loaded: yes.loaded || no.loaded,
+                    kind: match (no.kind, yes.kind) {
+                        (Kind::Exact, Kind::Exact) => Kind::Exact,
+                        (Kind::Quiet, _) | (_, Kind::Quiet) => Kind::Quiet,
+                        _ => Kind::Loaded,
+                    },
                 });
-                return Number { wide: self.b.select(positive, c.wide, b.wide), single };
+                return Number {
+                    wide: self.b.select(positive, c.wide, b.wide),
+                    single,
+                    any_single: b.any_single && c.any_single,
+                    exact_single: b.exact_single && c.exact_single,
+                };
             }
             FloatOp::Reciprocal => self.b.compute(HelperId(0), &[b.wide]),
             FloatOp::Root => self.b.compute(HelperId(1), &[b.wide]),
@@ -1030,8 +1116,160 @@ impl Lift<'_> {
             let v = self.b.cast(Cast::FToF, Type::I32, wide);
             self.single(v, false)
         } else {
-            Number { wide, single: None }
+            Number { wide, single: None, any_single: false, exact_single: false }
         }
+    }
+}
+
+/// For each block of `out`, which floating-point halves are guaranteed to hold a widened single-precision number
+/// (`any_single`) and which of those came from arithmetic (`exact_single`, never a signaling NaN).
+fn single_flow(
+    out: &Outline,
+    insn: &dyn Fn(u32) -> Option<Insn>,
+    known: &dyn Fn(u8, bool) -> Option<Format>,
+) -> Vec<(u64, u64)> {
+    const MAX_ITERS: usize = 6;
+    let starts = out.starts();
+    let index: Map<Place, usize> = starts.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+    let mut blocks: Vec<(Vec<Insn>, Vec<usize>)> = Vec::with_capacity(starts.len());
+    for &start in starts {
+        let mut at = start;
+        let (mut ops, mut succs) = (vec![], vec![]);
+        loop {
+            match insn(at.pc as u32).filter(|_| out.contains(at)) {
+                None | Some(Insn::Unknown) => break,
+                Some(Insn::Branch { to, link, how, .. }) => {
+                    let after = Place { pc: (at.pc as u32).wrapping_add(4).into(), ..at };
+                    let mut add = |dest: Place| {
+                        if let Some(&j) = index.get(&dest) {
+                            succs.push(j);
+                        }
+                    };
+                    if how & ALWAYS != ALWAYS {
+                        add(after);
+                    }
+                    match to {
+                        To::Pc(dest) => {
+                            let dest = dest.into();
+                            let dest = if link { out.callee(at, dest) } else { Place { pc: dest, ..at } };
+                            add(dest);
+                        }
+                        To::Link if !link => {
+                            if let Some((back, _)) = out.back(at) {
+                                add(back);
+                            }
+                        }
+                        _ => {}
+                    }
+                    break;
+                }
+                Some(i) => {
+                    if matches!(
+                        i,
+                        Insn::LoadPair { .. } | Insn::LoadFloat { .. } | Insn::Float { .. } | Insn::Pair { .. }
+                    ) {
+                        ops.push(i);
+                    }
+                    let to = Place { pc: (at.pc as u32).wrapping_add(4).into(), ..at };
+                    if let Some(&j) = index.get(&to) {
+                        succs.push(j);
+                        break;
+                    }
+                    at = to;
+                }
+            }
+        }
+        blocks.push((ops, succs));
+    }
+
+    let entries = out.entries();
+    let mut state: Vec<Option<(u64, u64)>> =
+        starts.iter().map(|p| (p.copy == 0 && entries.contains(&p.pc)).then_some((0, 0))).collect();
+    for _ in 0..MAX_ITERS {
+        let mut changed = false;
+        for (bi, (ops, succs)) in blocks.iter().enumerate() {
+            let Some((mut any, mut exact)) = state[bi] else { continue };
+            for &op in ops {
+                step_single(op, known, &mut any, &mut exact);
+            }
+            for &s in succs {
+                let next = match state[s] {
+                    Some((a, e)) => (a & any, e & exact),
+                    None => (any, exact),
+                };
+                if state[s] != Some(next) {
+                    state[s] = Some(next);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return state.into_iter().map(|s| s.unwrap_or((0, 0))).collect();
+        }
+    }
+    vec![(0, 0); starts.len()]
+}
+
+fn float_single(op: FloatOp, from: [Half; 3], single: bool, any: u64, exact: u64) -> (bool, bool) {
+    match op {
+        FloatOp::Move | FloatOp::Neg | FloatOp::Abs | FloatOp::NegAbs => {
+            (any >> from[1] & 1 != 0, exact >> from[1] & 1 != 0)
+        }
+        FloatOp::Select => ((any >> from[1] & any >> from[2]) & 1 != 0, (exact >> from[1] & exact >> from[2]) & 1 != 0),
+        FloatOp::Round if !single => {
+            let e = exact >> from[1] & 1 != 0;
+            (e, e)
+        }
+        _ => (single, single),
+    }
+}
+
+fn set_bit(mask: &mut u64, i: Half, on: bool) {
+    let bit = 1u64 << i;
+    if on {
+        *mask |= bit;
+    } else {
+        *mask &= !bit;
+    }
+}
+
+fn step_single(op: Insn, known: &dyn Fn(u8, bool) -> Option<Format>, any: &mut u64, exact: &mut u64) {
+    match op {
+        Insn::LoadPair { d, gqr, one, .. } => {
+            let is_exact = known(gqr, false).is_some_and(|f| f.kind != 0);
+            set_bit(any, d, true);
+            set_bit(exact, d, is_exact);
+            set_bit(any, d + 32, true);
+            set_bit(exact, d + 32, one || is_exact);
+        }
+        Insn::LoadFloat { d, width, .. } => {
+            if width == Width::Single {
+                set_bit(any, d, true);
+                set_bit(exact, d, false);
+                set_bit(any, d + 32, true);
+                set_bit(exact, d + 32, false);
+            } else {
+                set_bit(any, d, false);
+                set_bit(exact, d, false);
+            }
+        }
+        Insn::Float { d, op, from, single } => {
+            let (a, e) = float_single(op, from, single, *any, *exact);
+            set_bit(any, d, a);
+            set_bit(exact, d, e);
+            if single {
+                set_bit(any, d + 32, a);
+                set_bit(exact, d + 32, e);
+            }
+        }
+        Insn::Pair { d, each } => {
+            let [(a0, e0), (a1, e1)] = each.map(|(op, from)| float_single(op, from, op.rounds(), *any, *exact));
+            set_bit(any, d, a0);
+            set_bit(exact, d, e0);
+            set_bit(any, d + 32, a1);
+            set_bit(exact, d + 32, e1);
+        }
+        _ => {}
     }
 }
 
