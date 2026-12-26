@@ -2,7 +2,7 @@ use crate::{CapiPipe, Compute, FastStore, Marks, Options, SlowHandlers, SlowLoad
 use dragoon_engine::{Context, Decoder, Engine};
 use dragoon_ir::guest::{Base, ByteMap, Space, Storage};
 use dragoon_ir::{Around, Function, Guest, Shape, Type};
-use dragoon_ppc::Offsets;
+use dragoon_ppc::{Liveness, Offsets};
 use dragoon_x64::Pipe;
 
 /// 32-bit PowerPC code with paired singles, for the engine.
@@ -12,8 +12,10 @@ struct Decode {
     check_value: u32,
     offset_mask: u32,
     margin: bool,
+    guarded: bool,
     dirty: Option<ByteMap>,
     msr: Option<(u32, Option<u32>)>,
+    liveness: Liveness,
 }
 
 impl Decoder for Decode {
@@ -27,7 +29,7 @@ impl Decoder for Decode {
             storage: Storage::Bytes,
             unaligned: true,
             margin: self.margin,
-            guarded: false,
+            guarded: self.guarded,
             dirty: self.dirty,
             protect: None,
         };
@@ -50,7 +52,7 @@ impl Decoder for Decode {
         pc: u64,
         shape: Shape,
     ) -> Function {
-        dragoon_ppc::lift(guest, &|pc| fetch(pc.into()), around, context.copied(), pc as u32, shape)
+        dragoon_ppc::lift_with(guest, &|pc| fetch(pc.into()), around, context.copied(), pc as u32, shape, self.liveness)
     }
 }
 
@@ -88,6 +90,8 @@ pub struct PpcMemory {
     pub msr: u32,
     pub has_pending: bool,
     pub pending: u32,
+    pub guarded: bool,
+    pub low: u32,
 }
 
 /// An engine for PowerPC code.
@@ -117,7 +121,7 @@ pub unsafe extern "C" fn dragoon_ppc_memory_new(
     let (options, r, estimates, mem) = unsafe { (&*options, &*registers, &*estimates, memory.as_ref()) };
     let Registers { gpr, fpr, cr, lr, ctr, ca, gqr, reserve, reserved } = *r;
     let at = Offsets { gpr, fpr, cr, lr, ctr, ca, gqr, reserve, reserved };
-    let (check_mask, check_value, offset_mask, dirty, slow, msr) = match mem {
+    let (check_mask, check_value, offset_mask, guarded, dirty, slow, msr) = match mem {
         Some(m) => {
             let dirty = unsafe { m.dirty.as_ref() }.map(|d| ByteMap {
                 base: if m.dirty_in_memory { Base::Memory } else { Base::State },
@@ -127,22 +131,45 @@ pub unsafe extern "C" fn dragoon_ppc_memory_new(
             });
             let pipe =
                 unsafe { m.pipe.as_ref() }.map(|p| Pipe { mask: p.mask, value: p.value, cur: p.cur, end: p.end });
-            let checked =
-                m.check_mask != 0 || m.load.is_some() || m.store.is_some() || m.fast_store.is_some() || pipe.is_some();
+            if m.guarded {
+                dragoon_runtime::faults::catch();
+            }
+            let low = (m.low != 0).then(|| i32::try_from(m.low).expect("low address must fit below 2 GiB"));
+            let checked = m.check_mask != 0
+                || m.load.is_some()
+                || m.store.is_some()
+                || m.fast_store.is_some()
+                || pipe.is_some()
+                || m.guarded
+                || low.is_some();
             let msr = m.has_msr.then_some((m.msr, m.has_pending.then_some(m.pending)));
             (
                 m.check_mask,
                 m.check_value,
                 m.offset_mask,
+                m.guarded,
                 dirty,
-                checked.then_some(SlowHandlers { load: m.load, store: m.store, fast_store: m.fast_store, pipe }),
+                checked.then_some(SlowHandlers {
+                    load: m.load,
+                    store: m.store,
+                    fast_store: m.fast_store,
+                    pipe,
+                    low,
+                    leave_on_fault: m.guarded,
+                }),
                 msr,
             )
         }
-        None => (0, 0, u32::MAX, None, None, None),
+        None => (0, 0, u32::MAX, false, None, None, None),
+    };
+    let liveness = match options.liveness {
+        0 => Liveness::Exact,
+        1 => Liveness::Region,
+        2 => Liveness::Calling,
+        other => panic!("unknown dragoon_liveness value {other}"),
     };
     let margin = options.margin && check_mask == 0 && offset_mask == u32::MAX;
-    let decode = Decode { at, check_mask, check_value, offset_mask, margin, dirty, msr };
+    let decode = Decode { at, check_mask, check_value, offset_mask, margin, guarded, dirty, msr, liveness };
     x64_slow(Box::new(decode), options, 0, estimates.to_vec(), slow)
 }
 

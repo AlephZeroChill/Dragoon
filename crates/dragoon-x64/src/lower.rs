@@ -7,6 +7,7 @@
 //! An instruction that can leave the region lists the values of its exit as extra operands that may be anywhere. That is
 //! all an exit costs here: `emit` writes their places in a table.
 
+use crate::Own;
 use crate::asm::{Alu, Cc, Fp, R8, R9, R10, RAX, RCX, RDI, RDX, RSI, Shift, V, VShiftOp, v};
 use crate::shuffle::{self, How};
 use dragoon_ir::guest::{Base, ByteMap, NanRule, Reg, SpaceId, Storage};
@@ -267,7 +268,10 @@ pub(crate) struct Plan {
 
 /// Whether the pointer to the first space, which has a register of its own, is moved so that a guest address can be added
 /// to it. Gives how far.
-pub(crate) fn bias(s: &Setup) -> Option<i64> {
+pub(crate) fn bias(s: &Own) -> Option<i64> {
+    if s.quick.low.is_some() {
+        return None;
+    }
     let space = s.guest.spaces.first()?;
     let v = space.check_value;
     if space.addr == Type::I64 {
@@ -308,7 +312,8 @@ pub(crate) fn simm(x: u64) -> Option<i32> {
 }
 
 /// The space's place for the constant address of an access, or of the start of a check. None if it needs a register.
-pub(crate) fn fixed(s: &Setup, space: SpaceId, addr: u64, align: u8) -> Option<Fixed> {
+pub(crate) fn fixed(s: &Own, space: SpaceId, addr: u64, align: u8) -> Option<Fixed> {
+    let low = (space.0 == 0).then_some(s.quick.low).flatten();
     let moved = if space.0 == 0 { bias(s).unwrap_or(0) } else { 0 };
     let space = &s.guest.spaces[space.0 as usize];
     if space.flat() {
@@ -318,7 +323,11 @@ pub(crate) fn fixed(s: &Setup, space: SpaceId, addr: u64, align: u8) -> Option<F
     match space.plain(addr).filter(|_| addr.is_multiple_of(align.into())) {
         Some(at) => {
             let at = i32::try_from(at).ok()?;
-            i32::try_from(i64::from(at) - moved).ok()?;
+            if let Some(low) = low {
+                i32::try_from(i64::from(low) + i64::from(at)).ok()?;
+            } else {
+                i32::try_from(i64::from(at) - moved).ok()?;
+            }
             Some(Fixed { addr, at: Some(at) })
         }
         None => Some(Fixed { addr, at: None }),
@@ -326,7 +335,7 @@ pub(crate) fn fixed(s: &Setup, space: SpaceId, addr: u64, align: u8) -> Option<F
 }
 
 /// `store` says if it is one of a constant.
-pub(crate) fn plan(s: &Setup, to: &Target, store: Option<bool>, float: bool) -> Plan {
+pub(crate) fn plan(s: &Own, to: &Target, store: Option<bool>, float: bool) -> Plan {
     let acc = to.acc;
     let index = acc.space.0 as usize;
     let space = &s.guest.spaces[index];
@@ -348,8 +357,7 @@ pub(crate) fn plan(s: &Setup, to: &Target, store: Option<bool>, float: bool) -> 
     let halves = acc.bytes == 8 && space.storage == Storage::HostWords;
     // Unless only the lower half of the register counts, but `lower` sees to that.
     let flat = space.flat();
-    let biased = (index == 0).then(|| bias(s)).flatten().and_then(|b| {
-        let delta = space.check_value as i64 + b;
+    let wrap_safe_32 = || -> Option<()> {
         if space.addr == Type::I32 {
             // 64-bit `base + offset` must match 32-bit wrapping addition whenever the result is in `[v, v + piece)`.
             let piece = space.piece()? as i64;
@@ -363,8 +371,20 @@ pub(crate) fn plan(s: &Setup, to: &Target, store: Option<bool>, float: bool) -> 
                 return None;
             }
         }
-        i32::try_from(i64::from(to.offset) - delta).ok()
-    });
+        Some(())
+    };
+    let biased = if index == 0
+        && let Some(low) = s.quick.low
+    {
+        wrap_safe_32()
+            .and_then(|()| i32::try_from(i64::from(low) - space.check_value as i64 + i64::from(to.offset)).ok())
+    } else {
+        (index == 0).then(|| bias(s)).flatten().and_then(|b| {
+            let delta = space.check_value as i64 + b;
+            wrap_safe_32()?;
+            i32::try_from(i64::from(to.offset) - delta).ok()
+        })
+    };
     let direct = flat || index == 0 && flip == 0 && (biased.is_some() || space.in_margin(to.offset));
     let direct_disp = biased.unwrap_or(to.offset);
     let faults = space.guarded && matches!(to.known, Known::Address | Known::Marked) && to.fixed.is_none();
@@ -593,7 +613,7 @@ pub(crate) struct Scratch {
 }
 
 struct Lower<'a> {
-    s: &'a Setup,
+    s: &'a Own,
     f: &'a Function,
     c: &'a mut Code,
     /// The values that anything depends on.
@@ -605,7 +625,7 @@ struct Lower<'a> {
     bases: [VReg; 8],
 }
 
-pub(crate) fn lower(s: &Setup, f: &Function, c: &mut Code, scratch: &mut Scratch) {
+pub(crate) fn lower(s: &Own, f: &Function, c: &mut Code, scratch: &mut Scratch) {
     c.clear();
     let Scratch { needed, work, uses, vals, order } = scratch;
     needed.clear();
@@ -1612,7 +1632,11 @@ impl Lower<'_> {
         let to = self.to(acc, base, (offset, known), cas);
         if to.fixed.is_none() {
             let space = &self.s.guest.spaces[acc.space.0 as usize];
-            let whole = space.margin || acc.space.0 == 0 && space.addr == Type::I32 && bias(self.s).is_some();
+            let whole = space.margin
+                || space.guarded && space.addr == Type::I32
+                || acc.space.0 == 0
+                    && space.addr == Type::I32
+                    && (self.s.quick.low.is_some() || bias(self.s).is_some());
             ops.push(used(if whole { self.whole(base) } else { self.int(base) }));
         }
         to

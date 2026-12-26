@@ -28,6 +28,17 @@ pub(crate) struct Mem {
     pub disp: i32,
 }
 
+/// Pseudo-base meaning no base register: `[disp32]` (below 2 GiB) or `[index * scale + disp32]`.
+pub(crate) const ABS: u8 = 0x80;
+
+/// Rewrites `[ABS + index*1 + disp]` to `[index + disp]` so it needs no SIB byte.
+fn near(rm: Rm) -> Rm {
+    match rm {
+        M(Mem { base: ABS, index: Some((i, 0)), disp }) => M(Mem { base: i, index: None, disp }),
+        _ => rm,
+    }
+}
+
 /// The operand that can be a register or memory.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Rm {
@@ -248,11 +259,22 @@ impl Asm {
     /// The ModRM byte and what follows it.
     fn modrm(&mut self, reg: u8, rm: Rm) {
         let reg = (reg & 7) << 3;
+        let rm = near(rm);
         match rm {
             R(r) => self.b(0xc0 | reg | (r & 7)),
             Pool => {
                 self.b(reg | 5);
                 self.d(0);
+            }
+            M(Mem { base: ABS, index: None, disp }) => {
+                self.b(reg | 4);
+                self.b(0x25);
+                self.d(disp);
+            }
+            M(Mem { base: ABS, index: Some((index, scale)), disp }) => {
+                self.b(reg | 4);
+                self.b(scale << 6 | (index & 7) << 3 | 5);
+                self.d(disp);
             }
             M(Mem { base, index, disp }) => {
                 // rbp and r13 as a base always need a displacement.
@@ -278,9 +300,13 @@ impl Asm {
     }
 
     fn rex_bits(reg: u8, rm: Rm) -> u8 {
-        let (x, b) = match rm {
+        let (x, b) = match near(rm) {
             R(r) => (0, r),
             Pool => (0, 0),
+            M(Mem { base: ABS, index, .. }) => {
+                debug_assert!(index.is_none_or(|i| i.0 != RSP && i.1 < 4));
+                (index.map_or(0, |i| i.0), 0)
+            }
             M(m) => {
                 debug_assert!(m.index.is_none_or(|i| i.0 != RSP && i.1 < 4));
                 (m.index.map_or(0, |i| i.0), m.base)
@@ -1002,6 +1028,24 @@ mod tests {
             assert_eq!(text(|s| s.mxcsr(true, m)), format!("stmxcsr {at}"));
             assert_eq!(text(|s| s.mxcsr(false, m)), format!("ldmxcsr {at}"));
         });
+        // Absolute [disp32] and scaled [ABS + index*scale + disp32] encodings.
+        assert_eq!(
+            text(|s| s.load(false, RAX, Mem { base: ABS, index: None, disp: 0x1000_0040 })),
+            "mov eax,[0x10000040]"
+        );
+        assert_eq!(
+            text(|s| s.store(4, Mem { base: ABS, index: None, disp: 0x1000_0040 }, R10)),
+            "mov [0x10000040],r10d"
+        );
+        assert_eq!(
+            text(|s| s.load(false, RAX, Mem { base: ABS, index: Some((R12, 0)), disp: -0x7000_0000 })),
+            "mov eax,[r12-0x70000000]"
+        );
+        assert_eq!(text(|s| s.load(false, RAX, Mem { base: ABS, index: Some((R13, 0)), disp: 0 })), "mov eax,[r13]");
+        assert_eq!(
+            text(|s| s.load(false, RAX, Mem { base: ABS, index: Some((R9, 2)), disp: 0x1000_0000 })),
+            "mov eax,[r9*4+0x10000000]"
+        );
     }
 
     #[test]

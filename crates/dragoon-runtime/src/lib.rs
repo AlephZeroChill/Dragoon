@@ -174,6 +174,8 @@ pub enum Why {
     Guard,
     /// A merged check failed. Go on at the same pc, in a region without merged checks.
     Check,
+    /// A guarded memory access faulted. Leave that pc unmerged and go on in a region without merged checks.
+    Fault,
     /// A memory access took the slow path.
     Slow(Access),
     /// A helper call. The region never leaves here.

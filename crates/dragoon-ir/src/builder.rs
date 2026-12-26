@@ -22,8 +22,8 @@ struct State {
     begin: Option<Spot>,
     /// Whether a helper call has brought the guest state up to date in this block.
     synced: bool,
-    /// The exit map for the current registers, if made.
-    map: Option<u32>,
+    /// The exit map for the current registers, if made, and the registers it may list.
+    map: Option<(u32, u128)>,
     params: Vec<(Reg, Value)>,
     /// Cycles of the block before that still have to be charged.
     pending: u32,
@@ -42,8 +42,10 @@ pub struct Builder<'g> {
     guest: &'g Guest,
     f: Function,
     blocks: Vec<State>,
-    /// For each exit map, its block and whether that block had synced by then.
-    maps: Vec<(usize, bool)>,
+    /// For each exit map, its block, whether that block had synced by then, and which registers it may list.
+    maps: Vec<(usize, bool, u128)>,
+    /// Registers (among the first 128) that later code may read; the others need not be written back.
+    live: u128,
     /// Parameters whose incoming values have not been looked up yet.
     open: Vec<(usize, Reg)>,
     cur: usize,
@@ -57,8 +59,18 @@ impl<'g> Builder<'g> {
     /// entry starts with a jump to a second block.
     pub fn new(guest: &'g Guest, entry: u64) -> Self {
         let f = Function { entry, ..Default::default() };
-        let mut b =
-            Self { guest, f, blocks: vec![], maps: vec![], open: vec![], cur: 0, pc: entry, next: None, pending: 0 };
+        let mut b = Self {
+            guest,
+            f,
+            blocks: vec![],
+            maps: vec![],
+            live: u128::MAX,
+            open: vec![],
+            cur: 0,
+            pc: entry,
+            next: None,
+            pending: 0,
+        };
         b.block();
         b
     }
@@ -90,6 +102,17 @@ impl<'g> Builder<'g> {
         assert!(self.blocks[b.0 as usize].term.is_none(), "block {} already ended", b.0);
         self.cur = b.0 as usize;
         self.pending = self.blocks[self.cur].pending;
+    }
+
+    /// Sets which of the first 128 registers later exits and [`Self::sync`]s have to write back.
+    ///
+    /// Registers at index 128 and above are always written back. Helper [`Self::call`]s always write back every dirty
+    /// register regardless of this mask.
+    pub fn live(&mut self, live: u128) {
+        self.live = live;
+        if live != u128::MAX {
+            self.f.partial_exits = true;
+        }
     }
 
     /// Sets the guest pc that later exits report.
@@ -444,7 +467,7 @@ impl<'g> Builder<'g> {
 
     /// Calls a helper that may read every guest register and change those it declares.
     pub fn call(&mut self, helper: HelperId, args: &[Value]) -> Option<Value> {
-        let exit = self.exit();
+        let exit = self.exit_live(u128::MAX);
         let first = self.f.args.len() as u32;
         self.f.args.extend_from_slice(args);
         let guest = self.guest;
@@ -525,13 +548,23 @@ impl<'g> Builder<'g> {
     }
 
     fn exit(&mut self) -> Snap {
+        self.exit_live(self.live)
+    }
+
+    fn exit_live(&mut self, live: u128) -> Snap {
         let s = &mut self.blocks[self.cur];
-        let map = *s.map.get_or_insert_with(|| {
-            let regs = (0..s.dirty.len()).filter(|&r| s.dirty[r]);
-            self.f.maps.push(regs.map(|r| (Reg(r as u16), s.now[r].unwrap())).collect());
-            self.maps.push((self.cur, s.synced));
-            self.maps.len() as u32 - 1
-        });
+        if s.map.is_some_and(|m| m.1 != live) {
+            s.map = None;
+        }
+        let map = s
+            .map
+            .get_or_insert_with(|| {
+                let regs = (0..s.dirty.len()).filter(|&r| s.dirty[r] && (r >= 128 || live >> r & 1 != 0));
+                self.f.maps.push(regs.map(|r| (Reg(r as u16), s.now[r].unwrap())).collect());
+                self.maps.push((self.cur, s.synced, live));
+                (self.maps.len() as u32 - 1, live)
+            })
+            .0;
         self.f.snaps.push(Snapshot { pc: Pc::Const(self.pc), next: self.next, cycles: self.pending, map });
         Snap(self.f.snaps.len() as u32 - 1)
     }
@@ -611,7 +644,7 @@ impl<'g> Builder<'g> {
         // An exit must also list registers left dirty by earlier blocks.
         let (dirty, words) = self.dirty_at_entry();
         for m in 0..self.maps.len() {
-            let (b, synced) = self.maps[m];
+            let (b, synced, live) = self.maps[m];
             if synced {
                 continue;
             }
@@ -621,6 +654,9 @@ impl<'g> Builder<'g> {
                     let tz = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     let r = Reg((w * 64 + tz) as u16);
+                    if r.0 < 128 && live >> r.0 & 1 == 0 {
+                        continue;
+                    }
                     if let Err(i) = self.f.maps[m].binary_search_by_key(&r, |x| x.0) {
                         let v = self.at_entry(b, r);
                         self.f.maps[m].insert(i, (r, v));

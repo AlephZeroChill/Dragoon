@@ -15,7 +15,7 @@ mod exits;
 mod lower;
 mod shuffle;
 
-use dragoon_ir::guest::Space;
+use dragoon_ir::guest::{Base, Space};
 use dragoon_ir::{Function, Type};
 use dragoon_runtime::{Backend, Cost, Entry, Jump, Memory, Region, Setup};
 use exits::Tables;
@@ -41,6 +41,12 @@ pub struct Quick {
     pub store: Option<unsafe extern "C" fn(usize, u64, u64, u32) -> u64>,
     /// Comes before both.
     pub pipe: Option<Pipe>,
+    /// Fixed host address of space 0 below 2 GiB, if plain memory and any `Base::Memory` tables fit below 2 GiB.
+    /// Lets x86-64 address space 0 without a base register, freeing `RBX` for register allocation.
+    pub low: Option<i32>,
+    /// When true, a faulting guarded memory access leaves immediately with [`dragoon_runtime::Why::Fault`] instead of
+    /// calling the slow-path handler, so an engine can unmerge the faulting pc on its first fault.
+    pub leave_on_fault: bool,
 }
 
 /// A place in the guest's memory that collects what is written there.
@@ -105,10 +111,22 @@ impl Compiler {
         assert!(setup.guest.spaces.iter().all(|s| !s.margin || whole(s)), "this memory space cannot have a margin");
         let mut guarded = setup.guest.spaces.iter().enumerate().filter(|(_, s)| s.guarded);
         assert!(guarded.all(|(i, s)| i == 0 && s.guardable()), "only the first memory space can be guarded, if it can");
+        if let Some(low) = quick.low {
+            let s = setup.guest.spaces.first().expect("low address requires a memory space");
+            let piece = s.piece().expect("low address requires a single-piece space");
+            assert!(s.addr == Type::I32 && low >= 0, "low address must be non-negative for a 32-bit space");
+            assert!(i64::from(low) + piece as i64 <= i64::from(i32::MAX), "low memory reaches past 2 GiB");
+            assert!(i32::try_from(i64::from(low) - s.check_value as i64).is_ok(), "low address bias overflows i32");
+            for t in [s.protect, s.dirty].into_iter().flatten().filter(|t| t.base == Base::Memory) {
+                let end = i64::from(low) + i64::from(t.offset) + ((piece >> t.shift) as i64) + 16;
+                assert!((0..=i64::from(i32::MAX)).contains(&end), "low table reaches past 2 GiB");
+            }
+        }
         let set = |class, regs: &[u8]| regs.iter().fold(PRegSet::empty(), |s, &r| s.with(PReg::new(r.into(), class)));
         let none = PRegSet::empty();
-        // Nothing needs the address of the first memory space if the guest has the emulator's addresses.
-        let ram: &[u8] = if matches!(&setup.guest.spaces[..], [s] if s.flat()) { &[exits::RAM] } else { &[] };
+        // Nothing needs the address of the first memory space if the guest has the emulator's addresses or a fixed low base.
+        let ram: &[u8] =
+            if matches!(&setup.guest.spaces[..], [s] if s.flat() || quick.low.is_some()) { &[exits::RAM] } else { &[] };
         assert!(setup.layout.counts || setup.layout.stop.is_some(), "nothing could ever end a loop");
         assert!(setup.layout.limit().is_none_or(|at| at % 8 == 0), "the stop byte has no room before it");
         let count: &[u8] = if setup.layout.counts { &[] } else { &[exits::COUNT] };

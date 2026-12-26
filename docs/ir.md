@@ -210,7 +210,14 @@ the pc.
 | `poll` | the counter is past the deadline |
 | `leave` | always. It ends a block |
 
-After an exit the guest state is exact.
+After an exit the guest state is exact, unless the emulator opts into dead-register omission (`Builder::live`,
+`Function::partial_exits`). When opted in, a decoder may tell the builder which registers later code may still read;
+registers outside that set need not be written back at exits or `sync`s (helper calls still write back every dirty
+register). The emulator promises that nothing observes the omitted dead registers — neither slow paths, nor hooks, nor
+code after the region, nor a self-modifying store that rewrites upcoming instructions of the same region.
+Calling-convention rules that treat scratch registers as dead at calls or returns belong outside `dragoon-ir` in the
+guest decoder and are off by default: enabling them is an explicit exception to "every way of running a guest gives the
+same state", and tests may ignore only the registers those rules name as dead.
 
 `leave` also says why: `jump`, `call` with the expected return address, `return`, or `stop` with a reason for the
 emulator. The first three are hints for prediction. Treating all of them as `jump` is always correct.
@@ -318,15 +325,16 @@ When the emulator promises that no other thread or device modifies plain memory 
 [memory-ordering.md](memory-ordering.md)), `forward::forward` may run after `checks::merge`.
 
 - **All stores stay in place.** Guest memory contents, dirty marks and rollback snapshots do not change.
-- **Only `known fast` loads in a single-piece space without mirrors are rewritten:**
-  - Within a basic block, a load contained inside a recent `known fast` store is forwarded directly in registers (exact
+- **Only `known fast` loads in a single-piece space without mirrors are rewritten** (or, with `forward::forward_guarded`,
+  unprotected `known address`/`known marked` accesses in a guarded space where faulting accesses leave without resuming):
+  - Within a basic block, a load contained inside a recent fast store is forwarded directly in registers (exact
     reloads and wide-to-narrow slices).
   - A 64-bit load overlapping one or both 32-bit stores in the block is replaced by combining the stored values (loading any
-    untracked half with a non-overlapping 32-bit `known fast` load).
-  - Across blocks, a 64-bit `known fast` load whose `(space, root, offset)` or `offset + 4` was written by a 32-bit
-    `known fast` store in the same region is split into two 32-bit `known fast` loads so hardware store-to-load forwarding
-    succeeds without stalling.
-- **Slow loads, non-`known fast` stores, calls, `cas`, `fence` and `poll`** clear the tracked store window.
+    untracked half with a non-overlapping 32-bit load of the same `known` level).
+  - Across blocks, a 64-bit load whose `(space, root, offset)` or `offset + 4` was written by a 32-bit fast store in the
+    same region is split into two 32-bit loads of the same `known` level so hardware store-to-load forwarding succeeds
+    without stalling.
+- **Slow loads, non-fast stores, calls, `cas`, `fence` and `poll`** clear the tracked store window.
 
 ### Guarded spaces
 
@@ -353,16 +361,21 @@ check had failed: the slow path receives the exact state, and resumes or leaves.
 
 This takes more from the emulator:
 
-- **A space that fits:** 64-bit addresses, plain memory in one piece that starts at a sign-extended 32-bit number, and
-  tables in the state structure, so not shared by several cores.
+- **A space that fits:** 64-bit addresses whose plain memory is one piece starting at a sign-extended 32-bit number, or
+  32-bit addresses whose plain memory is one piece (`Space::piece`) starting at `<= 0x8000_0000`; in both cases
+  `check_value & offset_mask == 0` and tables live in the state structure (`Base::State`), so not shared by several cores.
+  For 32-bit spaces, every base is already in `[0, 2^32)`, so `checks.rs` needs no `check.near` (only `check.align` when
+  `!unaligned`).
 - **Tables for all 4 GiB of addresses,** plus one more entry. A check of the tables may look at and mark the entries of
   wrong addresses before the access faults. What those say does not matter. With lines of 1 KiB that is 4 MiB per table,
   of which only the touched pages take memory.
 - **A handler for faults.** `dragoon_runtime::faults::catch` installs one on x86-64 Linux and Windows, and `Guarded` reserves the
-  memory. An emulator with a handler of its own asks `faults::recover` where to go on.
+  memory (`Guarded::for_32bit` can also place a 32-bit space below 2 GiB while guarding the entire reachable positive
+  range, letting x86-64 drop the memory base register and use short addressing). An emulator with a handler of its own asks
+  `faults::recover` where to go on.
 - **Learning from faults.** A fault takes about 50 times as long as an ordinary slow path. So once an access has faulted,
   the emulator should compile its region again and tell `merge` that this pc needs a check of its own. After that the
-  access is about as fast as in any other space.
+  access is about as fast as in any other space. (`dragoon-engine` does this automatically on the first `Why::Fault`.)
 
 ## Cycles and polls
 
@@ -449,8 +462,9 @@ The R4300 decoder uses one for the floating-point unit's mode, which most games 
 - Only the first block ends in `enter`. Nothing in it can leave, the first entry is the region's own, and no pc is there
   twice.
 - Every value is defined once, before its uses, with matching types.
-- Snapshots list registers in order. A register listed in one snapshot appears in every later one until a helper call or
-  a `sync`.
+- Snapshots list registers in order. When `partial_exits` is false, a register listed in one snapshot appears in every
+  later one until a helper call or a `sync`. When `partial_exits` is true, omitted registers stay dirty across a `sync`
+  that did not write them.
 - `get` never reads a register that may be dirty.
 - `poll` and `check.cycles` have no pending cycles.
 - Every loop polls.

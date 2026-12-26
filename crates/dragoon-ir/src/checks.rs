@@ -39,7 +39,7 @@ const FIXED: Value = Value(u32::MAX);
 pub fn merge(g: &Guest, f: &mut Function, own: &dyn Fn(u64) -> bool) -> bool {
     let cfg = Cfg::new(f).expect("the region is broken");
     let same = same_values(g, f, &cfg);
-    let signed = if g.spaces.iter().any(|s| s.guarded) { signed(g, f, &cfg) } else { vec![] };
+    let signed = if g.spaces.iter().any(|s| s.guarded && s.addr == Type::I64) { signed(g, f, &cfg) } else { vec![] };
     let unmerged = vec![false; f.insts.len()];
     let mut pass =
         Pass { g, own, cfg, signed, origins: vec![], unmerged, groups: vec![], last: vec![], accesses: vec![] };
@@ -296,7 +296,8 @@ impl Pass<'_> {
             // The upper half does not matter anyway.
             o = Origin { offset: o.offset, ..Origin::new(o.root) };
         } else if s.guarded {
-            o = Origin { offset: o.offset, cut: self.signed[base.0 as usize], ..Origin::new(o.root) };
+            let near = s.addr == Type::I32 || self.signed[base.0 as usize];
+            o = Origin { offset: o.offset, cut: near, ..Origin::new(o.root) };
         } else if o.cut && !(signed(s.check_value) && signed(s.check_value | (s.piece().unwrap() - 1))) {
             // Not every address here is a sign-extended 32-bit number.
             o = Origin::new(base);

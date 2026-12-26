@@ -151,13 +151,18 @@ impl Space {
         self.margin && offset.unsigned_abs() < MARGIN as u32 - 16
     }
 
-    /// Whether the space can be [`guarded`](Self::guarded): it has 64-bit addresses, its plain memory is one piece that
-    /// starts at a sign-extended 32-bit number, and its tables are in the state. They have entries for 4 GiB then.
+    /// Whether the space can be [`guarded`](Self::guarded): its plain memory is one piece (`check_value` a sign-extended
+    /// 32-bit number for 64-bit addresses, or at most `0x8000_0000` for 32-bit addresses), and its tables are in the state.
+    /// They have entries for 4 GiB then.
     pub fn guardable(&self) -> bool {
         let tables = [self.dirty, self.protect];
-        self.addr == Type::I64
+        let ok_addr = match self.addr {
+            Type::I64 => i32::try_from(self.check_value as i64).is_ok(),
+            Type::I32 => i32::try_from(-(self.check_value as i64)).is_ok(),
+            _ => false,
+        };
+        ok_addr
             && self.piece().is_some()
-            && i32::try_from(self.check_value as i64).is_ok()
             && self.check_value & self.offset_mask == 0
             && tables.iter().flatten().all(|t| t.base == Base::State)
     }

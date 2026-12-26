@@ -3,13 +3,51 @@
 use crate::decode::{Carry, FloatOp, Half, Insn, Operand, To, Width, decode};
 use crate::{CA, CR, CTR, FLOATS, GQR, INTERPRET, LR, MEMORY, MSR, NONE, PENDING, PS0, RESERVE, RESERVED};
 use dragoon_ir::guest::{HelperId, Reg};
-use dragoon_ir::hash::Map;
+use dragoon_ir::hash::{Map, Set};
 use dragoon_ir::ir::*;
 use dragoon_ir::{Around, Builder, Function, Guest, Next, Outline, Place, Shape};
 use std::cell::RefCell;
 
-/// Decodes the code at `pc`. `fetch` gives the instruction at an address, or nothing if it must not be compiled. `around` is
-/// for [`Outline::new`].
+/// Which registers compiled code may skip writing back to the guest state when nothing will read them.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Liveness {
+    /// Write back every changed register at every exit and `sync` (exact guest state everywhere).
+    #[default]
+    Exact,
+    /// Omit registers that later instructions in the same region are sure to overwrite before reading.
+    Region,
+    /// As [`Self::Region`], and also assume functions follow the PowerPC calling convention at calls and returns.
+    Calling,
+}
+
+const fn range(from: u16, to: u16) -> u128 {
+    let mut x = 0u128;
+    let mut r = from;
+    while r <= to {
+        x |= 1u128 << r;
+        r += 1;
+    }
+    x
+}
+
+const fn halves(from: u16, to: u16) -> u128 {
+    range(PS0 + from, PS0 + to) | range(PS0 + 32 + from, PS0 + 32 + to)
+}
+
+const MIXED_DEAD: u128 =
+    range(CR + 5, CR + 7) | range(CR, CR) | range(CA, CA) | range(CTR, CTR) | range(0, 0) | halves(0, 0);
+
+/// Registers assumed dead (not read by the callee) at a call under [`Liveness::Calling`]:
+/// `r0`, `cr0`, `cr5`–`cr7`, `ca`, `ctr`, `f0`, `f9`–`f13` (both paired-single halves).
+pub const DEAD_AT_CALL: u128 = MIXED_DEAD | halves(9, 13);
+
+/// Registers assumed dead (not read by the caller) at a return under [`Liveness::Calling`]:
+/// `r0`, `r5`–`r12`, `cr0`, `cr1`, `cr5`–`cr7`, `ca`, `ctr`, `lr`, `f0`, `f2`–`f13` (both paired-single halves).
+pub const DEAD_AT_RETURN: u128 = MIXED_DEAD | range(CR + 1, CR + 1) | range(5, 12) | range(LR, LR) | halves(2, 13);
+
+/// Decodes the code at `pc` with exact register write-back ([`Liveness::Exact`]).
+///
+/// `fetch` gives the instruction at an address, or nothing if it must not be compiled. `around` is for [`Outline::new`].
 ///
 /// `formats` is what the quantization registers hold now. The region leaves with `Why::Guard` before an instruction that
 /// finds another format there. Without them, instructions that need them are left to the emulator.
@@ -20,6 +58,19 @@ pub fn lift(
     formats: Option<[u32; 8]>,
     pc: u32,
     shape: Shape,
+) -> Function {
+    lift_with(g, fetch, around, formats, pc, shape, Liveness::Exact)
+}
+
+/// Like [`lift`], with configurable dead-register write-back omission (`liveness`).
+pub fn lift_with(
+    g: &Guest,
+    fetch: &dyn Fn(u32) -> Option<u32>,
+    around: &Around,
+    formats: Option<[u32; 8]>,
+    pc: u32,
+    shape: Shape,
+    liveness: Liveness,
 ) -> Function {
     let formats = formats.map(|all| all.map(|x| [x >> 16, x].map(Format::new)));
     let known = |gqr: u8, store: bool| formats.and_then(|f| f[gqr as usize][usize::from(store)]);
@@ -80,6 +131,7 @@ pub fn lift(
     }
     let blocks = out.blocks(&mut b);
     let flow = single_flow(&out, &insn, &known);
+    let (live, exotic) = analyze_liveness(&out, &insn, liveness);
     let (known, at) = (Known::default(), out.starts()[0]);
     let mut l = Lift {
         b,
@@ -90,6 +142,9 @@ pub fn lift(
         at,
         out: &out,
         has_pending,
+        liveness,
+        live,
+        exotic,
     };
     for (bi, &start) in out.starts().iter().enumerate() {
         if let Some(&block) = l.blocks.get(&start) {
@@ -102,6 +157,7 @@ pub fn lift(
         l.known.exact_single |= exact_single;
         loop {
             l.b.at(l.at.pc);
+            l.b.live(l.live.get(&l.at).copied().unwrap_or(u128::MAX));
             match insn(l.at.pc as u32).filter(|_| out.contains(l.at)) {
                 None => l.b.leave(Leave::Jump),
                 Some(Insn::Unknown) => l.b.leave(Leave::Stop(INTERPRET)),
@@ -147,6 +203,12 @@ struct Lift<'g> {
     later: Map<Place, Known>,
     /// Whether the guest has a `PENDING` interrupt flag alongside `MSR`.
     has_pending: bool,
+    /// Dead-register omission level.
+    liveness: Liveness,
+    /// Registers that may be read from each instruction on.
+    live: Map<Place, u128>,
+    /// Call targets whose functions may not follow the usual calling convention (hooked, unknown, or register-save helpers).
+    exotic: Set<u64>,
 }
 
 /// What this block knows about registers.
@@ -348,6 +410,10 @@ impl Lift<'_> {
     /// Continues at `to`, in the region or not, after the instruction decoded now.
     fn go(&mut self, to: Place, how: Leave) {
         self.b.at(to.pc);
+        self.b.live(match self.blocks.get(&to) {
+            Some(_) => self.live.get(&to).copied().unwrap_or(u128::MAX),
+            None => contract(self.liveness, how, self.exotic.contains(&to.pc)),
+        });
         match self.blocks.get(&to) {
             Some(&block) => {
                 if self.out.single(to) {
@@ -403,6 +469,7 @@ impl Lift<'_> {
                         let same = self.b.cmp(Cmp::Eq, v, same);
                         other = Some(self.split(same));
                     }
+                    self.b.live(self.live.get(&back).copied().unwrap_or(u128::MAX));
                     self.b.at(back.pc);
                     self.b.poll();
                     self.go(back, reason);
@@ -411,6 +478,7 @@ impl Lift<'_> {
                     self.b.switch(other);
                 }
                 if back.is_none_or(|b| !b.1) {
+                    self.b.live(contract(self.liveness, reason, false));
                     self.b.poll_at(v);
                     self.b.leave_to(reason, v);
                 }
@@ -420,6 +488,11 @@ impl Lift<'_> {
                 let to = if link { self.out.callee(at, to) } else { Place { pc: to, ..at } };
                 self.b.at(to.pc);
                 if to.pc <= at.pc {
+                    let live = match self.blocks.get(&to) {
+                        Some(_) => self.live.get(&to).copied().unwrap_or(u128::MAX),
+                        None => contract(self.liveness, reason, self.exotic.contains(&to.pc)),
+                    };
+                    self.b.live(live);
                     self.b.poll();
                 }
                 self.go(to, reason);
@@ -1024,10 +1097,11 @@ impl Lift<'_> {
 
     /// The result of an instruction, or of half of it.
     fn float(&mut self, op: FloatOp, from: [Half; 3], single: bool) -> Number {
-        let [a, b, c] = from.map(|i| self.number(i));
         let wide = match op {
             FloatOp::Bin(op) => {
-                let (yi, y) = if op == Bin::FMul { (from[2], c) } else { (from[1], b) };
+                let a = self.number(from[0]);
+                let (yi, y) =
+                    if op == Bin::FMul { (from[2], self.number(from[2])) } else { (from[1], self.number(from[1])) };
                 // With single-precision operands, rounding twice gives the same as rounding once.
                 if single && a.any_single && y.any_single {
                     let x = self.as_single(from[0], a).unwrap();
@@ -1039,6 +1113,7 @@ impl Lift<'_> {
                 self.b.bin(op, a.wide, y)
             }
             FloatOp::Fused { sub, negate } => {
+                let [a, b, c] = from.map(|i| self.number(i));
                 let v = if single && a.any_single && c.any_single && b.any_single {
                     let x = self.as_single(from[0], a).unwrap();
                     let y = self.as_single(from[2], c).unwrap();
@@ -1065,12 +1140,14 @@ impl Lift<'_> {
                 };
             }
             FloatOp::Round => {
+                let b = self.number(from[1]);
                 if b.exact_single {
                     return b;
                 }
                 b.wide
             }
             FloatOp::ToInt { nearest } => {
+                let b = self.number(from[1]);
                 let x = b.single.map_or(b.wide, |x| x.v);
                 let whole = if nearest { self.b.un(Un::FNearest, x) } else { x };
                 let v = self.b.cast(Cast::FToS, Type::I32, whole);
@@ -1080,8 +1157,9 @@ impl Lift<'_> {
                 let v = self.wide(v);
                 self.b.bin_imm(Bin::Or, v, 0xfff8_0000 << 32)
             }
-            FloatOp::Move => return b,
+            FloatOp::Move => return self.number(from[1]),
             FloatOp::Neg | FloatOp::Abs | FloatOp::NegAbs => {
+                let b = self.number(from[1]);
                 let mut change = |v, sign: u64| match op {
                     FloatOp::Neg => self.b.bin_imm(Bin::Xor, v, sign),
                     FloatOp::Abs => self.b.bin_imm(Bin::And, v, !sign),
@@ -1091,6 +1169,7 @@ impl Lift<'_> {
                 return Number { wide: change(b.wide, 1 << 63), single, ..b };
             }
             FloatOp::Select => {
+                let [a, b, c] = from.map(|i| self.number(i));
                 let (x, ty) = a.single.map_or((a.wide, Type::I64), |x| (x.v, Type::I32));
                 let zero = self.b.iconst(ty, 0);
                 let positive = self.b.cmp(Cmp::FLe, zero, x);
@@ -1109,8 +1188,14 @@ impl Lift<'_> {
                     exact_single: b.exact_single && c.exact_single,
                 };
             }
-            FloatOp::Reciprocal => self.b.compute(HelperId(0), &[b.wide]),
-            FloatOp::Root => self.b.compute(HelperId(1), &[b.wide]),
+            FloatOp::Reciprocal => {
+                let b = self.number(from[1]);
+                self.b.compute(HelperId(0), &[b.wide])
+            }
+            FloatOp::Root => {
+                let b = self.number(from[1]);
+                self.b.compute(HelperId(1), &[b.wide])
+            }
         };
         if single {
             let v = self.b.cast(Cast::FToF, Type::I32, wide);
@@ -1119,6 +1204,237 @@ impl Lift<'_> {
             Number { wide, single: None, any_single: false, exact_single: false }
         }
     }
+}
+
+/// Registers that may be read after the region has left this way.
+fn contract(liveness: Liveness, how: Leave, exotic: bool) -> u128 {
+    if liveness != Liveness::Calling || exotic {
+        return u128::MAX;
+    }
+    match how {
+        Leave::Return => !DEAD_AT_RETURN,
+        Leave::Call(_) => !DEAD_AT_CALL,
+        _ => u128::MAX,
+    }
+}
+
+/// What an instruction reads, and what it certainly writes.
+fn effects(insn: Insn) -> (u128, u128) {
+    let r = |i: u8| 1u128 << i;
+    let get = |x: Operand| if let Operand::Reg(i) = x { r(i) } else { 0 };
+    let h = |i: Half| 1u128 << (PS0 + u16::from(i));
+    let both = |i: u8| h(i) | h(i + 32);
+    let cr = |i: u8| 1u128 << (CR + u16::from(i));
+    let one = |i: u16| 1u128 << i;
+    let rec = |record: bool| if record { cr(0) } else { 0 };
+    let float = |op: FloatOp, [a, b, c]: [Half; 3]| match op {
+        FloatOp::Bin(Bin::FMul) => h(a) | h(c),
+        FloatOp::Bin(_) => h(a) | h(b),
+        FloatOp::Fused { .. } | FloatOp::Select => h(a) | h(b) | h(c),
+        _ => h(b),
+    };
+    let string = |d: u8, bytes: u8| (0..bytes.div_ceil(4)).fold(0, |x, i| x | r((d + i) % 32));
+    let up = |a: Operand, update: bool| if update { get(a) } else { 0 };
+    match insn {
+        Insn::Unknown | Insn::Branch { .. } | Insn::ToMsr { .. } => (u128::MAX, 0),
+        Insn::Nop => (0, 0),
+        Insn::Sum { d, a, y, carry, out, record, .. } => {
+            let flag = if carry == Carry::Flag { one(CA) } else { 0 };
+            (get(a) | get(y) | flag, r(d) | rec(record) | if out || carry == Carry::Flag { one(CA) } else { 0 })
+        }
+        Insn::Mul { d, a, y, record, .. } => (r(a) | get(y), r(d) | rec(record)),
+        Insn::Div { d, a, b, record, .. } => (r(a) | r(b), r(d) | rec(record)),
+        Insn::Logic { a, s, y, record, .. } => (r(s) | get(y), r(a) | rec(record)),
+        Insn::Shift { a, s, y, op, record } => {
+            (r(s) | get(y), r(a) | rec(record) | if op == Bin::ShrS { one(CA) } else { 0 })
+        }
+        Insn::Rotate { a, s, by, insert, record, .. } => {
+            (r(s) | get(by) | if insert { r(a) } else { 0 }, r(a) | rec(record))
+        }
+        Insn::Unary { a, s, record, .. } => (r(s), r(a) | rec(record)),
+        Insn::Compare { field, a, y, .. } => (r(a) | get(y), cr(field)),
+        Insn::CrLogic { d, a, b, .. } => (cr(a / 4) | cr(b / 4) | cr(d / 4), cr(d / 4)),
+        Insn::CrMove { d, s } => (cr(s), cr(d)),
+        Insn::FromCr { d } => (range(CR, CR + 7), r(d)),
+        Insn::ToCr { s, fields } => (r(s), (0..8).filter(|f| fields >> (7 - f) & 1 != 0).fold(0, |x, f| x | cr(f))),
+        Insn::FromSpecial { d, special } => (one(special), r(d)),
+        Insn::ToSpecial { s, special } => (r(s), one(special)),
+        Insn::FromMsr { d } => (one(MSR), r(d)),
+        Insn::Load { d, a, y, update, .. } => (get(a) | get(y), r(d) | up(a, update)),
+        Insn::Store { s, a, y, update, .. } => (r(s) | get(a) | get(y), up(a, update)),
+        Insn::LoadAll { d, a, y } => (get(a) | get(y), range(d.into(), 31)),
+        Insn::StoreAll { s, a, y } => (get(a) | get(y) | range(s.into(), 31), 0),
+        Insn::LoadString { d, a, bytes } => (get(a), string(d, bytes)),
+        Insn::StoreString { s, a, bytes } => (get(a) | string(s, bytes), 0),
+        Insn::LoadPair { d, a, y, gqr, update, .. } => {
+            (get(a) | get(y) | one(GQR + u16::from(gqr)), both(d) | up(a, update))
+        }
+        Insn::StorePair { s, a, y, gqr, one: single, update } => {
+            (get(a) | get(y) | one(GQR + u16::from(gqr)) | if single { h(s) } else { both(s) }, up(a, update))
+        }
+        Insn::LoadReserved { d, a, y } => (get(a) | get(y), r(d) | one(RESERVE) | one(RESERVED)),
+        Insn::StoreReserved { s, a, y } => {
+            (r(s) | get(a) | get(y) | one(RESERVE) | one(RESERVED), one(RESERVE) | cr(0))
+        }
+        Insn::Clear { a, y } => (get(a) | get(y), 0),
+        Insn::LoadFloat { d, a, y, width, update } => {
+            (get(a) | get(y), up(a, update) | if width == Width::Single { both(d) } else { h(d) })
+        }
+        Insn::StoreFloat { s, a, y, update, .. } => (h(s) | get(a) | get(y), up(a, update)),
+        Insn::Float { d, op, from, single } => (float(op, from), if single { both(d) } else { h(d) }),
+        Insn::Pair { d, each } => (float(each[0].0, each[0].1) | float(each[1].0, each[1].1), both(d)),
+        Insn::FloatCompare { field, a, b } => (h(a) | h(b), cr(field)),
+    }
+}
+
+/// The registers that may be read from each instruction on before something writes them, plus any call targets
+/// whose functions may not follow the usual calling convention (hooked, unknown, or compiler register-save helpers).
+fn analyze_liveness(
+    out: &Outline,
+    insn: &dyn Fn(u32) -> Option<Insn>,
+    liveness: Liveness,
+) -> (Map<Place, u128>, Set<u64>) {
+    let (mut live, mut exotic) = (Map::default(), Set::default());
+    if liveness == Liveness::Exact {
+        return (live, exotic);
+    }
+    struct LiveBlock {
+        insns: Vec<(Place, u128, u128)>,
+        to: Vec<usize>,
+        outside: u128,
+    }
+    const MAX_UPDATES: u8 = 8;
+    let starts = out.starts();
+    let index: Map<Place, usize> = starts.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+    // Each block's instructions with their effects; where it goes on in the region; and what is read behind its other ways out.
+    let mut blocks: Vec<LiveBlock> = Vec::with_capacity(starts.len());
+    for &start in starts {
+        let (mut at, mut all, mut to, mut outside) = (start, vec![], vec![], 0u128);
+        loop {
+            let after = Place { pc: (at.pc as u32).wrapping_add(4).into(), ..at };
+            match insn(at.pc as u32).filter(|_| out.contains(at)) {
+                None | Some(Insn::Unknown) => {
+                    outside = u128::MAX;
+                    break;
+                }
+                Some(Insn::Branch { to: dest, link, how, bit }) => {
+                    let (mut reads, mut writes) = (0, 0);
+                    if how & NO_COUNT == 0 {
+                        (reads, writes) = (1u128 << CTR, 1u128 << CTR);
+                    }
+                    if how & ANY == 0 {
+                        reads |= 1u128 << (CR + u16::from(bit / 4));
+                    }
+                    if link {
+                        writes |= 1u128 << LR;
+                    }
+                    // A conditional way out does not certainly write, but the link register is written either way.
+                    let mut add = |place: Place, else_: u128| match index.get(&place) {
+                        Some(&j) => to.push(j),
+                        None => outside |= else_,
+                    };
+                    if how & ALWAYS != ALWAYS {
+                        add(after, u128::MAX);
+                    }
+                    let reason = match dest {
+                        _ if link => Leave::Call(after.pc),
+                        To::Link => Leave::Return,
+                        _ => Leave::Jump,
+                    };
+                    match dest {
+                        To::Pc(pc) => {
+                            let place = Place { pc: pc.into(), ..at };
+                            let place = if link { out.callee(at, pc.into()) } else { place };
+                            // Helpers of the compiler that save/restore registers get their address in r11 and keep all others.
+                            let helper = |i: Insn| match i {
+                                Insn::Unknown => true,
+                                Insn::Load { a, .. }
+                                | Insn::Store { a, .. }
+                                | Insn::LoadFloat { a, .. }
+                                | Insn::StoreFloat { a, .. } => a == Operand::Reg(11),
+                                _ => false,
+                            };
+                            let is_exotic = link && insn(pc).is_none_or(helper);
+                            if is_exotic {
+                                exotic.insert(pc.into());
+                            }
+                            add(place, contract(liveness, reason, is_exotic));
+                        }
+                        _ => {
+                            reads |= 1u128 << if dest == To::Link { LR } else { CTR };
+                            let back = out.back(at).filter(|_| reason == Leave::Return);
+                            if let Some((back, _)) = back {
+                                add(back, u128::MAX);
+                            }
+                            if back.is_none_or(|b| !b.1) {
+                                outside |= contract(liveness, reason, false);
+                            }
+                        }
+                    }
+                    all.push((at, reads, writes));
+                    break;
+                }
+                Some(i) => {
+                    let (reads, writes) = effects(i);
+                    all.push((at, reads, writes));
+                    if let Some(&j) = index.get(&after) {
+                        to.push(j);
+                        break;
+                    }
+                    at = after;
+                }
+            }
+        }
+        blocks.push(LiveBlock { insns: all, to, outside });
+    }
+
+    // Precompute each block's (gen, kill) transfer function once: f(end) = (end & !kill) | gen.
+    // Visiting blocks in reverse forward order (postorder) settles acyclic graphs in one pass and loops in two;
+    // capping updates per block at `MAX_UPDATES` saturates to all-live so compile time is strictly linear in CFG size.
+    let transfer: Vec<(u128, u128)> = blocks
+        .iter()
+        .map(|b| {
+            b.insns.iter().rev().fold((0u128, 0u128), |(gen_bits, kill_bits), &(_, reads, writes)| {
+                ((gen_bits & !writes) | reads, kill_bits | writes)
+            })
+        })
+        .collect();
+    let mut begin = vec![0u128; blocks.len()];
+    let mut updates = vec![0u8; blocks.len()];
+    let mut preds = vec![vec![]; blocks.len()];
+    blocks.iter().enumerate().for_each(|(i, b)| b.to.iter().for_each(|&j| preds[j].push(i)));
+    let (mut work, mut waits): (Vec<usize>, _) = ((0..blocks.len()).collect(), vec![true; blocks.len()]);
+    while let Some(i) = work.pop() {
+        waits[i] = false;
+        let new = if updates[i] >= MAX_UPDATES {
+            u128::MAX
+        } else {
+            let end = blocks[i].to.iter().fold(blocks[i].outside, |x, &j| x | begin[j]);
+            let (gen_bits, kill_bits) = transfer[i];
+            (end & !kill_bits) | gen_bits
+        };
+        if new != begin[i] {
+            updates[i] = updates[i].saturating_add(1);
+            begin[i] = if updates[i] >= MAX_UPDATES { u128::MAX } else { new };
+            for &p in &preds[i] {
+                if !std::mem::replace(&mut waits[p], true) {
+                    work.push(p);
+                }
+            }
+        }
+    }
+    for (i, b) in blocks.iter().enumerate() {
+        let saturated = updates[i] >= MAX_UPDATES;
+        let mut x = if saturated { u128::MAX } else { b.to.iter().fold(b.outside, |x, &j| x | begin[j]) };
+        for &(at, reads, writes) in b.insns.iter().rev() {
+            x = if saturated { u128::MAX } else { (x & !writes) | reads };
+            live.insert(at, x);
+        }
+    }
+    for (i, at) in starts.iter().enumerate() {
+        live.insert(*at, begin[i]);
+    }
+    (live, exotic)
 }
 
 /// For each block of `out`, which floating-point halves are guaranteed to hold a widened single-precision number

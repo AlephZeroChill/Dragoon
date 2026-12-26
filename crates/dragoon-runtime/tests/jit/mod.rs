@@ -270,7 +270,7 @@ impl Runner {
             Why::Left(how) => eval::Exit::Left(how),
             Why::Deadline => eval::Exit::Deadline,
             Why::Guard => eval::Exit::Guard,
-            Why::Check => eval::Exit::Check,
+            Why::Check | Why::Fault => eval::Exit::Check,
             Why::Slow(_) => eval::Exit::Slow,
             Why::Call => unreachable!(),
         }

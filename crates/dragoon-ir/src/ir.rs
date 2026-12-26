@@ -605,6 +605,8 @@ pub struct Function {
     pub begins: Vec<Option<Spot>>,
     /// Those of which nobody knows whether they ever run: see [`Self::note`]. Empty if nobody wants to know.
     pub notes: Vec<Option<Note>>,
+    /// True if the decoder used [`crate::Builder::live`] to omit dead registers from snapshots and `sync`s.
+    pub partial_exits: bool,
 }
 
 impl Function {

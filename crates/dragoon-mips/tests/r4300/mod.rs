@@ -809,7 +809,7 @@ impl Jit {
                         careful = false;
                         continue;
                     }
-                    Why::Check => {
+                    Why::Check | Why::Fault => {
                         self.totals.failed += 1;
                         careful = true;
                         continue;

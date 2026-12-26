@@ -591,6 +591,10 @@ impl Inner {
                     self.check_failed(at(layout.pc));
                     kind = Kind::Careful;
                 }
+                Why::Fault => {
+                    self.faulted(at(layout.pc));
+                    kind = Kind::Careful;
+                }
                 Why::Guard => {
                     let now = at(layout.pc);
                     let outdated = self.outdated(now, &unsafe { self.decoder.context(state) });

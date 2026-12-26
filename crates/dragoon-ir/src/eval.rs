@@ -360,7 +360,8 @@ fn fair(g: &Guest, acc: Access, (base, offset): (u64, i32), known: Known) -> boo
     let s = &g.spaces[acc.space.0 as usize];
     let addr = s.addr.cut(base.wrapping_add(offset as u64));
     if s.guarded && known != Known::Fast {
-        return addr.is_multiple_of(s.align(acc.bytes).into()) && near(base, offset);
+        let in_reach = if s.addr == Type::I32 { offset.unsigned_abs() < 1 << 30 } else { near(base, offset) };
+        return addr.is_multiple_of(s.align(acc.bytes).into()) && in_reach;
     }
     plain(g, acc, addr).is_some()
 }

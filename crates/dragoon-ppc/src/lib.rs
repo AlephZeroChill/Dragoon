@@ -25,7 +25,7 @@ mod lift;
 use dragoon_ir::Guest;
 use dragoon_ir::guest::*;
 use dragoon_ir::ir::Type;
-pub use lift::lift;
+pub use lift::{DEAD_AT_CALL, DEAD_AT_RETURN, Liveness, lift, lift_with};
 
 /// The reason in `Leave::Stop` when the emulator must run the next instruction.
 pub const INTERPRET: u32 = 0;

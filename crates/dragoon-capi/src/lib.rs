@@ -11,6 +11,8 @@ mod ppc;
 pub use arm64::*;
 use dragoon_engine::{Begin, Config, Decoder, Engine, Event, Fetch, Hook, Replacement};
 use dragoon_ir::Shape;
+use dragoon_runtime::faults::Guarded;
+use dragoon_runtime::os::Sparse;
 use dragoon_runtime::{Direct, Exit, Handlers, Layout, Links, Loaded, Why};
 use dragoon_x64::{Compiler, Pipe, Quick, Tuning};
 pub use ppc::*;
@@ -53,6 +55,7 @@ pub struct Options {
     pub uncounted: bool,
     pub begin: Option<Begin>,
     pub isolated: bool,
+    pub liveness: u32,
 }
 
 /// `dragoon_event`.
@@ -231,6 +234,8 @@ struct SlowHandlers {
     store: Option<SlowStore>,
     fast_store: Option<FastStore>,
     pipe: Option<Pipe>,
+    low: Option<i32>,
+    leave_on_fault: bool,
 }
 
 /// Like [`x64`], with optional slow-path load and store callbacks for checked memory spaces.
@@ -258,7 +263,13 @@ fn x64_slow(
         Some(_) => Handlers { load: capi_slow_load, store: capi_slow_store, helpers },
         None => Handlers { load: no_load, store: no_store, helpers },
     };
-    let quick = slow.as_ref().map(|s| Quick { user: options.user as usize, store: s.fast_store, pipe: s.pipe });
+    let quick = slow.as_ref().map(|s| Quick {
+        user: options.user as usize,
+        store: s.fast_store,
+        pipe: s.pipe,
+        low: s.low,
+        leave_on_fault: s.leave_on_fault,
+    });
     let quick = quick.unwrap_or_default();
     let config = Config {
         layout: layout.clone(),
@@ -431,4 +442,56 @@ pub extern "C" fn dragoon_get_stats(engine: &Engine) -> Stats {
 #[unsafe(no_mangle)]
 pub extern "C" fn dragoon_whose(engine: &Engine, code: *const c_void) -> u64 {
     engine.whose(code as usize).unwrap_or(u64::MAX)
+}
+
+/// Guarded plain memory for a 32-bit space.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_guarded_new(size: usize, check_value: u32) -> *mut Guarded {
+    Box::into_raw(Box::new(Guarded::for_32bit(size, check_value)))
+}
+
+/// First byte of guarded plain memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_guarded_start(memory: &Guarded) -> *mut u8 {
+    memory.start()
+}
+
+/// Fixed address below 2 GiB, or 0 if placed in high memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_guarded_low(memory: &Guarded) -> u32 {
+    memory.low().map_or(0, |v| v as u32)
+}
+
+/// Releases guarded memory.
+///
+/// # Safety
+/// See `dragoon.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dragoon_guarded_free(memory: *mut Guarded) {
+    if !memory.is_null() {
+        drop(unsafe { Box::from_raw(memory) });
+    }
+}
+
+/// Zeroed sparse memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_sparse_new(size: usize) -> *mut Sparse {
+    Box::into_raw(Box::new(Sparse::new(size)))
+}
+
+/// First byte of sparse memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_sparse_start(memory: &Sparse) -> *mut u8 {
+    memory.start()
+}
+
+/// Releases sparse memory.
+///
+/// # Safety
+/// See `dragoon.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dragoon_sparse_free(memory: *mut Sparse) {
+    if !memory.is_null() {
+        drop(unsafe { Box::from_raw(memory) });
+    }
 }

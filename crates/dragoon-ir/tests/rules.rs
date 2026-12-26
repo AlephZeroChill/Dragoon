@@ -362,6 +362,83 @@ fn margins_end() {
     assert!(!space.in_margin(i32::MIN) && !space.in_margin(i32::MAX));
 }
 
+#[test]
+fn partial_exits_and_live_masks() {
+    let g = guest();
+    let acc = Access { space: SpaceId(0), bytes: 4, big: true, signed: false };
+
+    // 1. Without `live()`, `partial_exits` stays false and dirty registers appear at every exit.
+    let mut b = Builder::new(&g, 0x1000);
+    let c1 = b.iconst(Type::I32, 11);
+    let c2 = b.iconst(Type::I32, 22);
+    b.write(Reg(3), c1);
+    b.write(Reg(4), c2);
+    b.leave(Leave::Return);
+    let exact = b.finish();
+    assert!(!exact.partial_exits);
+    let Term::Leave(_, s) = exact.blocks[0].term else { unreachable!() };
+    assert_eq!(exact.snap(s).1.iter().map(|&(r, _)| r).collect::<Vec<_>>(), vec![Reg(3), Reg(4)]);
+    verify(&g, &exact).unwrap();
+
+    // 2. With `live()`, changing the mask between two exits in the same block invalidates the cached map,
+    //    omitted registers drop from later exits, and `call()` still writes back every dirty register.
+    let mut b = Builder::new(&g, 0x1000);
+    let addr = b.read(Reg(5));
+    let v3 = b.iconst(Type::I32, 33);
+    let v4 = b.iconst(Type::I32, 44);
+    b.write(Reg(3), v3);
+    b.write(Reg(4), v4);
+    b.live((1 << 3) | (1 << 4));
+    let _ = b.load(acc, Type::I32, addr, 0);
+    b.live(1 << 4); // r3 is now dead; must not reuse the cached map from the load.
+    let _ = b.load(acc, Type::I32, addr, 4);
+    let _ = b.call(HelperId(0), &[addr]); // Helper call must still flush both r3 and r4.
+    let v3b = b.iconst(Type::I32, 333);
+    let v4b = b.iconst(Type::I32, 444);
+    b.write(Reg(3), v3b);
+    b.write(Reg(4), v4b);
+    b.live(1 << 4);
+    let next = b.block();
+    b.jump(next);
+    b.switch(next);
+    // `dirty_at_entry` carries r3 and r4 into `next`, and `live(1 << 4)` filters out r3.
+    b.leave(Leave::Return);
+    let f = b.finish();
+    assert!(f.partial_exits);
+    verify(&g, &f).unwrap();
+    let maps: Vec<Vec<Reg>> = f.blocks[0]
+        .insts
+        .iter()
+        .filter_map(|&v| f.inst(v).op.exit())
+        .map(|s| f.snap(s).1.iter().map(|&(r, _)| r).collect())
+        .collect();
+    assert_eq!(maps[0], vec![Reg(3), Reg(4)], "first load keeps r3 and r4");
+    assert_eq!(maps[1], vec![Reg(4)], "second load drops dead r3 after live mask changes");
+    assert_eq!(maps[2], vec![Reg(3), Reg(4)], "helper call flushes every dirty register");
+    let Term::Leave(_, s_end) = f.blocks[1].term else { unreachable!() };
+    assert_eq!(f.snap(s_end).1.iter().map(|&(r, _)| r).collect::<Vec<_>>(), vec![Reg(4)]);
+
+    // 3. Omitting a dirty register from `sync` before a block that does `Get` of it must fail verification.
+    let mut b = Builder::new(&g, 0x1000);
+    let addr = b.read(Reg(5));
+    let v3 = b.iconst(Type::I32, 55);
+    b.write(Reg(3), v3);
+    b.live(1 << 3);
+    let _ = b.load(acc, Type::I32, addr, 0);
+    b.live(0); // Bug: omits dirty r3 from `sync` even though `b1` will reload r3 with `Get`.
+    b.sync();
+    let b1 = b.block();
+    b.reload(b1);
+    b.jump(b1);
+    b.switch(b1);
+    let _ = b.read(Reg(3));
+    b.live(u128::MAX);
+    b.leave(Leave::Return);
+    let broken = b.finish();
+    let err = verify(&g, &broken).expect_err("omitted dirty register read via Get must fail verify");
+    assert!(err.contains("reads a dirty register"), "got {err}");
+}
+
 /// Which blocks ever run: parts of an instruction go with what comes before them.
 #[test]
 fn notes_on_blocks() {

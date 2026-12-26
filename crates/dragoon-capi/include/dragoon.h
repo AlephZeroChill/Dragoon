@@ -15,6 +15,12 @@ extern "C" {
 /* Compiles, keeps, links and runs guest code. */
 typedef struct dragoon_engine dragoon_engine;
 
+/* Guarded plain memory surrounded by inaccessible pages. */
+typedef struct dragoon_guarded dragoon_guarded;
+
+/* Sparse zeroed memory whose untouched pages take no physical memory. */
+typedef struct dragoon_sparse dragoon_sparse;
+
 /* Where the emulator's state structure has what the engine needs, as byte offsets. */
 typedef struct dragoon_layout {
     int32_t cycles;   /* uint64_t: cycles so far, below 2^63 */
@@ -30,6 +36,20 @@ typedef struct dragoon_layout {
 } dragoon_layout;
 
 #define DRAGOON_NO_NEXT UINT64_MAX
+
+/* Which registers compiled code may skip writing back to the guest state when nothing will read them. */
+typedef enum dragoon_liveness {
+    /* Default: write back every changed register at every exit and sync (exact guest state everywhere). */
+    DRAGOON_LIVE_EXACT = 0,
+    /* Omit registers that later instructions in the same region are sure to overwrite before reading.
+     * Requires that slow paths, hooks, and self-modifying stores do not observe omitted dead registers. */
+    DRAGOON_LIVE_REGION = 1,
+    /* As DRAGOON_LIVE_REGION, and also assume guest functions and hooks follow the guest calling convention:
+     * for 32-bit PowerPC, r0, cr0, cr5..cr7, ca, ctr, f0, f9..f13 are dead at calls, and r0, r5..r12, cr0, cr1,
+     * cr5..cr7, ca, ctr, lr, f0, f2..f13 are dead at returns (direct calls to hooked, unknown, or r11-based
+     * register-save helpers keep all registers live). */
+    DRAGOON_LIVE_CALLING = 2,
+} dragoon_liveness;
 
 typedef struct dragoon_options {
     dragoon_layout layout;
@@ -53,6 +73,9 @@ typedef struct dragoon_options {
     /* True if no other thread or device modifies plain memory while dragoon_run is running (single core, taking turns, or
      * rounds between polls). Lets Dragoon forward fast stores to later fast loads in the same block. */
     bool isolated;
+    /* dragoon_liveness (default DRAGOON_LIVE_EXACT = 0). Off by default: omitting dead registers means dead
+     * registers in the guest state may hold stale values at exits. */
+    uint32_t liveness;
 } dragoon_options;
 
 /* Why dragoon_run came back. The state is exact. */
@@ -159,7 +182,15 @@ typedef struct dragoon_ppc_registers {
  * when `(address & check_mask) == check_value`, touching `memory + (address & offset_mask)`. Everything else calls `load` or
  * `store` without leaving compiled code, or leaves with DRAGOON_INTERPRET if NULL. `dirty` may be NULL. When `has_msr` is set,
  * `mfmsr` and EE-only `mtmsr` run in compiled code using the 32-bit MSR at `msr` (stopping with DRAGOON_INTERPRET if any
- * non-EE bit changes, or if EE goes 0 -> 1 while `has_pending` is false or the 32-bit flag at `pending` is nonzero). */
+ * non-EE bit changes, or if EE goes 0 -> 1 while `has_pending` is false or the 32-bit flag at `pending` is nonzero).
+ *
+ * When `guarded` is set, compiled code omits range checks for checked RAM accesses and lets hardware faults catch wrong
+ * addresses (installing Dragoon's fault handler and learning on the first fault). Requires a single-piece window with
+ * `check_value <= 0x80000000`, `memory` backed by `dragoon_guarded_new`, and any `dirty` table in the state structure
+ * (`!dirty_in_memory`) sized for all 4 GiB of addresses plus one entry.
+ *
+ * When `low` is nonzero, it is the fixed host address below 2 GiB of `memory` (from `dragoon_guarded_low`), letting x86-64
+ * address RAM directly without a base register. */
 typedef struct dragoon_ppc_memory {
     uint32_t check_mask;
     uint32_t check_value;
@@ -174,6 +205,8 @@ typedef struct dragoon_ppc_memory {
     uint32_t msr;
     bool has_pending;
     uint32_t pending;
+    bool guarded;
+    uint32_t low;
 } dragoon_ppc_memory;
 
 /* An engine for such a processor. Every address is plain memory, in one window of 4 GiB. `estimates` are what fres and
@@ -293,6 +326,25 @@ dragoon_stats dragoon_get_stats(const dragoon_engine *engine);
 
 /* The first pc of the region with this machine code, or UINT64_MAX. For crash reports. */
 uint64_t dragoon_whose(const dragoon_engine *engine, const void *code);
+
+/* Zeroed memory of `size` bytes (a nonzero multiple of 4096) for a 32-bit guarded space starting at `check_value`, surrounded
+ * by inaccessible guard pages. Tries to place it below 2 GiB so x86-64 can drop the memory base register, falling back to
+ * high memory if that address space is unavailable. */
+dragoon_guarded *dragoon_guarded_new(size_t size, uint32_t check_value);
+/* The first byte of plain memory. */
+uint8_t *dragoon_guarded_start(const dragoon_guarded *memory);
+/* The fixed host address below 2 GiB if placed in low memory, or 0 otherwise. */
+uint32_t dragoon_guarded_low(const dragoon_guarded *memory);
+/* Releases guarded memory. No engine may still use it. */
+void dragoon_guarded_free(dragoon_guarded *memory);
+
+/* Zeroed sparse memory of `size` bytes (a multiple of 4096). Untouched pages take no physical memory. Suitable for a 4 GiB
+ * dirty-mark table placed directly after the guest state structure. */
+dragoon_sparse *dragoon_sparse_new(size_t size);
+/* The first byte of sparse memory. */
+uint8_t *dragoon_sparse_start(const dragoon_sparse *memory);
+/* Releases sparse memory. */
+void dragoon_sparse_free(dragoon_sparse *memory);
 
 #ifdef __cplusplus
 }

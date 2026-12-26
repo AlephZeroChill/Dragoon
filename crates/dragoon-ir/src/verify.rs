@@ -303,9 +303,11 @@ impl<'a> Verifier<'a> {
         Ok(())
     }
 
-    /// A register that one exit lists as dirty stays dirty until a call syncs the state, so every later exit must list
-    /// it too, and nothing may read it back from the state.
+    /// A register that one exit lists as dirty stays dirty until a call or `sync` writes it back to the state, so every
+    /// later exit must list it too (unless `partial_exits` permits omitting dead registers), and nothing may read a dirty
+    /// register back from the state.
     fn dirty(&self) -> Result<(), String> {
+        let partial = self.f.partial_exits;
         let mut entry: Vec<Vec<Reg>> = vec![vec![]; self.f.blocks.len()];
         let mut work = self.cfg.order.clone();
         work.reverse();
@@ -314,13 +316,21 @@ impl<'a> Verifier<'a> {
             let data = &self.f.blocks[b];
             let exit = |s, now: &mut Vec<Reg>| {
                 let map = self.f.snap(s).1;
-                if let Some(r) = now.iter().find(|r| map.binary_search_by_key(*r, |x| x.0).is_err()) {
-                    return Err(format!(
-                        "b{b}: s{} does not list {}, which is dirty",
-                        s.0, self.g.regs[r.0 as usize].name
-                    ));
+                if partial {
+                    for &(r, _) in map {
+                        if let Err(i) = now.binary_search(&r) {
+                            now.insert(i, r);
+                        }
+                    }
+                } else {
+                    if let Some(r) = now.iter().find(|r| map.binary_search_by_key(*r, |x| x.0).is_err()) {
+                        return Err(format!(
+                            "b{b}: s{} does not list {}, which is dirty",
+                            s.0, self.g.regs[r.0 as usize].name
+                        ));
+                    }
+                    *now = map.iter().map(|x| x.0).collect();
                 }
-                *now = map.iter().map(|x| x.0).collect();
                 Ok(())
             };
             for &v in &data.insts {
@@ -329,6 +339,15 @@ impl<'a> Verifier<'a> {
                     exit(s, &mut now)?;
                 }
                 match op {
+                    Op::Call { helper, exit, .. } if partial => {
+                        let map = self.f.snap(exit).1;
+                        let writes = &self.g.helpers[helper.0 as usize].writes;
+                        now.retain(|r| map.binary_search_by_key(r, |x| x.0).is_err() && !writes.contains(r));
+                    }
+                    Op::Sync { exit } if partial => {
+                        let map = self.f.snap(exit).1;
+                        now.retain(|r| map.binary_search_by_key(r, |x| x.0).is_err());
+                    }
                     Op::Call { .. } | Op::Sync { .. } => now.clear(),
                     Op::Get(r) => check!(!now.contains(&r), "b{b}: v{} reads a dirty register", v.0),
                     _ => {}

@@ -385,3 +385,108 @@ fn merged_checks_change_nothing() {
     println!("{known} accesses share checks; {passed} runs passed, {failed} left at one; {wrong} addresses were wrong");
     assert!(known > 40_000 && passed > 50_000 && failed > 50_000 && wrong > 10_000);
 }
+
+#[test]
+fn guarded_32bit_space_and_checks() {
+    let state_dirty = Some(ByteMap { base: Base::State, offset: 0, shift: 9, beyond: 0 });
+    let mem_dirty = Some(ByteMap { base: Base::Memory, offset: 0, shift: 9, beyond: 0 });
+    let make_space = |check_mask, check_value, offset_mask, unaligned, dirty| Space {
+        name: "ram32".into(),
+        addr: Type::I32,
+        check_mask,
+        check_value,
+        offset_mask,
+        storage: Storage::Bytes,
+        unaligned,
+        margin: false,
+        guarded: true,
+        dirty,
+        protect: None,
+    };
+
+    // Guardability rules for 32-bit spaces.
+    assert!(make_space(0xfc00_0000, 0x8000_0000, 0x03ff_ffff, true, state_dirty).guardable());
+    assert!(make_space(0xfc00_0000, 0x0000_0000, 0x03ff_ffff, false, state_dirty).guardable());
+    assert!(!make_space(0xfc00_0000, 0xc000_0000, 0x03ff_ffff, true, state_dirty).guardable());
+    assert!(!make_space(0xfc00_0000, 0x8000_0000, 0x03ff_ffff, true, mem_dirty).guardable());
+    assert!(!make_space(0, 0, 0x03ff_ffff, true, state_dirty).guardable());
+    assert!(!make_space(0xfc00_0000, 0x8000_0010, 0x03ff_ffff, true, state_dirty).guardable());
+
+    // Build a region on a 32-bit guarded space for both unaligned and aligned modes.
+    for unaligned in [true, false] {
+        let s = make_space(0xffff_fc00, 0x8000_0000, 0x3ff, unaligned, state_dirty);
+        let g = Guest {
+            regs: vec![
+                RegDesc { name: "r0".into(), ty: Type::I32, offset: 0 },
+                RegDesc { name: "r1".into(), ty: Type::I32, offset: 8 },
+            ],
+            spaces: vec![s],
+            ..Default::default()
+        };
+        let mut b = Builder::new(&g, 0);
+        let acc = Access { space: SpaceId(0), bytes: 4, big: true, signed: false };
+        b.at(0);
+        let p = b.read(Reg(0));
+        let v = b.load(acc, Type::I32, p, 4);
+        b.at(4);
+        b.store(acc, p, 8, v);
+        b.at(8);
+        b.store(acc, p, 12, v);
+        b.at(12);
+        b.store(acc, p, 16, v);
+        b.at(16);
+        let v2 = b.load(acc, Type::I32, p, 20); // will be marked own
+        b.write(Reg(1), v2);
+        b.at(20);
+        b.leave(Leave::Stop(1));
+        let plain = b.finish();
+        verify(&g, &plain).unwrap();
+
+        let mut merged = plain.clone();
+        assert!(merge(&g, &mut merged, &|pc| pc == 16));
+        verify(&g, &merged).unwrap();
+
+        let checks: Vec<Ask> = merged
+            .insts
+            .iter()
+            .filter_map(|i| match i.op {
+                Op::Check { ask, .. } => Some(ask),
+                _ => None,
+            })
+            .collect();
+        assert!(!checks.contains(&Ask::Near), "32-bit guarded space must never emit Ask::Near: {checks:?}");
+        assert_eq!(checks.contains(&Ask::Align), !unaligned, "Ask::Align mismatch for unaligned={unaligned}");
+
+        // The unmerged access at pc=16 stays Known::Nothing; the guarded load is Known::Address, and the three stores
+        // share a merged table check so they become Known::Marked.
+        let mut knowns = vec![];
+        for i in &merged.insts {
+            if let Op::Load { known, .. } | Op::Store { known, .. } = i.op {
+                knowns.push(known);
+            }
+        }
+        assert_eq!(knowns, vec![Known::Address, Known::Marked, Known::Marked, Known::Marked, Known::Nothing]);
+
+        // Verify execution parity for valid, misaligned, and out-of-window addresses.
+        let run_at = |addr: u64| {
+            let mut m1 = Machine {
+                regs: vec![addr, 0],
+                deadline: 100,
+                spaces: vec![Memory { bytes: vec![0xab; 0x400], dirty: vec![0; 2], ..Default::default() }],
+                ..Default::default()
+            };
+            let mut m2 = m1.clone();
+            let (mut l1, mut l2) = (Log::default(), Log::default());
+            let e1 = run(&g, &plain, &mut m1, &mut l1);
+            let e2 = run(&g, &merged, &mut m2, &mut l2);
+            if !unaligned && !addr.is_multiple_of(4) {
+                assert_eq!(e2, Exit::Check);
+            } else {
+                assert_eq!((e1, m1.regs, l1), (e2, m2.regs, l2));
+            }
+        };
+        run_at(0x8000_0020);
+        run_at(0x8000_0022);
+        run_at(0xcc00_4000);
+    }
+}

@@ -2,7 +2,7 @@
 
 use dragoon_ir::checks::merge;
 use dragoon_ir::eval::{Host, Machine, Memory, Slow, run};
-use dragoon_ir::forward::forward;
+use dragoon_ir::forward::{forward, forward_guarded};
 use dragoon_ir::guest::*;
 use dragoon_ir::ir::*;
 use dragoon_ir::verify::verify;
@@ -459,4 +459,132 @@ fn random_programs_match_eval() {
             "expected forwarding to fire frequently (unaligned={unaligned}, got {forwarded_any})"
         );
     }
+}
+
+#[test]
+fn forward_guarded_preserves_faulting_known_and_respects_protect() {
+    let make_guest = |protect: bool| {
+        let ty = |i| if matches!(i, 6..9) { Type::I64 } else { Type::I32 };
+        let reg = |i: u32| RegDesc { name: format!("r{i}"), ty: ty(i), offset: i * 8 };
+        let dirty = Some(ByteMap { base: Base::State, offset: 0, shift: 4, beyond: 0 });
+        let prot = protect.then_some(ByteMap { base: Base::State, offset: 0, shift: 5, beyond: 0 });
+        let s0 = Space {
+            name: "ram".into(),
+            addr: Type::I32,
+            check_mask: Type::I32.cut(!(SIZE - 1)),
+            check_value: START,
+            offset_mask: SIZE - 1,
+            storage: Storage::Bytes,
+            unaligned: true,
+            margin: false,
+            guarded: true,
+            dirty,
+            protect: prot,
+        };
+        Guest { regs: (0..10).map(reg).collect(), spaces: vec![s0], ..Default::default() }
+    };
+
+    let build = |g: &Guest| {
+        let mut b = Builder::new(g, 0);
+        let b1 = b.block();
+        let acc4 = Access { space: SpaceId(0), bytes: 4, big: true, signed: false };
+        let acc8 = Access { space: SpaceId(0), bytes: 8, big: true, signed: false };
+        b.at(0);
+        let p = b.read(Reg(0));
+        let x = b.read(Reg(3));
+        let y = b.read(Reg(4));
+        // Full 32+32 -> 64 and exact reload in block 0.
+        b.store(acc4, p, 8, x);
+        b.store(acc4, p, 12, y);
+        let full = b.load(acc8, Type::I64, p, 8);
+        b.write(Reg(6), full);
+        // Half-hit: only offset 24 stored in block 0, offset 28 must synthesize a Known::Address load!
+        b.store(acc4, p, 24, x);
+        let half = b.load(acc8, Type::I64, p, 24);
+        b.write(Reg(7), half);
+        // Store at offset 40 in block 0; cross-block 64-bit load at offset 40 in block 1!
+        b.store(acc4, p, 40, y);
+        b.jump(b1);
+        b.switch(b1);
+        b.at(4);
+        let cross = b.load(acc8, Type::I64, p, 40);
+        b.write(Reg(8), cross);
+        b.at(8);
+        b.leave(Leave::Stop(1));
+        b.finish()
+    };
+
+    // Unprotected guarded space: plain `forward()` must NOT touch it, `forward_guarded()` MUST forward
+    // and keep `Known::Address` on every synthesized/split load!
+    let g = make_guest(false);
+    let mut base = build(&g);
+    merge(&g, &mut base, &|_| false);
+    verify(&g, &base).unwrap();
+
+    let mut plain_fwd = base.clone();
+    assert!(!forward(&g, &mut plain_fwd), "plain forward() must not forward guarded loads");
+
+    let mut guarded_fwd = base.clone();
+    assert!(forward_guarded(&g, &mut guarded_fwd), "forward_guarded() should forward unprotected guarded accesses");
+    verify(&g, &guarded_fwd).unwrap();
+
+    // Every remaining load must be Known::Address (never upgraded to Known::Fast, which would drop faulting!).
+    let loads: Vec<(u8, Known)> = guarded_fwd
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|&v| match guarded_fwd.inst(v).op {
+            Op::Load { acc, known, .. } => Some((acc.bytes, known)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(loads.len(), 3, "expected 1 half-hit load + 2 cross-block split loads, got {loads:?}");
+    assert!(loads.iter().all(|&(b, k)| b == 4 && k == Known::Address), "expected 4-byte Known::Address: {loads:?}");
+
+    // Differential check against eval on both valid RAM and faulting MMIO (Slow::Leave).
+    struct LeaveHost {
+        stores: Vec<(u8, u64, u64)>,
+    }
+    impl Host for LeaveHost {
+        fn load(&mut self, _: &mut Machine, _: Access, _: u64) -> Slow<u64> {
+            Slow::Leave
+        }
+        fn store(&mut self, _: &mut Machine, _: Access, _: u64, _: u64) -> Slow<()> {
+            Slow::Leave
+        }
+        fn stored(&mut self, acc: Access, addr: u64, val: u64) {
+            self.stores.push((acc.bytes, addr, val));
+        }
+        fn call(&mut self, _: &mut Machine, _: HelperId, _: &[u64]) -> u64 {
+            0
+        }
+        fn assumed(&mut self, _: u64) -> u64 {
+            0
+        }
+    }
+    for base_addr in [START + 0x80, 0xcc00_4000] {
+        let mut m1 = Machine {
+            regs: vec![base_addr, 0, 0, 0x1122_3344, 0x5566_7788, 0, 0, 0, 0, 0],
+            deadline: 100,
+            spaces: vec![Memory {
+                bytes: (0..SIZE as usize).map(|i| (i * 7) as u8).collect(),
+                dirty: vec![0; (SIZE >> 4) as usize],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut m2 = m1.clone();
+        let (mut h1, mut h2) = (LeaveHost { stores: vec![] }, LeaveHost { stores: vec![] });
+        let e1 = run(&g, &base, &mut m1, &mut h1);
+        let e2 = run(&g, &guarded_fwd, &mut m2, &mut h2);
+        assert_eq!((e1, &m1.regs, &m1.spaces[0].bytes, &h1.stores), (e2, &m2.regs, &m2.spaces[0].bytes, &h2.stores));
+    }
+
+    // Protected guarded space: forward_guarded must refuse to forward protected stores.
+    let g_prot = make_guest(true);
+    let mut base_prot = build(&g_prot);
+    merge(&g_prot, &mut base_prot, &|_| false);
+    verify(&g_prot, &base_prot).unwrap();
+    let mut fwd_prot = base_prot.clone();
+    assert!(!forward_guarded(&g_prot, &mut fwd_prot), "protected guarded space must not forward");
 }

@@ -320,7 +320,11 @@ impl Inner {
                     if self.setup.guest.spaces.iter().any(merges) {
                         dragoon_ir::checks::merge(&self.setup.guest, &mut f, &|at| alone.unmerged.contains(&at));
                         if self.config.isolated {
-                            dragoon_ir::forward::forward(&self.setup.guest, &mut f);
+                            if self.setup.guest.spaces.iter().any(|s| s.guarded) {
+                                dragoon_ir::forward::forward_guarded(&self.setup.guest, &mut f);
+                            } else {
+                                dragoon_ir::forward::forward(&self.setup.guest, &mut f);
+                            }
                         }
                     }
                     if let Some(least) = self.config.polls.filter(|_| self.config.layout.counts) {
@@ -640,6 +644,24 @@ impl Inner {
                 alone.version += 1;
                 alone.unmerged.insert(pc);
             }
+            let gone = shared.from(pc, pc);
+            self.remove(shared, gone);
+        }
+    }
+
+    /// Records a guarded memory fault at `pc`. Immediately marks `pc` unmerged and drops regions containing it so future
+    /// executions use a software check (and any quick store/pipe path) instead of taking repeated page faults.
+    pub(crate) fn faulted(&self, pc: u64) {
+        let shared = &mut *self.shared.lock().unwrap();
+        let inserted = {
+            let mut alone = self.alone.write().unwrap();
+            let inserted = alone.unmerged.insert(pc);
+            if inserted {
+                alone.version += 1;
+            }
+            inserted
+        };
+        if inserted {
             let gone = shared.from(pc, pc);
             self.remove(shared, gone);
         }

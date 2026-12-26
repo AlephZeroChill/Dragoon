@@ -129,6 +129,8 @@ pub(crate) struct Cold {
     pub cycles: u32,
     /// Whether the region has given its extra stack space back already.
     pub done: bool,
+    /// Whether this exit belongs to a faulting guarded memory access.
+    pub faults: bool,
     /// Where to continue, from the start of the region.
     pub resume: u32,
 }
@@ -265,11 +267,16 @@ unsafe extern "sysv64" fn slow(frame: *mut Frame) -> usize {
         },
     };
     let exit = unsafe { &mut *exit };
-    exit.why = why;
+    exit.why = if c.faults && t.setup.quick.leave_on_fault { Why::Fault } else { why };
     exit.pc = Some(get(c.pc));
     exit.next = Some(next);
     exit.cycles = c.cycles;
     let exit = &*exit;
+    if c.faults && t.setup.quick.leave_on_fault {
+        unsafe { exit.apply(state, layout) };
+        f.int[RSP as usize] = stack as u64;
+        return 0;
+    }
 
     let address = |acc: Access, base, offset: i32| {
         guest.spaces[acc.space.0 as usize].addr.cut(get(base).wrapping_add(offset as u64))
@@ -284,7 +291,7 @@ unsafe extern "sysv64" fn slow(frame: *mut Frame) -> usize {
             (r.leave == 0).then_some(Some((result, to.cut(x))))
         }
         Kind::Store { acc, base, offset, value, .. } => {
-            if t.setup.quick.store.is_some() && !guest.spaces[acc.space.0 as usize].guarded {
+            if t.setup.quick.store.is_some() && !c.faults {
                 // The region has called the quick store, which asked to leave.
                 unsafe { exit.apply(state, layout) };
                 None
@@ -477,7 +484,9 @@ pub(crate) fn stubs(s: &Own, bias: i64, memory: &mut Memory) -> (Entry, Stubs) {
     } else {
         a.alu_imm(Alu::Sub, true, Rm::R(RSP), FRAME);
     }
-    if let Some(&offset) = s.layout.bases.first() {
+    if s.quick.low.is_none()
+        && let Some(&offset) = s.layout.bases.first()
+    {
         a.imm(TEMP, bias as u64);
         a.load(true, RAM, state(offset));
         a.alu(Alu::Add, true, RAM, TEMP);

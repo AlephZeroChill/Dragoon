@@ -380,7 +380,7 @@ BUGS = [
     ("x64: patched jump forgets the registers", "x64/emit", "self.write(s, regs, TEMP, back);", "let _ = back.map(|x| self.asm().imm(TEMP, x));"),
     ("x64: patched jump forgets pending cycles", "x64/emit", "self.write(s, regs, TEMP, back);\n            self.tick(snap.cycles);", "self.write(s, regs, TEMP, back);"),
     ("x64: patched jump keeps a deeper frame", "x64/emit", "give_back(self.asm());\n            let at = match back {", "let at = match back {"),
-    ("x64: frame given back twice", "x64/emit", "done: true, resume: 0", "done: false, resume: 0"),
+    ("x64: frame given back twice", "x64/emit", "done: true, faults: false, resume: 0", "done: false, faults: false, resume: 0"),
     ("x64: linked call notes no pc", "x64/emit", "self.write(s, regs, TEMP, back);", "self.write(s, regs, TEMP, None);"),
     ("x64: computed call notes no pc", "x64/emit", "self.write(s, regs, RAX, back);", "self.write(s, regs, RAX, None);"),
     ("x64: calls are forgotten at once", "x64/emit", "a.test_bit(RSP, DEEP);", "a.test_bit(RSP, 3);"),
@@ -712,9 +712,26 @@ BUGS = [
     ("forward: swaps big-endian 32+32 halves", "ir/forward", "let (hi, lo) = if acc.big { (e0, e1) } else { (e1, e0) };", "let (hi, lo) = (e1, e0);"),
     ("forward: unaligned shift=24 skips 32-bit mask", "ir/forward", "if cur_ty == load_ty && !signed && shift == 32 {", "if cur_ty == load_ty && !signed {"),
     ("forward: cross-block split swaps halves", "ir/forward", "if acc.big { ((a0, Type::I32), (a1, Type::I32)) } else { ((a1, Type::I32), (a0, Type::I32)) };", "((a1, Type::I32), (a0, Type::I32));"),
-    ("forward: half-hit loads wrong offset", "ir/forward", "Op::Load { acc: half_acc, base, offset: hi_offset, known: Known::Fast, exit }", "Op::Load { acc: half_acc, base, offset, known: Known::Fast, exit }"),
+    ("forward: half-hit loads wrong offset", "ir/forward", "Op::Load { acc: half_acc, base, offset: hi_offset, known, exit }", "Op::Load { acc: half_acc, base, offset, known, exit }"),
     ("forward: 64-bit low half drops 32-bit mask", "ir/forward", "None => {\n            let mask = push_inst(f, out, Op::Const(0xffff_ffff), Type::I64);\n            push_inst(f, out, Op::Bin(Bin::And, lo, mask), Type::I64)\n        }", "None => lo,"),
-    ("forward: trusts Known::Address store on protected space", "ir/forward", "known == Known::Fast || (known == Known::Address && !s.guarded && s.protect.is_none())", "known == Known::Fast || known == Known::Address"),
+    ("forward: trusts Known::Address store on protected space", "ir/forward", "|| (known == Known::Address && !s.guarded && s.protect.is_none())\n        || (faults_leave && s.guarded && s.protect.is_none() && known != Known::Nothing)", "|| known == Known::Address || known == Known::Marked"),
+    ("liveness: builder skips live mask in exit", "ir/builder", "s.dirty[r] && (r >= 128 || live >> r & 1 != 0)", "s.dirty[r]"),
+    ("liveness: builder reuses cached map across live change", "ir/builder", "if s.map.is_some_and(|m| m.1 != live) {\n            s.map = None;\n        }", ""),
+    ("liveness: builder filters helper call exit", "ir/builder", "let exit = self.exit_live(u128::MAX);", "let exit = self.exit();"),
+    ("liveness: verifier clears omitted dirty register at sync", "ir/verify", "now.retain(|r| map.binary_search_by_key(r, |x| x.0).is_err());", "now.clear();"),
+    ("PowerPC: liveness treats return value r3/r4 as dead", "ppc/lift", "range(5, 12)", "range(3, 12)"),
+    ("PowerPC: liveness treats float return f1 as dead", "ppc/lift", "halves(2, 13)", "halves(1, 13)"),
+    ("PowerPC: liveness treats callee-saved r14 as dead", "ppc/lift", "range(5, 12)", "range(5, 14)"),
+    ("PowerPC: liveness treats float arg f8 as dead at call", "ppc/lift", "halves(9, 13)", "halves(8, 13)"),
+    ("PowerPC: liveness treats varargs cr1 as dead at call", "ppc/lift", "pub const DEAD_AT_CALL: u128 = MIXED_DEAD | halves(9, 13);", "pub const DEAD_AT_CALL: u128 = MIXED_DEAD | range(CR + 1, CR + 1) | halves(9, 13);"),
+    ("PowerPC: liveness treats lr as dead at call", "ppc/lift", "pub const DEAD_AT_CALL: u128 = MIXED_DEAD | halves(9, 13);", "pub const DEAD_AT_CALL: u128 = MIXED_DEAD | range(LR, LR) | halves(9, 13);"),
+    ("PowerPC: liveness treats hooked/helper call as normal", "ppc/lift", "if liveness != Liveness::Calling || exotic {", "if liveness != Liveness::Calling {"),
+    ("PowerPC: liveness misses r11 register-save helper", "ppc/lift", "a == Operand::Reg(11)", "false"),
+    ("PowerPC: liveness treats conditional branch write as certain", "ppc/lift", "if how & ALWAYS != ALWAYS {\n                        add(after, u128::MAX);\n                    }", ""),
+    ("PowerPC: liveness ignores conditional write join", "ppc/lift", "blocks[i].to.iter().fold(blocks[i].outside, |x, &j| x | begin[j])", "blocks[i].to.iter().fold(blocks[i].outside, |x, &j| x & begin[j])"),
+    ("PowerPC: liveness forgets rlwimi reads destination", "ppc/lift", "if insert { r(a) } else { 0 }", "0"),
+    ("PowerPC: liveness forgets mtmsr keeps all live", "ppc/lift", "Insn::Unknown | Insn::Branch { .. } | Insn::ToMsr { .. } => (u128::MAX, 0),", "Insn::Unknown | Insn::Branch { .. } => (u128::MAX, 0),\n        Insn::ToMsr { s } => (r(s), one(MSR)),"),
+    ("capi: ppc ignores liveness option", "capi/ppc", "dragoon_ppc::lift_with(guest, &|pc| fetch(pc.into()), around, context.copied(), pc as u32, shape, self.liveness)", "dragoon_ppc::lift(guest, &|pc| fetch(pc.into()), around, context.copied(), pc as u32, shape)"),
     ("x64: multiply-add nudged across a middle", "x64/exits", "let odd = a.skip(Some(Cc::NE));", "let odd = a.skip(Some(Cc::P));"),
     ("notes: parts of an instruction have always run", "ir/ir", "notes[to] = Some(notes[to].map_or(own, |other| own.and(other)));", "let _ = own;"),
     ("notes: one that has run before does not count", "ir/ir", "own.and(other)", "other"),
@@ -729,6 +746,24 @@ BUGS = [
     ("engine: marks for the instruction after", "engine/seen", "let byte = self.bytes().wrapping_add(i as usize);", "let byte = self.bytes().wrapping_add(i as usize + 1);"),
     ("engine: whole table at twice the wrong address", "engine/table", "first: first as usize * 2 };", "first: first as usize };"),
     ("x64: whole table has misaligned code", "x64/emit", "a.rorx(true, found, Rm::R(pc), 34);\n                a.alu_imm(Alu::Cmp, false, Rm::R(found), (links.start >> 34) as i32);", "a.rorx(true, found, Rm::R(pc), 32);\n                a.alu_imm(Alu::Cmp, false, Rm::R(found), (links.start >> 32) as i32);"),
+    ("guarded: 32-bit rejects guardable space", "ir/guest", "Type::I32 => i32::try_from(-(self.check_value as i64)).is_ok(),", "Type::I32 => false,"),
+    ("guarded: 32-bit accepts check_value past 2 GiB", "ir/guest", "Type::I32 => i32::try_from(-(self.check_value as i64)).is_ok(),", "Type::I32 => true,"),
+    ("guarded: 32-bit checks near unnecessarily", "ir/checks", "let near = s.addr == Type::I32 || self.signed[base.0 as usize];", "let near = self.signed[base.0 as usize];"),
+    ("guarded: 32-bit eval rejects guarded offset", "ir/eval", "if s.addr == Type::I32 { offset.unsigned_abs() < 1 << 30 } else { near(base, offset) }", "near(base, offset)"),
+    ("forward: guarded forwarding drops Known::Address on split load", "ir/forward", "Op::Load { acc: half_acc, base, offset, known, exit }", "Op::Load { acc: half_acc, base, offset, known: Known::Fast, exit }"),
+    ("forward: guarded forwarding allows plain forward on guarded space", "ir/forward", "forward_inner(g, f, false)", "forward_inner(g, f, true)"),
+    ("x64: asm ABS index=0 drops base register", "x64/asm", "M(Mem { base: ABS, index: Some((i, 0)), disp }) => M(Mem { base: i, index: None, disp }),", "M(Mem { base: ABS, index: Some((_, 0)), disp }) => M(Mem { base: ABS, index: None, disp }),"),
+    ("x64: asm ABS disp32 wrong SIB byte", "x64/asm", "self.b(0x25);", "self.b(0x24);"),
+    ("x64: low memory skips ZExt32 on base", "x64/lower", "(self.s.quick.low.is_some() || bias(self.s).is_some())", "bias(self.s).is_some()"),
+    ("x64: low memory wrong direct displacement", "x64/lower", "i32::try_from(i64::from(low) - space.check_value as i64 + i64::from(to.offset)).ok()", "i32::try_from(i64::from(low) + i64::from(to.offset)).ok()"),
+    ("x64: low memory direct access keeps RAM base", "x64/emit", "let host_base = if low.is_some() { ABS } else { RAM };", "let host_base = RAM;"),
+    ("x64: low memory fixed access drops low offset", "x64/emit", "return Mem { base: ABS, index: None, disp: low + at };", "return Mem { base: ABS, index: None, disp: at };"),
+    ("x64: guarded faulting cold store skips faults mark", "x64/emit", "self.out.cold[i].faults = true;", "let _ = i;"),
+    ("x64: guarded cold pipe skips non-faulting store", "x64/emit", "if self.out.cold[i].faults || acc.bytes > 8 {", "if self.out.cold[i].faults || space.guarded || acc.bytes > 8 {"),
+    ("x64: leave_on_fault ignored in cold fault stub", "x64/exits", "if c.faults && t.setup.quick.leave_on_fault {", "if false && c.faults && t.setup.quick.leave_on_fault {"),
+    ("engine: Why::Fault not unmerged on first fault", "engine/lib", "self.faulted(at(layout.pc));", ""),
+    ("capi: ppc ignores guarded option", "capi/ppc", "guarded: self.guarded,", "guarded: false,"),
+    ("capi: ppc ignores low option", "capi/ppc", "let low = (m.low != 0).then(|| i32::try_from(m.low).expect(\"low address must fit below 2 GiB\"));", "let low = None;"),
 ]
 
 # The same, for code that only Windows runs.
@@ -759,7 +794,7 @@ def attempt(copy, bug):
         crates += ["mips", "ppc"]
     test = {"engine": "engine", "capi": "header"}.get(crate, "random")
     cargo = ["cargo", "test", "-q", "-j2", "--offline", *(f"-pdragoon-{c}" for c in crates), "--test", test]
-    if file in ("shape", "heaps", "hash"):
+    if file in ("shape", "heaps", "hash", "asm"):
         cargo += ["--lib"]
     if "ir" in crates:
         cargo += ["--test", "checks", "--test", "forward", "--test", "rules"]
@@ -778,6 +813,11 @@ def attempt(copy, bug):
         or "unmerged" in name
         or "mtmsr" in name
         or "marks " in name
+        or "low memory" in name
+        or "guarded faulting" in name
+        or "guarded cold" in name
+        or "leave_on_fault" in name
+        or "Why::Fault" in name
         or "(no bug in x64)" == name
     ):
         crates += ["capi"]

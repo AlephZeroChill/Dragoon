@@ -385,7 +385,7 @@ impl Emit<'_> {
         }
         let resume = self.out.asm.here() as u32;
         let (map, n) = (from as u32, map.len() as u16);
-        self.out.cold.push(Cold { kind, map, n, pc, next, cycles: snap.cycles, done: false, resume });
+        self.out.cold.push(Cold { kind, map, n, pc, next, cycles: snap.cycles, done: false, faults: false, resume });
     }
 
     /// What an exit has of a value, and what to add to the register's number in the tables.
@@ -614,7 +614,8 @@ impl Emit<'_> {
             self.exits.push((at, exit as u32));
             self.out.jumps.push((to, at, exit));
             let pc = self.fixed(to);
-            let none = Cold { kind, map: 0, n: 0, pc, next: Place::NONE, cycles: 0, done: true, resume: 0 };
+            let none =
+                Cold { kind, map: 0, n: 0, pc, next: Place::NONE, cycles: 0, done: true, faults: false, resume: 0 };
             return self.out.cold.push(none);
         }
         let (Some(links), None, false) = (self.s.layout.links, snap.next, stop) else {
@@ -678,7 +679,17 @@ impl Emit<'_> {
             Ok(to) => Place::int(to),
             Err(to) => self.fixed(to),
         };
-        self.out.cold.push(Cold { kind, map: 0, n: 0, pc, next: Place::NONE, cycles: 0, done: true, resume: 0 });
+        self.out.cold.push(Cold {
+            kind,
+            map: 0,
+            n: 0,
+            pc,
+            next: Place::NONE,
+            cycles: 0,
+            done: true,
+            faults: false,
+            resume: 0,
+        });
         match to {
             Err(to) => {
                 if back.is_some() {
@@ -994,13 +1005,22 @@ impl Emit<'_> {
         if space == 0 { self.unbias } else { 0 }
     }
 
+    /// Fixed host address below 2 GiB for `space`, if configured.
+    fn low(&self, space: u8) -> Option<i32> {
+        (space == 0).then_some(self.s.quick.low).flatten()
+    }
+
     /// The table's first entry. `pointer` is the space's.
     fn table(&self, t: ByteMap, space: u8, pointer: u8) -> Mem {
         let (base, disp) = match t.base {
             Base::State => (STATE, t.offset - STATE_BIAS),
             Base::Memory => {
-                let disp = i64::from(t.offset) + i64::from(self.unbias(space));
-                (pointer, disp.try_into().expect("a table is too far from its memory"))
+                if let Some(low) = self.low(space) {
+                    (ABS, low + t.offset)
+                } else {
+                    let disp = i64::from(t.offset) + i64::from(self.unbias(space));
+                    (pointer, disp.try_into().expect("a table is too far from its memory"))
+                }
             }
             Base::Zero => unreachable!("only flat memory has its tables there"),
         };
@@ -1016,22 +1036,37 @@ impl Emit<'_> {
 
     /// Where the access goes in host memory. May change the temporary, which has the offset.
     fn host(&mut self, to: &Target, p: &Plan, base: Option<u8>, pointer: u8) -> Mem {
-        let unbias = self.unbias(to.acc.space.0);
+        let space = to.acc.space.0;
+        let low = self.low(space);
+        let unbias = self.unbias(space);
         let Some(base) = base else {
             let at = to.fixed.unwrap().at.unwrap() ^ i32::from(p.flip);
+            if let Some(low) = low {
+                return Mem { base: ABS, index: None, disp: low + at };
+            }
             return Mem { base: pointer, index: None, disp: at + unbias };
         };
         if p.flat {
             return Mem { base, index: None, disp: to.offset };
         }
         if p.direct {
-            return Mem { base: RAM, index: Some((base, 0)), disp: p.direct_disp };
+            let host_base = if low.is_some() { ABS } else { RAM };
+            return Mem { base: host_base, index: Some((base, 0)), disp: p.direct_disp };
         }
         if p.flip != 0 {
             self.asm().alu_imm(Alu::Xor, p.faults, Rm::R(TEMP), p.flip.into());
         }
+        let fault_disp = || {
+            let s = &self.s.guest.spaces[space as usize];
+            let v = if s.addr == Type::I64 { s.check_value as i64 } else { s.check_value as u32 as i64 };
+            i32::try_from(i64::from(low.unwrap_or(unbias)) - v).expect("guarded space displacement fits in i32")
+        };
+        if let Some(low) = low {
+            let disp = if p.faults { fault_disp() } else { low + p.plus };
+            return Mem { base: ABS, index: Some((TEMP, 0)), disp };
+        }
         // The whole address goes with the pointer that makes up for its upper bits.
-        Mem { base: pointer, index: Some((TEMP, 0)), disp: if p.faults { 0 } else { p.plus + unbias } }
+        Mem { base: pointer, index: Some((TEMP, 0)), disp: if p.faults { fault_disp() } else { p.plus + unbias } }
     }
 
     /// The address of an access as its exit needs it: what has the base, and what to add.
@@ -1151,7 +1186,6 @@ impl Emit<'_> {
             self.write_memory(&to, &p, (value, from), (base, index), pointer, temps);
         } else if let Some(pipe) = self.s.quick.pipe
             && let Some(f) = to.fixed
-            && !self.s.guest.spaces[acc.space.0 as usize].guarded
             && acc.bytes <= 8
             && !p.halves
             && (f.addr & pipe.mask) == pipe.value
@@ -1832,6 +1866,9 @@ impl Emit<'_> {
         self.out.pointer = a.here() - 8;
         self.out.stub = a.jmp();
 
+        for &(_, i) in &self.out.faults {
+            self.out.cold[i].faults = true;
+        }
         // Stateless fast slow-store stubs and optional inline write-gather pipe.
         if self.s.quick.store.is_some() || self.s.quick.pipe.is_some() {
             let load_place = |a: &mut Asm, constants: &[u64], to: u8, Place(p): Place, pushed: i32| match p {
@@ -1844,7 +1881,7 @@ impl Emit<'_> {
             for i in 0..n {
                 let Kind::Store { acc, base, offset, value, piped } = self.out.cold[i].kind else { continue };
                 let space = &self.s.guest.spaces[acc.space.0 as usize];
-                if space.guarded || acc.bytes > 8 {
+                if self.out.cold[i].faults || acc.bytes > 8 {
                     continue;
                 }
                 let slow_start = starts[i];

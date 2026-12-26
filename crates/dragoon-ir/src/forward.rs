@@ -71,15 +71,36 @@ fn root_key(f: &Function, root: Value) -> RootKey {
     }
 }
 
-/// Whether a store is guaranteed to take the fast path to plain memory (never faulting or calling a slow handler).
-fn store_fast(s: &Space, known: Known) -> bool {
-    known == Known::Fast || (known == Known::Address && !s.guarded && s.protect.is_none())
+/// Whether a store is guaranteed to have reached plain memory by the time the next instruction runs.
+///
+/// When `faults_leave` is true (a faulting guarded access leaves the region without resuming), any unprotected
+/// `Known::Address`/`Known::Marked` store in a guarded space that did not fault touched plain memory.
+fn store_fast(s: &Space, known: Known, faults_leave: bool) -> bool {
+    known == Known::Fast
+        || (known == Known::Address && !s.guarded && s.protect.is_none())
+        || (faults_leave && s.guarded && s.protect.is_none() && known != Known::Nothing)
+}
+
+/// Whether a load may be forwarded from a tracked store or split on a cross-block STLF hazard.
+fn load_fast(s: &Space, known: Known, faults_leave: bool) -> bool {
+    known == Known::Fast || (faults_leave && s.guarded && known != Known::Nothing)
 }
 
 /// Forwards `Known::Fast` stores to later `Known::Fast` loads in each basic block, and splits `Known::Fast` 64-bit loads
 /// that overlap a 32-bit store in the same region into two 32-bit loads to avoid cross-block STLF stalls. Returns true if
 /// any load was rewritten.
 pub fn forward(g: &Guest, f: &mut Function) -> bool {
+    forward_inner(g, f, false)
+}
+
+/// Like [`forward`], and also forwards/splits unprotected guarded accesses when faulting accesses always leave the region
+/// without resuming (so reaching the next instruction proves a store hit plain memory, and any fault on a split load leaves
+/// before modifying state).
+pub fn forward_guarded(g: &Guest, f: &mut Function) -> bool {
+    forward_inner(g, f, true)
+}
+
+fn forward_inner(g: &Guest, f: &mut Function, faults_leave: bool) -> bool {
     if !g.spaces.iter().any(|s| s.piece().is_some()) {
         return false;
     }
@@ -96,7 +117,7 @@ pub fn forward(g: &Guest, f: &mut Function) -> bool {
                 && acc.bytes == 4
             {
                 let s = &g.spaces[acc.space.0 as usize];
-                if store_fast(s, known)
+                if store_fast(s, known, faults_leave)
                     && let Some((root, off)) = canonical(f, s, &origins, base, offset, 4)
                 {
                     narrow32.insert((acc.space, root_key(f, root), off, acc.big));
@@ -121,7 +142,7 @@ pub fn forward(g: &Guest, f: &mut Function) -> bool {
                     let base = resolve(&replace, base);
                     let value = resolve(&replace, value);
                     let s = &g.spaces[acc.space.0 as usize];
-                    if store_fast(s, known)
+                    if store_fast(s, known, faults_leave)
                         && acc.bytes <= 8
                         && let Some((root, off)) = canonical(f, s, &origins, base, offset, acc.bytes)
                     {
@@ -158,14 +179,15 @@ pub fn forward(g: &Guest, f: &mut Function) -> bool {
                     let base = resolve(&replace, base);
                     let s = &g.spaces[acc.space.0 as usize];
                     let load_ty = inst.ty.unwrap();
-                    if known != Known::Fast {
+                    if !load_fast(s, known, faults_leave) {
                         // A slow-path load handler may have device side effects.
                         stores.clear();
                         out.push(v);
                     } else if acc.bytes <= 8
                         && let Some((root, off)) = canonical(f, s, &origins, base, offset, acc.bytes)
-                        && let Some(rw) =
-                            try_forward(f, &mut out, &stores, &narrow32, v, load_ty, acc, base, offset, exit, root, off)
+                        && let Some(rw) = try_forward(
+                            f, &mut out, &stores, &narrow32, v, load_ty, acc, base, offset, known, exit, root, off,
+                        )
                     {
                         changed = true;
                         match rw {
@@ -275,6 +297,7 @@ fn try_forward(
     acc: Access,
     base: Value,
     offset: i32,
+    known: Known,
     exit: Snap,
     root: Value,
     off: i64,
@@ -313,12 +336,8 @@ fn try_forward(
                 // Only [off..off+4) is in the store buffer; load [off+4..off+8) with a non-overlapping 4-byte load.
                 let hi_offset = offset.checked_add(4)?;
                 let half_acc = Access { bytes: 4, signed: false, ..acc };
-                let other = push_inst(
-                    f,
-                    out,
-                    Op::Load { acc: half_acc, base, offset: hi_offset, known: Known::Fast, exit },
-                    Type::I32,
-                );
+                let other =
+                    push_inst(f, out, Op::Load { acc: half_acc, base, offset: hi_offset, known, exit }, Type::I32);
                 let (hi, lo) = if acc.big {
                     ((e0.value, e0.ty), (other, Type::I32))
                 } else {
@@ -330,8 +349,7 @@ fn try_forward(
                 // Only [off+4..off+8) is in the store buffer (e.g. hoisted high word + in-loop low word);
                 // load [off..off+4) with a non-overlapping 4-byte load.
                 let half_acc = Access { bytes: 4, signed: false, ..acc };
-                let other =
-                    push_inst(f, out, Op::Load { acc: half_acc, base, offset, known: Known::Fast, exit }, Type::I32);
+                let other = push_inst(f, out, Op::Load { acc: half_acc, base, offset, known, exit }, Type::I32);
                 let (hi, lo) = if acc.big {
                     ((other, Type::I32), (e1.value, e1.ty))
                 } else {
@@ -349,18 +367,9 @@ fn try_forward(
                 {
                     let hi_offset = offset.checked_add(4)?;
                     let half_acc = Access { bytes: 4, signed: false, ..acc };
-                    let a0 = push_inst(
-                        f,
-                        out,
-                        Op::Load { acc: half_acc, base, offset, known: Known::Fast, exit },
-                        Type::I32,
-                    );
-                    let a1 = push_inst(
-                        f,
-                        out,
-                        Op::Load { acc: half_acc, base, offset: hi_offset, known: Known::Fast, exit },
-                        Type::I32,
-                    );
+                    let a0 = push_inst(f, out, Op::Load { acc: half_acc, base, offset, known, exit }, Type::I32);
+                    let a1 =
+                        push_inst(f, out, Op::Load { acc: half_acc, base, offset: hi_offset, known, exit }, Type::I32);
                     let (hi, lo) =
                         if acc.big { ((a0, Type::I32), (a1, Type::I32)) } else { ((a1, Type::I32), (a0, Type::I32)) };
                     return Some(emit_join32(f, out, load_v, hi, lo));

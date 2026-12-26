@@ -29,7 +29,7 @@ macro_rules! layout {
 fn the_header_matches() {
     let (rust, c) = layout! {
         dragoon_layout = Offsets { cycles deadline pc next stop table memory calls }
-        dragoon_options = Options { layout user fetch memory threads margin uncounted begin isolated }
+        dragoon_options = Options { layout user fetch memory threads margin uncounted begin isolated liveness }
         dragoon_event = Happened { kind reason }
         dragoon_stats = Stats {
             regions instructions code tables wasted changed context flushes nanoseconds longest entered waiting
@@ -40,7 +40,7 @@ fn the_header_matches() {
         dragoon_pipe = CapiPipe { mask value cur end }
         dragoon_ppc_registers = Registers { gpr fpr cr lr ctr ca gqr reserve reserved }
         dragoon_ppc_memory = PpcMemory {
-            check_mask check_value offset_mask load store fast_store pipe dirty dirty_in_memory has_msr msr has_pending pending
+            check_mask check_value offset_mask load store fast_store pipe dirty dirty_in_memory has_msr msr has_pending pending guarded low
         }
         dragoon_arm64_registers = Arm64Registers { x sp v flags fpcr fpsr tpidr tpidrro exclusive value }
         dragoon_arm64_step = Arm64Step { kind number line }
@@ -249,6 +249,7 @@ fn addresses_go_round() {
             uncounted: margin,
             begin: None,
             isolated: false,
+            liveness: 0,
         };
         let mut s = unsafe { std::mem::zeroed::<State>() };
         (s.next, s.deadline, s.reserve, s.memory) = (u64::MAX, 1 << 40, 1, memory);
@@ -328,6 +329,7 @@ fn a_program_runs() {
         uncounted: false,
         begin,
         isolated: false,
+        liveness: 0,
     };
     let mut s = unsafe { std::mem::zeroed::<State>() };
     (s.pc, s.next, s.deadline, s.reserve, s.memory) = (0x1000, u64::MAX, 1000, 1, memory.cast());
@@ -416,6 +418,7 @@ fn computed_jumps(layout: Offsets) {
         uncounted: false,
         begin: None,
         isolated: false,
+        liveness: 0,
     };
     let mut s = unsafe { std::mem::zeroed::<State>() };
     (s.next, s.deadline, s.reserve, s.memory) = (u64::MAX, 100_000, 1, space.0.cast());
@@ -516,8 +519,12 @@ unsafe extern "C" fn twice(user: *mut c_void, s: *mut u8, pc: u64) -> u64 {
     s.x[30]
 }
 
+/// Serializes tests in this binary that reserve fixed low-2GiB address space around `0x1000_0000`.
+static LOW_MEM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn an_arm_program_runs() {
+    let _low_guard = LOW_MEM.lock().unwrap_or_else(|e| e.into_inner());
     let _parts = [(WINDOW, PART), (END - PART, 2 * PART)].map(|(at, bytes)| {
         let space = Reserved::at(at as usize, bytes as usize).expect("something is there");
         space.allow(0..bytes as usize, Rights::Write);
@@ -536,6 +543,7 @@ fn an_arm_program_runs() {
         uncounted: false,
         begin: None,
         isolated: false,
+        liveness: 0,
     };
     let mut s = unsafe { std::mem::zeroed::<Arm>() };
     (s.next, s.deadline, s.exclusive) = (u64::MAX, 1000, u64::MAX);
@@ -720,6 +728,7 @@ fn arm_modules_and_switches() {
             uncounted,
             begin: None,
             isolated: false,
+            liveness: 0,
         };
         let mut s = unsafe { std::mem::zeroed::<Arm>() };
         (s.next, s.deadline, s.exclusive) = (u64::MAX, if uncounted { 0 } else { 1 << 40 }, u64::MAX);
@@ -866,6 +875,8 @@ fn ppc_checked_memory_and_dirty_marks() {
             msr: 0,
             has_pending: false,
             pending: 0,
+            guarded: false,
+            low: 0,
         };
         let options = Options {
             layout: LAYOUT,
@@ -877,6 +888,7 @@ fn ppc_checked_memory_and_dirty_marks() {
             uncounted: false,
             begin: None,
             isolated: false,
+            liveness: 0,
         };
         let mut s = unsafe { std::mem::zeroed::<CheckedState>() };
         (s.inner.pc, s.inner.next, s.inner.deadline, s.inner.reserve) = (0x8000_1000, u64::MAX, 1000, 1);
@@ -1048,6 +1060,8 @@ fn ppc_fast_store_pipe_and_msr() {
         msr: offset_of!(FastState, msr) as u32,
         has_pending: true,
         pending: offset_of!(FastState, pending) as u32,
+        guarded: false,
+        low: 0,
     };
     let options = Options {
         layout: LAYOUT,
@@ -1059,6 +1073,7 @@ fn ppc_fast_store_pipe_and_msr() {
         uncounted: false,
         begin: None,
         isolated: false,
+        liveness: 0,
     };
     let mut s = unsafe { std::mem::zeroed::<FastState>() };
     (s.inner.pc, s.inner.next, s.inner.deadline, s.inner.reserve) = (0x8000_1000, u64::MAX, 1000, 1);
@@ -1279,6 +1294,8 @@ fn ppc_isolated_store_to_load_forwarding() {
             msr: 0,
             has_pending: false,
             pending: 0,
+            guarded: false,
+            low: 0,
         };
         let options = Options {
             layout,
@@ -1290,6 +1307,7 @@ fn ppc_isolated_store_to_load_forwarding() {
             uncounted: false,
             begin: None,
             isolated,
+            liveness: 0,
         };
         let mut s = unsafe { std::mem::zeroed::<IsoState>() };
         (s.pc, s.next, s.deadline, s.reserve, s.memory) = (0x8000_1000, u64::MAX, 10_000, 1, ram.as_mut_ptr());
@@ -1321,5 +1339,505 @@ fn ppc_isolated_store_to_load_forwarding() {
         assert_eq!(base, iso, "isolated mismatch for alias_val={alias_val:#x} addr={alias_addr:#x}");
         assert_eq!(iso.0, -42.0);
         assert_eq!(iso.1 as i32, -42);
+    }
+}
+
+/// Verifies `options.liveness` (0=exact, 1=region, 2=calling) end-to-end through the C API:
+/// - hooked targets keep even dead-at-call registers (`r0`, `f0`, `cr0`, `ctr`, `ca`) intact,
+/// - normal calls and returns preserve all arguments, return values, and callee-saved registers,
+/// - `liveness = 2` actually omits dead scratch registers at return (`r5` stays stale in guest state).
+#[test]
+fn ppc_liveness_and_hook_preservation() {
+    #[repr(C)]
+    struct LiveState {
+        gpr: [u32; 32],
+        fpr: [[f64; 2]; 32],
+        cr: [u64; 8],
+        lr: u32,
+        ctr: u32,
+        ca: u32,
+        gqr: [u32; 8],
+        reserve: u32,
+        reserved: u32,
+        cycles: u64,
+        deadline: u64,
+        pc: u64,
+        next: u64,
+        table: *mut u64,
+        memory: *mut u8,
+        calls: u64,
+        _limit: [u8; 7],
+        stop: u8,
+    }
+    let regs = Registers {
+        gpr: offset_of!(LiveState, gpr) as u32,
+        fpr: offset_of!(LiveState, fpr) as u32,
+        cr: offset_of!(LiveState, cr) as u32,
+        lr: offset_of!(LiveState, lr) as u32,
+        ctr: offset_of!(LiveState, ctr) as u32,
+        ca: offset_of!(LiveState, ca) as u32,
+        gqr: offset_of!(LiveState, gqr) as u32,
+        reserve: offset_of!(LiveState, reserve) as u32,
+        reserved: offset_of!(LiveState, reserved) as u32,
+    };
+    let layout = Offsets {
+        cycles: offset_of!(LiveState, cycles) as i32,
+        deadline: offset_of!(LiveState, deadline) as i32,
+        pc: offset_of!(LiveState, pc) as i32,
+        next: offset_of!(LiveState, next) as i32,
+        stop: offset_of!(LiveState, stop) as i32,
+        table: offset_of!(LiveState, table) as i32,
+        memory: offset_of!(LiveState, memory) as i32,
+        calls: offset_of!(LiveState, calls) as i32,
+    };
+    let mut mem = vec![0u8; 0x10000];
+    let mut put = |addr: usize, insns: &[u32]| {
+        for (i, &w) in insns.iter().enumerate() {
+            mem[addr + i * 4..addr + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+    };
+    let addi = |d: u32, a: u32, simm: i16| (14 << 26) | (d << 21) | (a << 16) | (simm as u16 as u32);
+    let addic = |d: u32, a: u32, simm: i16| (12 << 26) | (d << 21) | (a << 16) | (simm as u16 as u32);
+    let cmpwi = |field: u32, a: u32, simm: i16| (11 << 26) | (field << 23) | (a << 16) | (simm as u16 as u32);
+    let mtctr = |s: u32| (31 << 26) | (s << 21) | (9 << 16) | (467 << 1);
+    let lfs = |d: u32, a: u32, simm: i16| (48 << 26) | (d << 21) | (a << 16) | (simm as u16 as u32);
+    let mflr = |d: u32| (31 << 26) | (d << 21) | (8 << 16) | (339 << 1);
+    let mtlr = |s: u32| (31 << 26) | (s << 21) | (8 << 16) | (467 << 1);
+    let bl = |rel: i32| (18 << 26) | ((rel as u32) & 0x03ff_fffc) | 1;
+    let blr = 0x4e80_0020u32;
+
+    // 0x4000: float 3.5f
+    put(0x4000, &[3.5f32.to_bits()]);
+    // 0x1000: caller sets dead-at-call registers (r0, f0, cr0, ctr, ca), calls hooked 0x2000, then sets r3/r4/r5/r14/f1 and returns to 0x3000 (hook stop).
+    put(
+        0x1000,
+        &[
+            mflr(31),         // save return address (0x3000) in callee-saved r31
+            addi(0, 0, 123),  // r0 = 123
+            addi(6, 0, -1),   // r6 = 0xffff_ffff
+            addic(6, 6, 2),   // CA = 1 (0xffff_ffff + 2 wraps)
+            mtctr(0),         // CTR = 123
+            cmpwi(0, 0, 200), // CR0 = LT
+            lfs(0, 1, 0),     // f0 = 3.5
+            bl(0x1000 - 28),  // bl 0x2000 (hooked!)
+            mtlr(31),         // restore return address (0x3000)
+            addi(4, 0, 44),   // r4 = 44 (return value)
+            addi(5, 0, 55),   // r5 = 55 (dead at return!)
+            addi(14, 0, 144), // r14 = 144 (callee-saved)
+            lfs(1, 1, 0),     // f1 = 3.5 (return value)
+            blr,              // returns to 0x3000
+        ],
+    );
+    // 0x2000: hooked function body (never runs because hook returns to LR)
+    put(0x2000, &[blr]);
+    put(0x3000, &[blr]);
+
+    unsafe extern "C" fn fetch_live(user: *mut c_void, pc: u64, word: *mut u32) -> bool {
+        if pc >= 0x10000 {
+            return false;
+        }
+        let p = unsafe { user.cast::<u8>().add(pc as usize) };
+        unsafe { *word = u32::from_be_bytes(*(p.cast::<[u8; 4]>())) };
+        true
+    }
+    unsafe extern "C" fn inspect_hook(_user: *mut c_void, state: *mut u8, pc: u64) -> u64 {
+        let s = unsafe { &mut *state.cast::<LiveState>() };
+        assert_eq!(pc, 0x2000);
+        // Hook reads registers that are dead-at-call for normal functions; must be exact because 0x2000 is hooked!
+        assert_eq!(s.gpr[0], 123, "hook must observe r0");
+        assert_eq!(s.ca, 1, "hook must observe ca");
+        assert_eq!(s.ctr, 123, "hook must observe ctr");
+        assert_eq!(dragoon_ppc_field(s.cr[0]), 8, "hook must observe cr0=LT");
+        assert_eq!(s.fpr[0][0], 3.5, "hook must observe f0");
+        s.gpr[3] = s.gpr[0] + s.ctr + s.ca; // 247
+        s.lr.into()
+    }
+
+    let run = |liveness: u32| -> (u32, u32, u32, u32, f64) {
+        let mut ram = mem.clone();
+        let options = Options {
+            layout,
+            user: ram.as_mut_ptr().cast(),
+            fetch: fetch_live,
+            memory: 32 << 20,
+            threads: 0,
+            margin: false,
+            uncounted: false,
+            begin: None,
+            isolated: false,
+            liveness,
+        };
+        let mut s = unsafe { std::mem::zeroed::<LiveState>() };
+        (s.pc, s.next, s.deadline, s.reserve, s.memory) = (0x1000, u64::MAX, 10_000, 1, ram.as_mut_ptr());
+        s.gpr[1] = 0x4000;
+        s.gpr[5] = 0xdead_beef;
+        s.lr = 0x3000;
+        unsafe {
+            let made = dragoon_ppc_new(&options, &regs, &[estimate; 2]);
+            let e = &*made;
+            s.table = dragoon_table(e);
+            dragoon_hook_call(e, 0x2000, inspect_hook, std::ptr::null_mut());
+            dragoon_hook_stop(e, 0x3000, 7);
+            let ev = dragoon_run(e, (&raw mut s).cast());
+            assert_eq!((ev.kind, ev.reason, s.pc), (3, 7, 0x3000));
+            dragoon_free(made);
+        }
+        (s.gpr[3], s.gpr[4], s.gpr[5], s.gpr[14], s.fpr[1][0])
+    };
+
+    let exact = run(0);
+    let region = run(1);
+    let calling = run(2);
+    assert_eq!(exact, (247, 44, 55, 144, 3.5));
+    assert_eq!(region, exact);
+    // Under Calling (2), return values (r3, r4, f1) and callee-saved (r14) match, while dead-at-return r5 was skipped.
+    assert_eq!((calling.0, calling.1, calling.3, calling.4), (247, 44, 144, 3.5));
+    assert_eq!(calling.2, 0xdead_beef, "liveness=2 should skip writing back dead-at-return r5");
+}
+
+#[test]
+fn ppc_guarded_and_low_memory() {
+    let _low_guard = LOW_MEM.lock().unwrap_or_else(|e| e.into_inner());
+    #[repr(C)]
+    struct GuardState {
+        gpr: [u32; 32],
+        fpr: [[f64; 2]; 32],
+        cr: [u64; 8],
+        lr: u32,
+        ctr: u32,
+        ca: u32,
+        gqr: [u32; 8],
+        reserve: u32,
+        reserved: u32,
+        cycles: u64,
+        deadline: u64,
+        pc: u64,
+        next: u64,
+        table: *mut u64,
+        memory: *mut u8,
+        calls: u64,
+        _limit: [u8; 7],
+        stop: u8,
+        pipe_cur: *mut u8,
+        pipe_end: *mut u8,
+    }
+
+    const RAM_SIZE: usize = 0x0400_0000;
+    const DIRTY_SHIFT: u32 = 9;
+    const DIRTY_OFF: usize = (std::mem::size_of::<GuardState>() + 4095) & !4095;
+    const SPARSE_SIZE: usize = DIRTY_OFF + (1usize << (32 - DIRTY_SHIFT)) + 4096;
+
+    let layout = Offsets {
+        cycles: offset_of!(GuardState, cycles) as i32,
+        deadline: offset_of!(GuardState, deadline) as i32,
+        pc: offset_of!(GuardState, pc) as i32,
+        next: offset_of!(GuardState, next) as i32,
+        stop: offset_of!(GuardState, stop) as i32,
+        table: offset_of!(GuardState, table) as i32,
+        memory: offset_of!(GuardState, memory) as i32,
+        calls: offset_of!(GuardState, calls) as i32,
+    };
+    let regs = Registers {
+        gpr: offset_of!(GuardState, gpr) as u32,
+        fpr: offset_of!(GuardState, fpr) as u32,
+        cr: offset_of!(GuardState, cr) as u32,
+        lr: offset_of!(GuardState, lr) as u32,
+        ctr: offset_of!(GuardState, ctr) as u32,
+        ca: offset_of!(GuardState, ca) as u32,
+        gqr: offset_of!(GuardState, gqr) as u32,
+        reserve: offset_of!(GuardState, reserve) as u32,
+        reserved: offset_of!(GuardState, reserved) as u32,
+    };
+
+    struct User {
+        ram: *mut u8,
+        state: *mut GuardState,
+        pipe_buf: Vec<u8>,
+        events: Vec<(u8, u32, u64, u32)>, // (kind: 0=pipe_flush, 1=load, 2=slow_store, 3=fast_store; addr; val; bytes)
+    }
+    impl User {
+        fn flush_pipe(&mut self) {
+            unsafe {
+                let s = &mut *self.state;
+                let start = self.pipe_buf.as_mut_ptr();
+                let n = s.pipe_cur.offset_from(start) as usize;
+                if n > 0 {
+                    let mut sum = 0u64;
+                    for &b in &self.pipe_buf[..n] {
+                        sum = sum.wrapping_mul(131).wrapping_add(u64::from(b));
+                    }
+                    self.events.push((0, n as u32, sum, n as u32));
+                    s.pipe_cur = start;
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn fetch_g(user: *mut c_void, pc: u64, word: *mut u32) -> bool {
+        let u = unsafe { &*user.cast::<User>() };
+        if !(0x8000_0000..0x8001_0000).contains(&pc) {
+            return false;
+        }
+        let off = (pc - 0x8000_0000) as usize;
+        unsafe { *word = u32::from_be_bytes(*(u.ram.add(off).cast::<[u8; 4]>())) };
+        true
+    }
+    unsafe extern "C" fn slow_load(
+        user: *mut c_void,
+        _state: *mut u8,
+        addr: u64,
+        bytes: u32,
+        _big: bool,
+    ) -> SlowLoaded {
+        let u = unsafe { &mut *user.cast::<User>() };
+        u.flush_pipe();
+        let val = match bytes {
+            4 => 0x5500_0000 | (addr & 0xffff),
+            8 => 0x4008_0000_0000_0000 | (addr & 0xffff),
+            _ => addr & 0xff,
+        };
+        u.events.push((1, addr as u32, val, bytes));
+        SlowLoaded { value: val, leave: false }
+    }
+    unsafe extern "C" fn slow_store(
+        user: *mut c_void,
+        _state: *mut u8,
+        addr: u64,
+        val: u64,
+        bytes: u32,
+        _big: bool,
+    ) -> bool {
+        let u = unsafe { &mut *user.cast::<User>() };
+        u.flush_pipe();
+        u.events.push((2, addr as u32, val, bytes));
+        false
+    }
+    unsafe extern "C" fn fast_store(user: usize, addr: u64, val: u64, acc: u32) -> u64 {
+        let u = unsafe { &mut *(user as *mut User) };
+        let bytes = acc & 0xff;
+        u.flush_pipe();
+        if (addr & 0xffff_c000) == 0xcc00_8000 {
+            u.events.push((3, addr as u32, val, bytes));
+        } else {
+            u.events.push((2, addr as u32, val, bytes));
+        }
+        0
+    }
+
+    let addi = |d: u32, a: u32, imm: i16| (14 << 26) | (d << 21) | (a << 16) | ((imm as u16) as u32);
+    let addis = |d: u32, a: u32, imm: i16| (15 << 26) | (d << 21) | (a << 16) | ((imm as u16) as u32);
+    let ori = |a: u32, s: u32, imm: u16| (24 << 26) | (s << 21) | (a << 16) | u32::from(imm);
+    let adde = |d: u32, a: u32, b: u32| (31 << 26) | (d << 21) | (a << 16) | (b << 11) | (138 << 1);
+    let add = |d: u32, a: u32, b: u32| (31 << 26) | (d << 21) | (a << 16) | (b << 11) | (266 << 1);
+    let lwz = |d: u32, a: u32, imm: i16| (32 << 26) | (d << 21) | (a << 16) | ((imm as u16) as u32);
+    let stw = |s: u32, a: u32, imm: i16| (36 << 26) | (s << 21) | (a << 16) | ((imm as u16) as u32);
+    let lfd = |d: u32, a: u32, imm: i16| (50 << 26) | (d << 21) | (a << 16) | ((imm as u16) as u32);
+    let stfd = |s: u32, a: u32, imm: i16| (54 << 26) | (s << 21) | (a << 16) | ((imm as u16) as u32);
+    let mtctr = |s: u32| (31 << 26) | (s << 21) | (9 << 16) | (467 << 1);
+    let cmpwi = |cr: u32, a: u32, imm: i16| (11 << 26) | (cr << 23) | (a << 16) | ((imm as u16) as u32);
+    let beq = |rel: i16| (16 << 26) | (12 << 21) | (2 << 16) | ((rel as u16) as u32 & 0xfffc);
+    let bdnz = |rel: i16| (16 << 26) | (16 << 21) | ((rel as u16) as u32 & 0xfffc);
+    let blr = 0x4e80_0020u32;
+
+    // Program at 0x8000_1000:
+    // - Constant-address RAM store & load (0x8000_4200) -> tests fixed() + ABS [disp32] + Base::State dirty mark.
+    // - Dirty-upper-32-bit base via addc (0xC000_2000 + 0xC000_2000 = 0x1_8000_4000) -> tests M::ZExt32 (`whole`).
+    // - Negative & positive offsets around r1 (0x8000_4400) + 32+32->64 STLF (forward_guarded).
+    // - Cross-block 64-bit load after 32-bit store, tested on both RAM and MMIO (r23).
+    // - 5-iteration loop hitting constant pipe (0xCC00_8000), dynamic pipe (r21), faulting MMIO load (r20),
+    //   and faulting MMIO store (r22), exercising Why::Fault first-fault learning + WGP flush ordering.
+    let code: Vec<u32> = vec![
+        // 0x1000: constant address RAM write & read at 0x8000_4200
+        addis(10, 0, -0x8000i16), // r10 = 0x8000_0000
+        ori(10, 10, 0x4200),      // r10 = 0x8000_4200
+        stw(3, 10, 0),            // [0x8000_4200] = r3
+        lwz(25, 10, 0),           // r25 = [0x8000_4200] (callee-saved)
+        // 0x1010: dirty upper 32 bits in base register via adde (0xC000_2000 + 0xC000_2000 -> 0x1_8000_4000 before ZExt32!)
+        adde(6, 4, 5),  // r6 = 0x8000_4000 with bit 32 = 1 in 64-bit host register!
+        stw(25, 6, 16), // [0x8000_4010] = r25
+        lwz(26, 6, 16), // r26 = [0x8000_4010] (callee-saved)
+        // 0x101C: 32+32->64 STLF forwarding on guarded space (stw/stw/lfd) + negative offset store/load
+        addis(13, 0, 0x4008), // r13 = 0x4008_0000 (3.0 as f64 high word)
+        stw(13, 1, -16),      // [r1 - 16] = 0x4008_0000
+        stw(7, 1, -12),       // [r1 - 12] = r7 (0)
+        lfd(1, 1, -16),       // f1 = 3.0 (forwarded in forward_guarded!)
+        stfd(1, 1, 32),       // [r1 + 32] = f1
+        // 0x1030: cross-block stw(r23, 0) then conditional branch, then lfd(r23, 0) in next block
+        // (runs on RAM when r24 == 0, or on MMIO when r24 != 0 to test faulting split load!)
+        cmpwi(0, 24, 0),
+        beq(8), // if r24 == 0, skip straight to RAM stw
+        // r24 != 0: fall through to block with no stw, then join at lfd
+        stw(13, 1, 64), // unrelated RAM store in other arm
+        stw(13, 23, 0), // [r23 + 0] = 0x4008_0000 (faults if r23 is MMIO!)
+        lfd(14, 23, 0), // f14 = [r23 + 0] (callee-saved; split 32+32 in forward_guarded)
+        // 0x1044: 10-iteration loop with constant pipe, dynamic pipe, MMIO load, and MMIO store
+        addi(14, 0, 10),
+        mtctr(14),
+        addi(15, 0, 0),           // accumulator
+        addis(16, 0, -0x3400i16), // r16 = 0xCC00_0000
+        ori(16, 16, 0x8000),      // r16 = 0xCC00_8000 (constant pipe!)
+        // loop top (0x1058):
+        addi(15, 15, 1),
+        stw(15, 16, 0), // inline constant pipe write to 0xCC00_8000
+        stw(15, 21, 0), // dynamic pipe write via r21 (faults on iter 0, then quick.pipe!)
+        lwz(17, 20, 0), // dynamic MMIO load via r20 (faults on iter 0, then slow_load!)
+        add(15, 15, 17),
+        stw(15, 22, 0), // dynamic MMIO store via r22 (faults on iter 0, then fast_store->slow_store!)
+        bdnz(-24),      // back to 0x1058
+        blr,
+    ];
+
+    let run_mode = |guarded: bool, use_low: bool, cross_mmio: bool| {
+        unsafe {
+            let ram_guard = dragoon_guarded_new(RAM_SIZE, 0x8000_0000);
+            let ram = dragoon_guarded_start(&*ram_guard);
+            let low = if use_low { dragoon_guarded_low(&*ram_guard) } else { 0 };
+            if use_low && cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                assert_ne!(low, 0, "expected Guarded::for_32bit to place RAM below 2 GiB on Linux x86-64");
+            }
+            for (i, &w) in code.iter().enumerate() {
+                ram.add(0x1000 + i * 4).cast::<[u8; 4]>().write(w.to_be_bytes());
+            }
+
+            let state_sparse = dragoon_sparse_new(SPARSE_SIZE);
+            let s = &mut *dragoon_sparse_start(&*state_sparse).cast::<GuardState>();
+            let mut user = Box::new(User { ram, state: s, pipe_buf: vec![0u8; 64], events: vec![] });
+            let pipe_start = user.pipe_buf.as_mut_ptr();
+            s.pipe_cur = pipe_start;
+            s.pipe_end = pipe_start.add(16); // small enough that 5 iterations also trigger buffer-full flush!
+
+            let pipe = CapiPipe {
+                mask: 0xffff_c000,
+                value: 0xcc00_8000,
+                cur: offset_of!(GuardState, pipe_cur) as i32,
+                end: offset_of!(GuardState, pipe_end) as i32,
+            };
+            let dirty = Marks { table: DIRTY_OFF as i32, shift: DIRTY_SHIFT, beyond: 0 };
+            let mem = PpcMemory {
+                check_mask: 0xfc00_0000,
+                check_value: 0x8000_0000,
+                offset_mask: 0x03ff_ffff,
+                load: Some(slow_load),
+                store: Some(slow_store),
+                fast_store: Some(fast_store),
+                pipe: &pipe,
+                dirty: &dirty,
+                dirty_in_memory: false,
+                has_msr: false,
+                msr: 0,
+                has_pending: false,
+                pending: 0,
+                guarded,
+                low,
+            };
+            let options = Options {
+                layout,
+                user: (&raw mut *user).cast(),
+                fetch: fetch_g,
+                memory: 32 << 20,
+                threads: 0,
+                margin: false,
+                uncounted: false,
+                begin: None,
+                isolated: true,
+                liveness: 2,
+            };
+
+            let made = dragoon_ppc_memory_new(&options, &regs, &[estimate; 2], &mem);
+            let e = &*made;
+            s.table = dragoon_table(e);
+            // When `low != 0`, compiled code addresses RAM via immediate displacement and must not read `s.memory`.
+            s.memory = if low != 0 { std::ptr::null_mut() } else { ram };
+            s.reserve = 1;
+            dragoon_hook_stop(e, 0x8000_3000, 9);
+
+            // Call 8 times so every faulting pc is learned on its first fault and steady-state calls never fault again.
+            let mut regions_after_first = 0;
+            let mut entered_before_last = 0;
+            let mut first_out = None;
+            for call in 0..8 {
+                if call == 7 {
+                    entered_before_last = dragoon_get_stats(e).entered;
+                }
+                s.pc = 0x8000_1000;
+                s.next = u64::MAX;
+                s.deadline = s.cycles + 100_000;
+                s.lr = 0x8000_3000;
+                s.gpr[1] = 0x8000_4400;
+                s.gpr[3] = 0x1234_5678;
+                s.gpr[4] = 0xc000_2000;
+                s.gpr[5] = 0xc000_2000;
+                s.gpr[7] = 0;
+                s.gpr[20] = 0xcc00_4004;
+                s.gpr[21] = 0xcc00_8000;
+                s.gpr[22] = 0xcc00_4010;
+                s.gpr[23] = if cross_mmio { 0xcc00_4020 } else { 0x8000_4300 };
+                s.gpr[24] = u32::from(cross_mmio);
+                let ev = dragoon_run(e, (s as *mut GuardState).cast());
+                assert_eq!((ev.kind, ev.reason, s.pc), (3, 9, 0x8000_3000));
+                user.flush_pipe();
+                if call == 0 {
+                    regions_after_first = dragoon_get_stats(e).regions;
+                    let dirty_ptr = dragoon_sparse_start(&*state_sparse).add(DIRTY_OFF);
+                    let dirty_slice = std::slice::from_raw_parts(dirty_ptr, 0x6000 >> DIRTY_SHIFT).to_vec();
+                    let ram_snap = std::slice::from_raw_parts(ram.add(0x4000), 0x500).to_vec();
+                    first_out = Some((
+                        s.gpr[25],
+                        s.gpr[26],
+                        s.gpr[15],
+                        s.fpr[1][0],
+                        s.fpr[14][0],
+                        ram_snap,
+                        dirty_slice,
+                        user.events.clone(),
+                    ));
+                }
+            }
+
+            let stats = dragoon_get_stats(e);
+            if guarded {
+                // First call faults once and recompiles careful (regions >= 3 vs 2 without guarding);
+                // by the 8th call every faulting pc is unmerged so it enters compiled code just once.
+                assert!(
+                    regions_after_first >= 3 && stats.entered - entered_before_last == 1,
+                    "expected guarded first-fault learning to stabilize (regions_after_first={}, delta_entered={})",
+                    regions_after_first,
+                    stats.entered - entered_before_last
+                );
+            }
+            let out = first_out.unwrap();
+
+            dragoon_free(made);
+            dragoon_sparse_free(state_sparse);
+            dragoon_guarded_free(ram_guard);
+            out
+        }
+    };
+
+    for cross_mmio in [false, true] {
+        let base = run_mode(false, false, cross_mmio);
+        let low_only = run_mode(false, true, cross_mmio);
+        let guard_high = run_mode(true, false, cross_mmio);
+        let guard_low = run_mode(true, true, cross_mmio);
+
+        assert_eq!(base.0, 0x1234_5678);
+        assert_eq!(base.1, 0x1234_5678);
+        assert_eq!(base.3, 3.0);
+        // Dirty marks must be set on written 512 B blocks (0x4000, 0x4200, 0x4400) and clear on unwritten 0x4800.
+        assert_eq!(base.6[0x4000 >> 9], 1);
+        assert_eq!(base.6[0x4200 >> 9], 1);
+        assert_eq!(base.6[0x4400 >> 9], 1);
+        assert_eq!(base.6[0x4800 >> 9], 0);
+
+        for (label, got) in [("low_only", low_only), ("guard_high", guard_high), ("guard_low", guard_low)] {
+            assert_eq!(got.0, base.0, "{label} r11 (cross_mmio={cross_mmio})");
+            assert_eq!(got.1, base.1, "{label} r12 (cross_mmio={cross_mmio})");
+            assert_eq!(got.2, base.2, "{label} r15 (cross_mmio={cross_mmio})");
+            assert_eq!(got.3.to_bits(), base.3.to_bits(), "{label} f1 (cross_mmio={cross_mmio})");
+            assert_eq!(got.4.to_bits(), base.4.to_bits(), "{label} f2 (cross_mmio={cross_mmio})");
+            assert_eq!(got.5, base.5, "{label} ram (cross_mmio={cross_mmio})");
+            assert_eq!(got.6, base.6, "{label} dirty (cross_mmio={cross_mmio})");
+            assert_eq!(got.7, base.7, "{label} mmio/pipe events (cross_mmio={cross_mmio})");
+        }
     }
 }

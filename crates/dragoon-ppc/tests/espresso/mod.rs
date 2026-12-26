@@ -12,7 +12,7 @@ use dragoon_ir::guest::*;
 use dragoon_ir::ir::{Access, Assumption, Leave, Op, Type};
 use dragoon_ir::verify::verify;
 use dragoon_ir::{Around, Function};
-use dragoon_ppc::{FLOATS, INTERPRET, NONE, Offsets, PS0, PS1, field, guest, lift};
+use dragoon_ppc::{FLOATS, INTERPRET, Liveness, NONE, Offsets, PS0, PS1, field, guest, lift_with};
 use dragoon_runtime::*;
 use dragoon_testing::{Linking, Mode, Totals};
 use std::collections::{HashMap, HashSet};
@@ -283,6 +283,8 @@ pub struct Jit {
     pub stopped: u64,
     /// How often a quantization register had another format than expected, by the pc where it happened.
     pub formats: HashMap<u32, u32>,
+    /// Dead-register omission level.
+    pub liveness: Liveness,
 }
 
 // Regions only have plain data and code.
@@ -330,6 +332,7 @@ impl Jit {
             several: false,
             fresh: HashSet::new(),
             formats: HashMap::new(),
+            liveness: Liveness::Exact,
         }
     }
 
@@ -363,7 +366,7 @@ impl Jit {
         };
         // Where the formats change again and again, every one of these instructions is left to the interpreter.
         let formats = (self.formats.get(&pc) < Some(&3)).then_some(s.gqr);
-        let mut f = lift(&self.guest, &fetch, &Around::NONE, formats, pc, self.mode.shape);
+        let mut f = lift_with(&self.guest, &fetch, &Around::NONE, formats, pc, self.mode.shape, self.liveness);
         let guest = &self.guest;
         let valid = |f: &Function| verify(guest, f).unwrap_or_else(|e| panic!("{e}\n{}", f.display(guest)));
         valid(&f);
@@ -428,7 +431,7 @@ impl Jit {
             Why::Deadline => Next::Enter,
             Why::Left(Leave::Stop(INTERPRET)) | Why::Slow(_) => Next::Step,
             Why::Left(_) => Next::Enter,
-            Why::Check => Next::Careful,
+            Why::Check | Why::Fault => Next::Careful,
             // Reserved stores leave like this if they are misaligned or go to a page with code.
             Why::Guard if s.reserves() => Next::Step,
             Why::Guard => Next::Reformat,
