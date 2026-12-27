@@ -6,7 +6,7 @@ use dragoon_engine::{Context, Decoder, Engine};
 use dragoon_ir::guest::{Base, ByteMap, Reg, Space, Storage};
 use dragoon_ir::{Around, Function, Guest, Shape, Type};
 use dragoon_ppc::{Liveness, Offsets};
-use dragoon_x64::Pipe;
+use dragoon_runtime::{FastWindow, Pipe};
 
 /// 32-bit PowerPC code with paired singles, for the engine.
 struct Decode {
@@ -227,7 +227,7 @@ pub unsafe extern "C" fn dragoon_ppc_interp_memory_new_ex(
     let (options, r, estimates, mem) = unsafe { (&*options, &*registers, &*estimates, memory.as_ref()) };
     let fast_window = unsafe { interp.as_ref() }
         .and_then(|ex| unsafe { ex.fast_window.as_ref() })
-        .map(|fw| dragoon_interp::FastWindow { base: fw.base, len: fw.len, host_offset: fw.host_offset });
+        .map(|fw| FastWindow { base: fw.base, len: fw.len, host_offset: fw.host_offset });
     let chains = unsafe { interp.as_ref() }
         .filter(|ex| !ex.chains.is_null() && ex.chain_count > 0)
         .map(|ex| {

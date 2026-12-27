@@ -472,3 +472,97 @@ fn notes_on_blocks() {
     f.note(|s| Some(note(s)));
     assert_eq!(f.notes, [first, yes, no, yes]);
 }
+
+/// Shared IR traversal and analysis helpers (`Op::can_leave`, `Function::rpo`, `Function::constant`, `analysis::needed`).
+#[test]
+fn shared_analysis_helpers() {
+    let mut g = guest();
+    // Space 0: checked, protected.
+    g.spaces[0].protect = Some(ByteMap { base: Base::State, offset: 2048, shift: 12, beyond: 0 });
+    // Space 1: open, unprotected.
+    g.spaces.push(Space {
+        name: "open".into(),
+        addr: Type::I32,
+        check_mask: 0,
+        check_value: 0,
+        offset_mask: u32::MAX.into(),
+        storage: Storage::Bytes,
+        unaligned: true,
+        margin: false,
+        guarded: false,
+        dirty: None,
+        protect: None,
+    });
+    // Space 2: guarded, unprotected.
+    g.spaces.push(Space {
+        name: "guarded".into(),
+        addr: Type::I32,
+        check_mask: 0xff00_0000,
+        check_value: 0x8000_0000,
+        offset_mask: 0x00ff_ffff,
+        storage: Storage::Bytes,
+        unaligned: false,
+        margin: false,
+        guarded: true,
+        dirty: None,
+        protect: None,
+    });
+
+    let acc = |space| Access { space: SpaceId(space), bytes: 4, big: false, signed: false };
+    let v0 = Value(0);
+    let s0 = Snap(0);
+    // Checked protected space: Address load cannot leave, Address store can (protection), Fast cannot.
+    assert!(Op::Load { acc: acc(0), base: v0, offset: 0, known: Known::Nothing, exit: s0 }.can_leave(&g));
+    assert!(!Op::Load { acc: acc(0), base: v0, offset: 0, known: Known::Address, exit: s0 }.can_leave(&g));
+    assert!(Op::Store { acc: acc(0), base: v0, offset: 0, value: v0, known: Known::Address, exit: s0 }.can_leave(&g));
+    assert!(!Op::Store { acc: acc(0), base: v0, offset: 0, value: v0, known: Known::Fast, exit: s0 }.can_leave(&g));
+    // Open unprotected space: neither load nor store can leave.
+    assert!(!Op::Load { acc: acc(1), base: v0, offset: 0, known: Known::Nothing, exit: s0 }.can_leave(&g));
+    assert!(!Op::Store { acc: acc(1), base: v0, offset: 0, value: v0, known: Known::Nothing, exit: s0 }.can_leave(&g));
+    // Guarded space: Address load/store can still fault/leave; Fast cannot.
+    assert!(Op::Load { acc: acc(2), base: v0, offset: 0, known: Known::Address, exit: s0 }.can_leave(&g));
+    assert!(Op::Store { acc: acc(2), base: v0, offset: 0, value: v0, known: Known::Marked, exit: s0 }.can_leave(&g));
+    assert!(!Op::Load { acc: acc(2), base: v0, offset: 0, known: Known::Fast, exit: s0 }.can_leave(&g));
+
+    // Build a multi-entry region with an Assumed constant, a dead pure value, and a cold block note.
+    let mut b = Builder::new(&g, 0x1000);
+    let [e0, e1, cold, hot] = [0; 4].map(|_| b.block());
+    b.enter(&[(0x1000, e0), (0x1004, e1)]);
+    b.switch(e0);
+    b.at(0x1000);
+    let assumed = b.assume(Type::I32, 7, 42);
+    let dead = b.bin(Bin::Add, assumed, assumed);
+    let c = b.read(Reg(3));
+    let zero = b.iconst(Type::I32, 0);
+    let cond = b.cmp(Cmp::Eq, c, zero);
+    b.sides([cold, hot]);
+    b.branch(cond, cold, hot);
+    b.switch(cold);
+    b.write(Reg(4), assumed);
+    b.leave(Leave::Return);
+    b.switch(hot);
+    b.leave(Leave::Return);
+    b.switch(e1);
+    b.at(0x1004);
+    b.leave(Leave::Return);
+    let mut f = b.finish();
+    assert_eq!(f.constant(assumed), Some(42));
+    assert_eq!(f.constant(dead), None);
+
+    // Mark `cold` as unseen; `rpo` must keep block 0 first, primary entry `e0` before `e1`, and `cold` last.
+    f.note(|s| (s.side == 1).then_some(Note { byte: 0x1000, bit: 1 }));
+    let mut rpo = vec![];
+    f.rpo(&mut rpo);
+    assert_eq!(rpo[0], 0);
+    assert_eq!(rpo[1], e0.0 as usize);
+    assert_eq!(*rpo.last().unwrap(), cold.0 as usize);
+
+    // `analysis::needed` drops `dead` and keeps `assumed` (used by `cold`'s exit).
+    let mut order = vec![];
+    f.postorder(&mut order);
+    let mut needed = vec![false; f.insts.len()];
+    let mut work = vec![];
+    dragoon_ir::analysis::needed(&f, &order, |op| op.can_leave(&g), &mut needed, &mut work);
+    assert!(needed[assumed.0 as usize]);
+    assert!(!needed[dead.0 as usize]);
+}

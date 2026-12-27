@@ -18,6 +18,7 @@ mod shuffle;
 use dragoon_ir::guest::{Base, Space};
 use dragoon_ir::{Function, Type};
 use dragoon_runtime::{Backend, Cost, Entry, Jump, Memory, Region, Setup};
+pub use dragoon_runtime::{FastWindow, Pipe, Quick};
 use exits::Tables;
 use regalloc2::{Algorithm, MachineEnv, PReg, PRegSet, RegClass, RegallocOptions};
 use std::sync::Arc;
@@ -28,42 +29,6 @@ use std::time::Instant;
 pub struct Tuning {
     /// Use the thorough register allocator instead of the fast one.
     pub thorough_registers: bool,
-}
-
-/// Shorter ways to the emulator for stores that miss the fast path. None of this is needed.
-#[derive(Clone, Copy, Default, Debug)]
-pub struct Quick {
-    /// The first argument of [`Self::store`].
-    pub user: usize,
-    /// Replaces [`Handlers::store`](dragoon_runtime::Handlers::store) where a space is not guarded and the store has at
-    /// most 8 bytes: `(user, address, value, acc)`, where `acc` is the number of bytes, plus 256 for big-endian. It gets no
-    /// state, which is out of date by then. Nonzero to leave with [`Why::Slow`](dragoon_runtime::Why::Slow).
-    pub store: Option<unsafe extern "C" fn(usize, u64, u64, u32) -> u64>,
-    /// Comes before both.
-    pub pipe: Option<Pipe>,
-    /// Fixed host address of space 0 below 2 GiB, if plain memory and any `Base::Memory` tables fit below 2 GiB.
-    /// Lets x86-64 address space 0 without a base register, freeing `RBX` for register allocation.
-    pub low: Option<i32>,
-    /// When true, a faulting guarded memory access leaves immediately with [`dragoon_runtime::Why::Fault`] instead of
-    /// calling the slow-path handler, so an engine can unmerge the faulting pc on its first fault.
-    pub leave_on_fault: bool,
-}
-
-/// A place in the guest's memory that collects what is written there.
-///
-/// If a store's address satisfies `address & mask == value`, compiled code appends the bytes at `*cur`, in the guest's
-/// order, and moves `cur` past them. If `cur` has reached `end`, the store takes the usual way. `cur` and `end` are offsets
-/// of `*mut u8` in the state. The buffer needs 8 more bytes behind `end`.
-#[derive(Clone, Copy, Debug)]
-pub struct Pipe {
-    /// The bits of the address to compare.
-    pub mask: u64,
-    /// What they are for this place.
-    pub value: u64,
-    /// Where the state has the address for the next byte.
-    pub cur: i32,
-    /// Where the state has the end of the buffer.
-    pub end: i32,
 }
 
 /// What a [`Compiler`] compiles for.
@@ -111,6 +76,7 @@ impl Compiler {
         assert!(setup.guest.spaces.iter().all(|s| !s.margin || whole(s)), "this memory space cannot have a margin");
         let mut guarded = setup.guest.spaces.iter().enumerate().filter(|(_, s)| s.guarded);
         assert!(guarded.all(|(i, s)| i == 0 && s.guardable()), "only the first memory space can be guarded, if it can");
+        assert!(quick.fast_window.is_none(), "dragoon-x64 does not support fast_window");
         if let Some(low) = quick.low {
             let s = setup.guest.spaces.first().expect("low address requires a memory space");
             let piece = s.piece().expect("low address requires a single-piece space");

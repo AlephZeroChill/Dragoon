@@ -13,8 +13,8 @@ use dragoon_engine::{Begin, Config, Decoder, Engine, Event, Fetch, Hook, Replace
 use dragoon_ir::{Live, Shape};
 use dragoon_runtime::faults::Guarded;
 use dragoon_runtime::os::Sparse;
-use dragoon_runtime::{Direct, Exit, Handlers, Layout, Links, Loaded, Why};
-use dragoon_x64::{Compiler, Pipe, Quick, Tuning};
+use dragoon_runtime::{Backend, Direct, Exit, FastWindow, Handlers, Layout, Links, Loaded, Pipe, Quick, Setup, Why};
+use dragoon_x64::{Compiler, Tuning};
 pub use ppc::*;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -270,72 +270,17 @@ struct SlowHandlers {
     leave_on_fault: bool,
 }
 
-/// Like [`x64`], with optional slow-path load and store callbacks for checked memory spaces.
-fn x64_slow(
-    decoder: Box<dyn Decoder>,
-    options: &Options,
-    start: u64,
-    helpers: Vec<Compute>,
-    slow: Option<SlowHandlers>,
-) -> *mut Engine {
-    let at = options.layout;
-    let layout = Layout {
-        cycles: at.cycles,
-        deadline: at.deadline,
-        pc: at.pc,
-        next: at.next,
-        bases: decoder.guest().spaces.iter().filter(|s| !s.flat()).map(|_| at.memory).collect(),
-        stop: Some(at.stop),
-        links: Some(Links::Direct(Direct { table: at.table, start, count: 1 << 30, shift: 2, twice: false })),
-        patch: true,
-        counts: !options.uncounted,
-        calls: (at.calls != 0).then_some(at.calls),
-    };
-    let handlers = match &slow {
-        Some(_) => Handlers { load: capi_slow_load, store: capi_slow_store, helpers },
-        None => Handlers { load: no_load, store: no_store, helpers },
-    };
-    let quick = slow.as_ref().map(|s| Quick {
-        user: options.user as usize,
-        store: s.fast_store,
-        pipe: s.pipe,
-        low: s.low,
-        leave_on_fault: s.leave_on_fault,
-    });
-    let quick = quick.unwrap_or_default();
-    let config = Config {
-        layout: layout.clone(),
-        handlers,
-        fetch: (options.fetch, options.user),
-        shape: Shape::BEST,
-        polls: None,
-        isolated: options.isolated,
-        memory: options.memory as usize,
-        threads: options.threads as usize,
-        begin: options.begin,
-        backend: Box::new(move |setup| Box::new(Compiler::with(setup, Tuning { thorough_registers: true }, quick))),
-    };
-    let engine = Box::into_raw(Box::new(Engine::new(decoder, config)));
-    if let Some(s) = slow {
-        let ptr = Box::into_raw(Box::new(Slow { user: options.user, layout, load: s.load, store: s.store })) as usize;
-        SLOW.get_or_init(Default::default).write().unwrap().insert(engine as usize, ptr);
-        SLOW_EPOCH.fetch_add(1, Ordering::Release);
-        HAS_SLOW.store(true, Ordering::Release);
-    }
-    engine
-}
-
-/// Like [`x64_slow`], using the threaded C interpreter backend (zero executable memory).
+/// Shared engine construction for all C API backends (x86-64 JIT and threaded C interpreter).
 #[allow(clippy::too_many_arguments)]
-fn interp_slow(
+fn build_engine(
     decoder: Box<dyn Decoder>,
     options: &Options,
     start: u64,
     helpers: Vec<Compute>,
     slow: Option<SlowHandlers>,
-    pinned: [Option<dragoon_ir::guest::Reg>; 2],
-    fast_window: Option<dragoon_interp::FastWindow>,
-    chains: Vec<dragoon_interp::CustomChain>,
+    shape: Shape,
+    fast_window: Option<FastWindow>,
+    make_backend: impl Fn(Setup, Quick) -> Box<dyn Backend + Send> + Send + Sync + 'static,
 ) -> *mut Engine {
     let at = options.layout;
     let layout = Layout {
@@ -356,34 +301,26 @@ fn interp_slow(
     };
     let quick = slow
         .as_ref()
-        .map(|s| dragoon_interp::Quick {
+        .map(|s| Quick {
             user: options.user as usize,
             store: s.fast_store,
-            pipe: s.pipe.map(|p| dragoon_interp::Pipe { mask: p.mask, value: p.value, cur: p.cur, end: p.end }),
+            pipe: s.pipe,
             fast_window,
             low: s.low,
             leave_on_fault: s.leave_on_fault,
         })
-        .unwrap_or(dragoon_interp::Quick { fast_window, ..Default::default() });
+        .unwrap_or(Quick { fast_window, ..Default::default() });
     let config = Config {
         layout: layout.clone(),
         handlers,
         fetch: (options.fetch, options.user),
-        shape: Shape { live: Live::Nowhere, ..Shape::BEST },
+        shape,
         polls: None,
         isolated: options.isolated,
         memory: options.memory as usize,
         threads: options.threads as usize,
         begin: options.begin,
-        backend: Box::new(move |setup| {
-            Box::new(dragoon_interp::Compiler::with_chains(
-                setup,
-                dragoon_interp::Tuning { pinned },
-                quick,
-                vec![],
-                chains.clone(),
-            ))
-        }),
+        backend: Box::new(move |setup| make_backend(setup, quick)),
     };
     let engine = Box::into_raw(Box::new(Engine::new(decoder, config)));
     if let Some(s) = slow {
@@ -393,6 +330,43 @@ fn interp_slow(
         HAS_SLOW.store(true, Ordering::Release);
     }
     engine
+}
+
+/// Like [`x64`], with optional slow-path load and store callbacks for checked memory spaces.
+fn x64_slow(
+    decoder: Box<dyn Decoder>,
+    options: &Options,
+    start: u64,
+    helpers: Vec<Compute>,
+    slow: Option<SlowHandlers>,
+) -> *mut Engine {
+    build_engine(decoder, options, start, helpers, slow, Shape::BEST, None, |setup, quick| {
+        Box::new(Compiler::with(setup, Tuning { thorough_registers: true }, quick))
+    })
+}
+
+/// Like [`x64_slow`], using the threaded C interpreter backend (zero executable memory).
+#[allow(clippy::too_many_arguments)]
+fn interp_slow(
+    decoder: Box<dyn Decoder>,
+    options: &Options,
+    start: u64,
+    helpers: Vec<Compute>,
+    slow: Option<SlowHandlers>,
+    pinned: [Option<dragoon_ir::guest::Reg>; 2],
+    fast_window: Option<FastWindow>,
+    chains: Vec<dragoon_interp::CustomChain>,
+) -> *mut Engine {
+    let shape = Shape { live: Live::Nowhere, ..Shape::BEST };
+    build_engine(decoder, options, start, helpers, slow, shape, fast_window, move |setup, quick| {
+        Box::new(dragoon_interp::Compiler::with_chains(
+            setup,
+            dragoon_interp::Tuning { pinned },
+            quick,
+            vec![],
+            chains.clone(),
+        ))
+    })
 }
 
 /// Ends an engine.
