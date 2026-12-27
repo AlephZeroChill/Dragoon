@@ -1,6 +1,6 @@
 //! The data structures. Indices instead of pointers, fixed-size instructions, everything owned by one [`Function`].
 
-use crate::guest::{HelperId, Reg, SpaceId};
+use crate::guest::{Guest, HelperId, Reg, SpaceId};
 
 /// The type of a value.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -641,14 +641,139 @@ impl Function {
         &self.insts[v.0 as usize]
     }
 
+    /// The constant value of `v`, if it is [`Op::Const`] or [`Op::Assumed`].
+    pub fn constant(&self, v: Value) -> Option<u64> {
+        match self.inst(v).op {
+            Op::Const(x) => Some(x),
+            Op::Assumed(i) => Some(self.assumptions[i as usize].value),
+            _ => None,
+        }
+    }
+
     /// The exit `s` and its register map.
     pub fn snap(&self, s: Snap) -> (&Snapshot, &[(Reg, Value)]) {
         let s = &self.snaps[s.0 as usize];
         (s, &self.maps[s.map as usize])
     }
+
+    /// Calls `f` on every direct value operand of `op`, including call arguments in [`Self::args`].
+    pub fn visit_operands(&self, mut op: Op, mut f: impl FnMut(Value)) {
+        match op {
+            Op::Call { args, n, .. } | Op::Compute { args, n, .. } => {
+                for &a in &self.args[args as usize..][..n as usize] {
+                    f(a);
+                }
+            }
+            _ => op.operands_mut(|v| f(*v)),
+        }
+    }
+
+    /// Calls `f` on every value referenced by snapshot `s` (its register map plus any computed pc / delay-slot target).
+    pub fn visit_snap(&self, s: Snap, mut f: impl FnMut(Value)) {
+        let (snap, map) = self.snap(s);
+        for &(_, v) in map {
+            f(v);
+        }
+        if let Pc::Value(v) = snap.pc {
+            f(v);
+        }
+        if let Some(Pc::Value(v)) = snap.next {
+            f(v);
+        }
+    }
+
+    /// Depth-first postorder of reachable blocks, placing the region's primary entry last so it comes first in reverse.
+    pub fn postorder(&self, out: &mut Vec<usize>) {
+        out.clear();
+        let (mut seen, mut stack) = (vec![false; self.blocks.len()], vec![(0usize, 0usize)]);
+        seen[0] = true;
+        while let Some((b, i)) = stack.pop() {
+            let term = &self.blocks[b].term;
+            // Visit `Enter` entries in reverse so the region's own entry is visited last and lands first in RPO.
+            let edge = match term {
+                Term::Enter(all) => all.len().checked_sub(i + 1).and_then(|j| term.edge(j)),
+                _ => term.edge(i),
+            };
+            match edge {
+                Some(e) => {
+                    stack.push((b, i + 1));
+                    let to = e.to.0 as usize;
+                    if !std::mem::replace(&mut seen[to], true) {
+                        stack.push((to, 0));
+                    }
+                }
+                None => out.push(b),
+            }
+        }
+    }
+
+    /// Reverse postorder of reachable blocks, moving cold (never-run, [`Self::notes`]) blocks to the end.
+    pub fn rpo(&self, out: &mut Vec<usize>) {
+        self.postorder(out);
+        out.reverse();
+        if !self.notes.is_empty() {
+            // Keep block 0 first, move blocks with notes (never-run blocks) to the end.
+            let mut hot = Vec::with_capacity(out.len());
+            let mut cold = Vec::new();
+            for &b in out.iter() {
+                if b != 0 && self.notes.get(b).copied().flatten().is_some() {
+                    cold.push(b);
+                } else {
+                    hot.push(b);
+                }
+            }
+            hot.extend(cold);
+            *out = hot;
+        }
+    }
 }
 
 impl Op {
+    /// Whether this instruction matters only for its SSA result value and has no side effects or exit.
+    pub fn is_pure(&self) -> bool {
+        use Op::*;
+        matches!(
+            self,
+            Param
+                | Const(_)
+                | Assumed(_)
+                | Bin(..)
+                | Un(..)
+                | Cast(..)
+                | Cmp(..)
+                | Fma { .. }
+                | VBin(..)
+                | VUn(..)
+                | VShift(..)
+                | VFma { .. }
+                | Vector(_)
+                | Splat(..)
+                | Extract(..)
+                | Insert(..)
+                | Shuffle(..)
+                | Lookup(..)
+                | Select(..)
+                | Get(_)
+                | Compute { .. }
+        )
+    }
+
+    /// Whether an instruction's exit can ever be taken given the guest's memory space properties.
+    pub fn can_leave(&self, guest: &Guest) -> bool {
+        match *self {
+            Op::Load { known: Known::Fast, .. } | Op::Store { known: Known::Fast, .. } => false,
+            Op::Load { acc, known, .. } => {
+                let s = &guest.spaces[acc.space.0 as usize];
+                !(s.open() || s.flat() || (matches!(known, Known::Address | Known::Marked) && !s.guarded))
+            }
+            Op::Store { acc, known, .. } => {
+                let s = &guest.spaces[acc.space.0 as usize];
+                !((known == Known::Marked && !s.guarded)
+                    || ((s.open() || s.flat() || (known == Known::Address && !s.guarded)) && s.protect.is_none()))
+            }
+            _ => self.exit().is_some(),
+        }
+    }
     /// The exit this instruction may take, if any.
     pub fn exit(&self) -> Option<Snap> {
         match *self {

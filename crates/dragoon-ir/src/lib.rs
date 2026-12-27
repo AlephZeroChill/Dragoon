@@ -6,6 +6,7 @@
 //! - [`ir`]: the data structures;
 //! - [`builder`]: how a decoder makes a region, writing guest registers as if they were variables;
 //! - [`shape`]: what decoders share when they choose a region;
+//! - [`analysis`]: shared linear-time traversal and liveness helpers for backends;
 //! - [`checks`]: a pass that merges the checks of memory accesses;
 //! - [`forward`]: a pass that forwards fast stores to later fast loads in the same block;
 //! - [`polls`]: a pass that merges polls;
@@ -14,6 +15,7 @@
 //!
 //! Nothing here may name a particular guest CPU (`tests/neutral.rs`).
 
+pub mod analysis;
 pub mod builder;
 mod cfg;
 pub mod checks;

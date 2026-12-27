@@ -235,6 +235,55 @@ pub struct Setup {
     pub handlers: Handlers,
 }
 
+/// Optional fast paths for memory accesses that miss a checked space's primary fast path.
+///
+/// Shared across native backends (`dragoon-x64`, `dragoon-interp`) so emulator configuration stays uniform.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Quick {
+    /// First argument of [`Self::store`].
+    pub user: usize,
+    /// Stateless slow-store callback `(user, address, value, acc)` where `acc = bytes | (big << 8)`.
+    /// Used on non-guarded spaces for stores of at most 8 bytes; returns nonzero to leave with [`Why::Slow`].
+    pub store: Option<unsafe extern "C" fn(usize, u64, u64, u32) -> u64>,
+    /// Optional write-gather pipe checked before [`Self::store`].
+    pub pipe: Option<Pipe>,
+    /// Optional secondary contiguous host-memory window for Space 0 (e.g., scratchpad / locked cache).
+    pub fast_window: Option<FastWindow>,
+    /// Fixed host address of Space 0 below 2 GiB, if plain memory and any `Base::Memory` tables fit below 2 GiB.
+    pub low: Option<i32>,
+    /// When true, a faulting guarded memory access leaves immediately with [`Why::Fault`] instead of calling
+    /// the slow-path handler, so an engine can unmerge the faulting pc on its first fault.
+    pub leave_on_fault: bool,
+}
+
+/// An additional contiguous host-memory window for Space 0 handled inline without slow callbacks.
+#[derive(Clone, Copy, Debug)]
+pub struct FastWindow {
+    /// Guest start address of the window.
+    pub base: u32,
+    /// Byte length of the window.
+    pub len: u32,
+    /// Signed byte offset from Space 0 host memory base to this window's backing storage.
+    pub host_offset: i32,
+}
+
+/// A place in guest memory that collects what is written there into a host buffer.
+///
+/// If a store's address satisfies `address & mask == value`, compiled code appends the bytes at `*cur`, in the guest's
+/// order, and moves `cur` past them. If `cur` has reached `end`, the store takes the usual path. `cur` and `end` are
+/// byte offsets of `*mut u8` in the state. The buffer needs 8 more bytes behind `end`.
+#[derive(Clone, Copy, Debug)]
+pub struct Pipe {
+    /// The bits of the address to compare.
+    pub mask: u64,
+    /// What they are for this place.
+    pub value: u64,
+    /// Where the state has the address for the next byte.
+    pub cur: i32,
+    /// Where the state has the end of the buffer.
+    pub end: i32,
+}
+
 /// What one compile cost and produced.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Cost {

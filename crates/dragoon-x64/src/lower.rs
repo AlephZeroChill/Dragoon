@@ -641,7 +641,7 @@ pub(crate) fn lower(s: &Own, f: &Function, c: &mut Code, scratch: &mut Scratch) 
     c.extended.clear();
     c.extended.resize(f.insts.len(), false);
     c.vectors = f.insts.iter().any(|i| i.ty == Some(Type::V128));
-    postorder(f, order);
+    f.postorder(order);
     let mut l = Lower { s, f, c, needed, uses, vals, bases: [VReg::invalid(); 8] };
     l.need(order, work);
     order.iter().for_each(|&b| l.count(b));
@@ -649,52 +649,8 @@ pub(crate) fn lower(s: &Own, f: &Function, c: &mut Code, scratch: &mut Scratch) 
     l.blocks(order);
 }
 
-fn postorder(f: &Function, out: &mut Vec<usize>) {
-    out.clear();
-    let (mut seen, mut stack) = (vec![false; f.blocks.len()], vec![(0, 0)]);
-    seen[0] = true;
-    while let Some((b, i)) = stack.pop() {
-        let term = &f.blocks[b].term;
-        // The code for the region's own entry should come first, so it has to be found last.
-        let edge = match term {
-            Term::Enter(all) => all.len().checked_sub(i + 1).and_then(|i| term.edge(i)),
-            _ => term.edge(i),
-        };
-        match edge {
-            Some(e) => {
-                stack.push((b, i + 1));
-                let to = e.to.0 as usize;
-                if !std::mem::replace(&mut seen[to], true) {
-                    stack.push((to, 0));
-                }
-            }
-            None => out.push(b),
-        }
-    }
-}
-
 fn is_float(op: Bin) -> bool {
     matches!(op, Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv)
-}
-
-/// Whether the instruction matters only for its result.
-fn pure(op: &Op) -> bool {
-    use Op::*;
-    let vectors = matches!(
-        op,
-        VBin(..)
-            | VUn(..)
-            | VShift(..)
-            | VFma { .. }
-            | Vector(_)
-            | Splat(..)
-            | Extract(..)
-            | Insert(..)
-            | Shuffle(..)
-            | Lookup(..)
-    );
-    let compute = matches!(op, Bin(..) | Un(..) | Cast(..) | Cmp(..) | Fma { .. } | Select(..) | Compute { .. });
-    vectors || compute || matches!(op, Const(_) | Assumed(_) | Get(_))
 }
 
 fn used(v: VReg) -> Operand {
@@ -724,68 +680,23 @@ impl Lower<'_> {
     /// Finds the values that matter. A loop may hand on a register that nobody reads, and an exit that is never taken needs
     /// no registers.
     fn need(&mut self, order: &[usize], work: &mut Vec<Value>) {
-        fn need(needed: &mut [bool], work: &mut Vec<Value>, v: Value) {
-            if !std::mem::replace(&mut needed[v.0 as usize], true) {
-                work.push(v);
-            }
-        }
-        fn exit(f: &Function, s: Snap, mut need: impl FnMut(Value)) {
-            let (snap, map) = f.snap(s);
-            map.iter().for_each(|&(_, v)| need(v));
-            for pc in [Some(snap.pc), snap.next].into_iter().flatten() {
-                if let Pc::Value(v) = pc {
-                    need(v);
-                }
-            }
-        }
-        fn operands(f: &Function, mut op: Op, mut need: impl FnMut(Value)) {
-            op.operands_mut(|v| need(*v));
-            if let Op::Call { args, n, .. } | Op::Compute { args, n, .. } = op {
-                f.args[args as usize..][..n as usize].iter().for_each(|&a| need(a));
-            }
-        }
-
-        let f = self.f;
-        work.clear();
-        // Where each parameter is, and the edges to each block.
-        let mut place = vec![(0, 0); f.insts.len()];
-        let mut into = vec![vec![]; f.blocks.len()];
-        for &b in order {
-            let data = &f.blocks[b];
-            data.params.iter().enumerate().for_each(|(i, p)| place[p.0 as usize] = (b, i));
-            data.term.edges().filter(|e| !e.args.is_empty()).for_each(|e| into[e.to.0 as usize].push(e));
-            for &v in data.insts.iter().filter(|&&v| !pure(&f.inst(v).op)) {
-                let op = f.inst(v).op;
-                operands(f, op, |v| need(self.needed, work, v));
-                if let Some(s) = op.exit().filter(|_| self.leaves(&op)) {
-                    exit(f, s, |v| need(self.needed, work, v));
-                }
-            }
-            match &data.term {
-                Term::Branch(c, ..) => need(self.needed, work, *c),
-                Term::Leave(_, s) => exit(f, *s, |v| need(self.needed, work, v)),
-                Term::Jump(_) | Term::Enter(_) => {}
-            }
-        }
-        while let Some(v) = work.pop() {
-            match f.inst(v).op {
-                Op::Param => {
-                    let (b, i) = place[v.0 as usize];
-                    into[b].iter().for_each(|e| need(self.needed, work, e.args[i]));
-                }
-                op => operands(f, op, |v| need(self.needed, work, v)),
-            }
-        }
+        let (s, f) = (self.s, self.f);
+        dragoon_ir::analysis::needed(f, order, |op| Self::op_leaves(s, f, op), self.needed, work);
     }
 
     /// Whether an instruction with an exit can ever take it.
-    fn leaves(&self, op: &Op) -> bool {
+    fn op_leaves(s: &Own, f: &Function, op: &Op) -> bool {
         let (acc, base, at, store) = match *op {
             Op::Load { acc, base, offset, known, .. } => (acc, base, (offset, known), None),
             Op::Store { acc, base, offset, known, .. } => (acc, base, (offset, known), Some(false)),
             _ => return true,
         };
-        plan(self.s, &self.to(acc, base, at, false), store, false).exit
+        let to = Self::access_target(s, f, acc, base, at, false);
+        plan(s, &to, store, false).exit
+    }
+
+    fn leaves(&self, op: &Op) -> bool {
+        Self::op_leaves(self.s, self.f, op)
     }
 
     // How often each value is used. Blocks come in postorder and are read backwards, so every use of a value that is not a
@@ -808,7 +719,7 @@ impl Lower<'_> {
         }
         for &v in data.insts.iter().rev() {
             let op = &f.inst(v).op;
-            if pure(op) && self.uses[v.0 as usize].all == 0 {
+            if op.is_pure() && self.uses[v.0 as usize].all == 0 {
                 continue;
             }
             if let Some(s) = op.exit().filter(|_| self.leaves(op)) {
@@ -1189,11 +1100,7 @@ impl Lower<'_> {
     }
 
     fn constant(&self, v: Value) -> Option<u64> {
-        match self.f.inst(v).op {
-            Op::Const(x) => Some(x),
-            Op::Assumed(i) => Some(self.f.assumptions[i as usize].value),
-            _ => None,
-        }
+        self.f.constant(v)
     }
 
     /// The value of a constant vector.
@@ -1344,7 +1251,7 @@ impl Lower<'_> {
     fn inst(&mut self, v: Value) {
         let f = self.f;
         let i = f.inst(v);
-        if pure(&i.op) && self.uses[v.0 as usize].all == 0 {
+        if i.op.is_pure() && self.uses[v.0 as usize].all == 0 {
             return;
         }
         if self.c.extended[v.0 as usize] || i.ty.is_some_and(|t| t != Type::I1) && self.folded(v) {
@@ -1642,11 +1549,22 @@ impl Lower<'_> {
         to
     }
 
-    fn to(&self, acc: Access, base: Value, (offset, known): (i32, Known), cas: bool) -> Target {
-        let addr = self.constant(base).map(|x| x.wrapping_add(offset as u64));
-        let align = if cas { acc.bytes } else { self.s.guest.spaces[acc.space.0 as usize].align(acc.bytes) };
-        let fixed = addr.and_then(|x| fixed(self.s, acc.space, x, align));
+    fn access_target(
+        s: &Own,
+        f: &Function,
+        acc: Access,
+        base: Value,
+        (offset, known): (i32, Known),
+        cas: bool,
+    ) -> Target {
+        let addr = f.constant(base).map(|x| x.wrapping_add(offset as u64));
+        let align = if cas { acc.bytes } else { s.guest.spaces[acc.space.0 as usize].align(acc.bytes) };
+        let fixed = addr.and_then(|x| fixed(s, acc.space, x, align));
         Target { acc, offset, known, fixed, cas, index: None }
+    }
+
+    fn to(&self, acc: Access, base: Value, at: (i32, Known), cas: bool) -> Target {
+        Self::access_target(self.s, self.f, acc, base, at, cas)
     }
 
     /// The operands after the address and the value that an access needs.

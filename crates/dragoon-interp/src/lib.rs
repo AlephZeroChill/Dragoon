@@ -16,6 +16,7 @@ use dragoon_ir::Function;
 use dragoon_ir::guest::Reg;
 use dragoon_ir::ir::Value;
 use dragoon_runtime::{Backend, Cost, Entry, Jump, Memory, Region, Setup};
+pub use dragoon_runtime::{FastWindow, Pipe, Quick};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -36,47 +37,6 @@ pub struct Tuning {
     /// (for example, a stack pointer and primary return/argument register).
     /// Must refer to `I32` or `I64` registers in `Setup::guest.regs`.
     pub pinned: [Option<Reg>; 2],
-}
-
-/// Optional fast paths for stores that miss the fast path of a checked space.
-#[derive(Clone, Copy, Default, Debug)]
-pub struct Quick {
-    /// First argument of [`Self::store`].
-    pub user: usize,
-    /// Stateless slow-store callback: `(user, address, value, acc)`.
-    pub store: Option<unsafe extern "C" fn(usize, u64, u64, u32) -> u64>,
-    /// Optional write-gather pipe checked before [`Self::store`].
-    pub pipe: Option<Pipe>,
-    /// Optional secondary contiguous host-memory window for Space 0 (e.g. scratchpad / locked cache).
-    pub fast_window: Option<FastWindow>,
-    /// Optional fixed host address below 2 GiB of Space 0 memory.
-    pub low: Option<i32>,
-    /// When true, a wrong address in a guarded space leaves with `Why::Fault`.
-    pub leave_on_fault: bool,
-}
-
-/// An additional contiguous host-memory window for Space 0 handled inline without slow callbacks.
-#[derive(Clone, Copy, Debug)]
-pub struct FastWindow {
-    /// Guest start address of the window.
-    pub base: u32,
-    /// Byte length of the window.
-    pub len: u32,
-    /// Signed byte offset from Space 0 host memory base to this window's backing storage.
-    pub host_offset: i32,
-}
-
-/// A memory-mapped write-gather pipe.
-#[derive(Clone, Copy, Debug)]
-pub struct Pipe {
-    /// Bits of the address to test.
-    pub mask: u64,
-    /// Expected masked value.
-    pub value: u64,
-    /// Byte offset of the write pointer in the guest state.
-    pub cur: i32,
-    /// Byte offset of the buffer end pointer in the guest state.
-    pub end: i32,
 }
 
 /// Callback that recognizes a custom superinstruction pattern at the start of `window`

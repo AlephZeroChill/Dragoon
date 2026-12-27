@@ -473,6 +473,19 @@ The R4300 decoder uses one for the floating-point unit's mode, which most games 
 
 The verifier cannot tell that a snapshot forgot a register that no earlier one listed. The random tests catch that.
 
+## Shared backend analyses
+
+`dragoon-ir` provides linear-time helpers shared across backends so each backend does not re-implement IR traversal:
+
+- **`Op::is_pure`** and **`Op::can_leave`**: whether an instruction has no side effects, and whether its exit can ever be
+  taken given the guest's memory space properties.
+- **`Function::constant`**, **`Function::visit_operands`**, **`Function::visit_snap`**: constant inspection (`Const` and
+  `Assumed`) and operand/snapshot value visitors.
+- **`Function::postorder`** and **`Function::rpo`**: depth-first block order placing the primary entry of `enter` first and
+  partitioning cold (`notes`-marked) blocks after hot blocks.
+- **`analysis::ParamEdges`** and **`analysis::needed`**: linear-time backward liveness across SSA operands and block
+  parameters.
+
 ## Size
 
 A region grows in step with its guest code: each guest instruction adds a bounded number of instructions and register
