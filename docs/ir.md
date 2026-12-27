@@ -135,7 +135,8 @@ registers, snapshots and memory need nothing new, and moving a value never chang
   knows its rounding and what it does with tiny numbers.
 - **Copies are exact.** `fwiden` and `fcut` go between single and double precision for guests that keep single numbers in
   double registers, as PowerPC does. No bit of a single number is lost on the way there and back, not even in a tiny
-  number or a signaling NaN. The one condition: the processor must not take tiny *operands* for zero.
+  number or a signaling NaN; the builder therefore folds `fcut(fwiden x)` to `x`. The one condition: the processor must
+  not take tiny *operands* for zero.
 
 A guest with other rules has to test for the cases that differ and leave them to the emulator, and likewise for
 exceptions. The R4300 decoder does **not** do so yet: it records no exceptions, and it leaves writes to FCR31 that change

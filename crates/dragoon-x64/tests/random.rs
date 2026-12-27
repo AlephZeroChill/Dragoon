@@ -239,3 +239,132 @@ fn fma_rounds_once() {
     }
     assert!(wrong.is_empty(), "{} wrong: {:#?}", wrong.len(), &wrong[..wrong.len().min(6)]);
 }
+
+#[test]
+fn unwidened_and_float_bit_ops() {
+    use dragoon_ir::guest::*;
+    use dragoon_ir::ir::*;
+    use dragoon_ir::{Builder, Guest, sem};
+    use dragoon_runtime::{Backend, Handlers, Layout, Memory, Setup};
+    use std::mem::offset_of;
+
+    #[repr(C)]
+    struct S {
+        pc: u64,
+        next: u64,
+        cycles: u64,
+        deadline: u64,
+        a: u32,
+        b: u32,
+        c: u32,
+        out_add: u32,
+        out_fma: u32,
+        out_neg: u32,
+        out_cut: u32,
+    }
+    let reg = |name: &str, offset: usize| RegDesc { name: name.into(), ty: Type::I32, offset: offset as u32 };
+    for nan in [NanRule::First, NanRule::Signaling] {
+        let guest = Guest {
+            regs: vec![
+                reg("a", offset_of!(S, a)),
+                reg("b", offset_of!(S, b)),
+                reg("c", offset_of!(S, c)),
+                reg("out_add", offset_of!(S, out_add)),
+                reg("out_fma", offset_of!(S, out_fma)),
+                reg("out_neg", offset_of!(S, out_neg)),
+                reg("out_cut", offset_of!(S, out_cut)),
+            ],
+            nan,
+            ..Default::default()
+        };
+        let layout = Layout {
+            pc: offset_of!(S, pc) as i32,
+            next: offset_of!(S, next) as i32,
+            cycles: offset_of!(S, cycles) as i32,
+            deadline: offset_of!(S, deadline) as i32,
+            stop: None,
+            bases: vec![],
+            links: None,
+            patch: false,
+            calls: None,
+            counts: true,
+        };
+        unsafe extern "C" fn load(_: *mut u8, _: *const dragoon_runtime::Exit, _: u64) -> dragoon_runtime::Loaded {
+            unreachable!()
+        }
+        unsafe extern "C" fn store(_: *mut u8, _: *const dragoon_runtime::Exit, _: u64, _: u64) -> u64 {
+            unreachable!()
+        }
+        let handlers = Handlers { load, store, helpers: vec![] };
+        let setup = Setup { guest: guest.clone(), layout: layout.clone(), handlers };
+        let mut compiler = Compiler::new(setup, Tuning { thorough_registers: true });
+        let mut memory = Memory::new(1 << 20);
+        let entry = compiler.entry(&mut memory);
+
+        let mut b = Builder::new(&guest, 0);
+        let [va, vb, vc] = [0, 1, 2].map(|r| b.read(Reg(r)));
+        let wa = b.cast(Cast::FWiden, Type::I64, va);
+        let wb = b.cast(Cast::FWiden, Type::I64, vb);
+        let na = b.cast(Cast::FToF, Type::I32, wa);
+        let nb = b.cast(Cast::FToF, Type::I32, wb);
+        let sum = b.bin(Bin::FAdd, na, nb);
+        let fma = b.fma(true, na, nb, vc);
+        let is_nan = b.cmp(Cmp::FUn, fma, fma);
+        let flipped = b.bin_imm(Bin::Xor, fma, 1 << 31);
+        let neg = b.select(is_nan, fma, flipped);
+        let neg = b.bin(Bin::FAdd, neg, vc);
+        let cut = b.cast(Cast::FCut, Type::I32, wa);
+        b.write(Reg(3), sum);
+        b.write(Reg(4), fma);
+        b.write(Reg(5), neg);
+        b.write(Reg(6), cut);
+        b.leave(Leave::Jump);
+        let region = compiler.compile(&b.finish(), &mut memory);
+
+        let samples: &[u32] = &[
+            0x0000_0000, // +0.0
+            0x8000_0000, // -0.0
+            0x0000_0001, // tiny subnormal
+            0x3f80_0000, // 1.0
+            0xbf80_0000, // -1.0
+            0x4020_0000, // 2.5
+            0x7f80_0000, // +inf
+            0x7fc0_0012, // qNaN
+            0x7f80_0034, // sNaN
+            0xff80_0056, // -sNaN
+        ];
+        for &a in samples {
+            for &b_val in samples {
+                for c in [0x0000_0000u32, 0x3f80_0000, 0x7fc0_0099, 0x7f80_0077] {
+                    let mut s = S {
+                        pc: 0,
+                        next: 0,
+                        cycles: 0,
+                        deadline: 1000,
+                        a,
+                        b: b_val,
+                        c,
+                        out_add: 0,
+                        out_fma: 0,
+                        out_neg: 0,
+                        out_cut: 0,
+                    };
+                    unsafe { entry.run(&region, (&raw mut s).cast(), &layout) };
+                    let wa = sem::cast(Cast::FWiden, Type::I32, Type::I64, a.into());
+                    let wb = sem::cast(Cast::FWiden, Type::I32, Type::I64, b_val.into());
+                    let na = sem::cast(Cast::FToF, Type::I64, Type::I32, wa);
+                    let nb = sem::cast(Cast::FToF, Type::I64, Type::I32, wb);
+                    let want_add = sem::bin(nan, Bin::FAdd, Type::I32, na, nb) as u32;
+                    let want_fma = sem::fma(nan, true, (Type::I32, Type::I32), na, nb, c.into()) as u32;
+                    let is_nan = sem::cmp(Cmp::FUn, Type::I32, want_fma.into(), want_fma.into());
+                    let want_neg0 = if is_nan { want_fma } else { want_fma ^ (1 << 31) };
+                    let want_neg = sem::bin(nan, Bin::FAdd, Type::I32, want_neg0.into(), c.into()) as u32;
+                    assert_eq!(s.out_add, want_add, "{nan:?} add ({a:#x}, {b_val:#x})");
+                    assert_eq!(s.out_fma, want_fma, "{nan:?} fma ({a:#x}, {b_val:#x}, {c:#x})");
+                    assert_eq!(s.out_neg, want_neg, "{nan:?} neg ({a:#x}, {b_val:#x}, {c:#x})");
+                    assert_eq!(s.out_cut, a, "{nan:?} cut ({a:#x})");
+                }
+            }
+        }
+    }
+}

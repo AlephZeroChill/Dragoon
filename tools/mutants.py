@@ -308,6 +308,16 @@ BUGS = [
     ("entries: none where paths join", "ir/shape", "c.1 > 1 && !middle", "c.1 > 9 && !middle"),
     ("entries: called function that is compiled into its caller", "ir/shape", "                    leaves = false;\n", ""),
     ("entries: instructions not listed", "ir/builder", "self.f.code = pcs;", ""),
+    ("ir: FCut(FWiden) returns wrong operand", "ir/builder", "if let (Cast::FCut, Op::Cast(Cast::FWiden, orig)) = (op, self.f.inst(a).op) {\n            return orig;\n        }", "if let (Cast::FCut, Op::Cast(Cast::FWiden, _)) = (op, self.f.inst(a).op) {\n            return self.iconst(ty, 0);\n        }"),
+    ("PowerPC: caller-live dead-at-call register dropped across bl", "ppc/lift", "base | self.live.get(&after).copied().unwrap_or(u128::MAX)", "base"),
+    ("PowerPC: outside return site treated as reading nothing at bl", "ppc/lift", "self.live.get(&after).copied().unwrap_or(u128::MAX)", "self.live.get(&after).copied().unwrap_or(0)"),
+    ("PowerPC: outside return site treated as reading nothing in liveness", "ppc/lift", "if how & ALWAYS != ALWAYS || link {\n                        add(after, u128::MAX);\n                    }", "if how & ALWAYS != ALWAYS {\n                        add(after, u128::MAX);\n                    } else if link {\n                        add(after, 0);\n                    }"),
+    ("PowerPC: single-precision float loop keeps join_entries", "ppc/lift", "&& out.instructions().any(|at| insn(at.pc as u32).is_some_and(single_arith))", "&& false"),
+    ("x64: compile_hook ignores DRAGOON_ORIGINAL", "x64/lib", "a.alu_imm(Alu::Cmp, true, Rm::R(RAX), -1);", "a.alu_imm(Alu::Cmp, true, Rm::R(RAX), 0);"),
+    ("x64: compile_hook ignores stop flag", "x64/lib", "a.cmp_byte(st(stop), 0);\n            to_deadline[1] = Some(a.jcc(Cc::NE));", "let _ = stop;"),
+    ("x64: clean leave omits cycles", "x64/exits", "a.store(8, st(s.layout.cycles), R8);", "let _ = R8;"),
+    ("x64: float bit op uses wrong pool mask", "x64/lower", "let mask = self.pool(u128::from(c));", "let mask = self.pool(0);"),
+    ("x64: unwidened folds under exact NaN rule", "x64/lower", "if self.exact() || self.f.inst(v).ty != Some(Type::I32) {", "if self.f.inst(v).ty != Some(Type::I32) {"),
     ("entries: any pc", "ir/verify", "check!(pcs.is_sorted_by(|x, y| x < y)", "check!(pcs.is_sorted()"),
     ("x64: entries: all go to the first block", "x64/emit", "target[c.succs(b)[entry].index()]", "target[c.succs(b)[0 * entry].index()]"),
     ("x64: entries: frame made for the first only", "x64/emit", "if b == 0 && extra > 0 {", "if b == 0 && extra > 0 && entry == 0 {"),
@@ -579,7 +589,7 @@ BUGS = [
     ("x64: vector shuffled in the wrong order", "x64/lower", "How::Back(op, n) => {\n                let b = self.float(y);\n                return self.make(M::VImm(op, n), RegClass::Float, &[b, a]);", "How::Back(op, n) => {\n                let b = self.float(y);\n                return self.make(M::VImm(op, n), RegClass::Float, &[a, b]);"),
     ("x64: rest of a number in a vector", "x64/lower", "_ if alone => a,", "Type::I32 => a,\n                    _ if alone => a,"),
     ("x64: rest of a wide number in a vector", "x64/lower", "_ if alone => a,", "Type::I64 => a,\n                    _ if alone => a,"),
-    ("x64: sum keeps what is above its first operand", "x64/lower", "Op::Bin(op, x, _) if is_float(op) => self.alone(x),", "Op::Bin(op, _, _) if is_float(op) => true,"),
+    ("x64: sum keeps what is above its first operand", "x64/lower", "Op::Bin(op, x, _) if is_float(op) => self.alone(self.unwrap_f32(x)),", "Op::Bin(op, _, _) if is_float(op) => true,"),
     ("x64: inverted operand that others need", "x64/lower", "self.inverted(y).filter(|_| self.folded(y))", "self.inverted(y).filter(|_| self.folded(x))"),
     ("x64: sign of the number that is added", "x64/lower", "sub: sub != less.is_some()", "sub"),
     ("x64: sign of the added NaN", "x64/exits", "flip(c, less))", "c)"),
@@ -730,7 +740,7 @@ BUGS = [
     ("PowerPC: liveness treats lr as dead at call", "ppc/lift", "pub const DEAD_AT_CALL: u128 = MIXED_DEAD | halves(9, 13);", "pub const DEAD_AT_CALL: u128 = MIXED_DEAD | range(LR, LR) | halves(9, 13);"),
     ("PowerPC: liveness treats hooked/helper call as normal", "ppc/lift", "if liveness != Liveness::Calling || exotic {", "if liveness != Liveness::Calling {"),
     ("PowerPC: liveness misses r11 register-save helper", "ppc/lift", "a == Operand::Reg(11)", "false"),
-    ("PowerPC: liveness treats conditional branch write as certain", "ppc/lift", "if how & ALWAYS != ALWAYS {\n                        add(after, u128::MAX);\n                    }", ""),
+    ("PowerPC: liveness treats conditional branch write as certain", "ppc/lift", "if how & ALWAYS != ALWAYS || link {\n                        add(after, u128::MAX);\n                    }", "if link {\n                        add(after, u128::MAX);\n                    }"),
     ("PowerPC: liveness ignores conditional write join", "ppc/lift", "blocks[i].to.iter().fold(blocks[i].outside, |x, &j| x | begin[j])", "blocks[i].to.iter().fold(blocks[i].outside, |x, &j| x & begin[j])"),
     ("PowerPC: liveness forgets rlwimi reads destination", "ppc/lift", "if insert { r(a) } else { 0 }", "0"),
     ("PowerPC: liveness forgets mtmsr keeps all live", "ppc/lift", "Insn::Unknown | Insn::Branch { .. } | Insn::ToMsr { .. } => (u128::MAX, 0),", "Insn::Unknown | Insn::Branch { .. } => (u128::MAX, 0),\n        Insn::ToMsr { s } => (r(s), one(MSR)),"),
@@ -844,7 +854,7 @@ def attempt(copy, bug):
         cargo += ["--test", "vectors", "--test", "engine"]
     if "arm64" in crates:
         cargo += ["--test", "known"]
-    if any(w in name for w in ["claims a place", "pieces of", "a hooked instruction", "nobody counts", "nobody has", "nobody looks there", "quick", "does not look", "uncount"]):
+    if any(w in name for w in ["claims a place", "pieces of", "a hooked instruction", "nobody counts", "nobody has", "nobody looks there", "quick", "does not look", "uncount", "compile_hook", "clean leave"]):
         cargo += ["--test", "engine"]
     if (
         "whole table" in name

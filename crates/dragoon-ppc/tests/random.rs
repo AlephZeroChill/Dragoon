@@ -159,13 +159,17 @@ fn cross_block_single_flow_boundaries() {
         0xec82_0072, // fmuls f4, f2, f1
         0x4e80_0020, // blr
     ];
-    // 2. Multi-entry region: `sc` at START+0x40 makes START+0x44 a region entry whose backedge writes single f1.
+    // 2. Multi-entry region: `sc` at START+0x50 makes START+0x54 a region entry, while the `r3 != 0` path
+    //    reaches START+0x54 with single-precision `f1` (`fadds`). Entering directly at START+0x54 with double `f1`
+    //    must still treat `f1` as a general double (not single from the in-region predecessor).
     let loop_entry = [
-        0x4400_0002, // sc (Unknown -> makes +4 an entry)
-        0xec82_0072, // fmuls f4, f2, f1   <-- region entry & loop header
-        0xec22_182a, // fadds f1, f2, f3
-        0x4200_fff8, // bdnz -8
-        0x4e80_0020, // blr
+        0x2c03_0000, // 0x40: cmpwi r3, 0
+        0x4182_000c, // 0x44: beq +12 (-> 0x50 sc)
+        0xec22_182a, // 0x48: fadds f1, f2, f3
+        0x4800_0008, // 0x4c: b +8 (-> 0x54)
+        0x4400_0002, // 0x50: sc (Unknown -> makes 0x54 a region entry)
+        0xec82_0072, // 0x54: fmuls f4, f2, f1   <-- region entry
+        0x4e80_0020, // 0x58: blr
     ];
     for s in [&mut want, &mut got] {
         put(s, START, &diamond);
@@ -185,9 +189,9 @@ fn cross_block_single_flow_boundaries() {
     assert_eq!(got.fpr[4][0], want_f4);
     got.compare(&want, &"diamond double path");
 
-    // Compile multi-entry region at START+0x40, then enter directly at START+0x44 with double f1.
+    // Compile multi-entry region at START+0x40 (r3 = 1 takes the fadds path), then enter directly at START+0x54 with double f1.
     for s in [&mut want, &mut got] {
-        (s.pc, s.lr, s.ctr, s.deadline) = ((START + 0x40).into(), HALT as u32, 2, 1000);
+        (s.pc, s.lr, s.gpr[3], s.deadline) = ((START + 0x40).into(), HALT as u32, 1, 1000);
         (s.fpr[1], s.fpr[2], s.fpr[3]) = ([dbl; 2], [one; 2], [one; 2]);
     }
     want.interpret();
@@ -196,7 +200,7 @@ fn cross_block_single_flow_boundaries() {
 
     let stepped = jit.totals.stepped;
     for s in [&mut want, &mut got] {
-        (s.pc, s.lr, s.ctr, s.deadline) = ((START + 0x44).into(), HALT as u32, 1, 1000);
+        (s.pc, s.lr, s.deadline) = ((START + 0x54).into(), HALT as u32, 1000);
         (s.fpr[1], s.fpr[2], s.fpr[3]) = ([dbl; 2], [one; 2], [one; 2]);
     }
     want.interpret();
@@ -326,7 +330,7 @@ fn liveness_contracts_and_edge_cases() {
         &dragoon_ir::Around::NONE,
         None,
         0x1000,
-        shape,
+        Shape { entries: true, ..shape },
         Liveness::Calling,
     );
     verify(&g, &normal_call).unwrap();
@@ -346,7 +350,7 @@ fn liveness_contracts_and_edge_cases() {
             &dragoon_ir::Around::NONE,
             None,
             0x1000,
-            shape,
+            Shape { entries: true, ..shape },
             Liveness::Calling,
         );
         verify(&g, &f).unwrap();
@@ -468,6 +472,149 @@ fn liveness_contracts_and_edge_cases() {
     verify(&g_msr, &msr_fn).unwrap();
     let msr_stop = regs_in_leave(&msr_fn, |h| h == Leave::Stop(dragoon_ppc::INTERPRET));
     assert_ne!(msr_stop & (1 << 5), 0, "mtmsr must keep dirty r5 live before stopping");
+
+    // 7. Interprocedural caller-live register across `bl` (e.g. GHS keeping r0 live past a leaf call):
+    //    when the return site (`after`) is in the region, registers live at `after` stay live at Leave::Call,
+    //    while dead-at-call registers not read by `after` are still omitted.
+    let or_r = |a: u32, s: u32, b: u32| (31 << 26) | (s << 21) | (a << 16) | (b << 11) | (444 << 1);
+    let caller_live_code = [
+        addi(0, 0, 7),  // r0 = 7 (normally DEAD_AT_CALL, but read after `bl` below)
+        cmpwi(0, 3, 0), // cr0 (dead at call, not read after `bl`)
+        bl(0x100),      // call normal function at 0x1108
+        or_r(3, 0, 0),  // mr r3, r0 (reads r0 after `bl`!)
+        blr,
+    ];
+    let fetch_caller = |pc: u32| {
+        if pc == 0x1108 {
+            return Some(addi(3, 3, 1));
+        }
+        pc.checked_sub(0x1000).filter(|d| d % 4 == 0).and_then(|d| caller_live_code.get((d / 4) as usize).copied())
+    };
+    let f_caller = lift_with(
+        &g,
+        &fetch_caller,
+        &dragoon_ir::Around::NONE,
+        None,
+        0x1000,
+        Shape { entries: true, join_entries: true, ..shape },
+        Liveness::Calling,
+    );
+    verify(&g, &f_caller).unwrap();
+    let live_at_bl = regs_in_leave(&f_caller, |h| matches!(h, Leave::Call(_)));
+    assert_ne!(live_at_bl & (1u128 << 0), 0, "r0 read after bl must stay live at Leave::Call");
+    assert_eq!(live_at_bl & (1u128 << CR), 0, "cr0 not read after bl must still be omitted at Leave::Call");
+
+    // 7a. Inlined small callee sets r0, calls a larger non-inlined function, then reads r0:
+    //     the return site in the inlined copy is outside the region, so r0 must stay live at both an earlier exit
+    //     and Leave::Call.
+    let outer_code = [bl(0x100), blr]; // 0x1000: bl 0x1100; blr
+    let small_callee = [
+        addi(0, 0, 7), // 0x1100: r0 = 7
+        lwz(6, 1, 0),  // 0x1104: earlier exit — r0 must remain live here too
+        bl(0x100),     // 0x1108: bl 0x1208 (non-small)
+        or_r(3, 0, 0), // 0x110c: mr r3, r0
+        blr,           // 0x1110
+    ];
+    let fetch_inlined = |pc: u32| {
+        if let Some(d) = pc.checked_sub(0x1000).filter(|d| d % 4 == 0 && (*d / 4) < outer_code.len() as u32) {
+            return Some(outer_code[(d / 4) as usize]);
+        }
+        if let Some(d) = pc.checked_sub(0x1100).filter(|d| d % 4 == 0 && (*d / 4) < small_callee.len() as u32) {
+            return Some(small_callee[(d / 4) as usize]);
+        }
+        if let Some(d) = pc.checked_sub(0x1208).filter(|d| d % 4 == 0) {
+            let i = d / 4;
+            if i < 20 {
+                return Some(addi(3, 3, 1));
+            }
+            if i == 20 {
+                return Some(blr);
+            }
+        }
+        None
+    };
+    let f_inlined = lift_with(
+        &g,
+        &fetch_inlined,
+        &dragoon_ir::Around::NONE,
+        None,
+        0x1000,
+        Shape { inline: 8, entries: true, join_entries: true, ..shape },
+        Liveness::Calling,
+    );
+    verify(&g, &f_inlined).unwrap();
+    let load_snap = f_inlined
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find_map(|&v| {
+            matches!(f_inlined.inst(v).op, dragoon_ir::ir::Op::Load { .. })
+                .then(|| f_inlined.inst(v).op.exit())
+                .flatten()
+        })
+        .expect("inlined load has exit");
+    assert!(
+        f_inlined.snap(load_snap).1.iter().any(|&(r, _)| r == Reg(0)),
+        "r0 must stay live at earlier exit before bl when return site in inlined callee is outside the region"
+    );
+    let live_inlined_bl = regs_in_leave(&f_inlined, |h| matches!(h, Leave::Call(_)));
+    assert_ne!(
+        live_inlined_bl & (1u128 << 0),
+        0,
+        "r0 must stay live at Leave::Call when return site in inlined callee is outside the region"
+    );
+
+    // 7b. Case 7 when the return site (0x100c) is already taken by another region:
+    //     r0 must stay live at Leave::Call because the code after the call is outside the region.
+    let f_taken = lift_with(
+        &g,
+        &fetch_caller,
+        &dragoon_ir::Around { taken: &|pc| pc == 0x100c, wanted: &[] },
+        None,
+        0x1000,
+        Shape { entries: true, join_entries: true, ..shape },
+        Liveness::Calling,
+    );
+    verify(&g, &f_taken).unwrap();
+    let live_taken_bl = regs_in_leave(&f_taken, |h| matches!(h, Leave::Call(_)));
+    assert_ne!(
+        live_taken_bl & (1u128 << 0),
+        0,
+        "r0 must stay live at Leave::Call when return site is taken by another region"
+    );
+
+    // 8. Single-precision FP loop under Shape::BEST (`join_entries: true`) preserves single_flow into the loop
+    //    (avoiding double-rounding `Fma { i64 -> i32 }` slow paths when operands were loaded by `lfs`).
+    let fmadds = |d: u32, a: u32, b: u32, c: u32| (59 << 26) | (d << 21) | (a << 16) | (b << 11) | (c << 6) | (29 << 1);
+    let bne = |off: i32| (16 << 26) | (4 << 21) | (2 << 16) | ((off as u32) & 0xfffc);
+    let fp_loop = [
+        lfs(3, 1, 0),       // 0x1000: loop-invariant f3 = single
+        lfs(4, 1, 4),       // 0x1004: loop-invariant f4 = single
+        lfs(5, 1, 8),       // 0x1008: loop-invariant f5 = single
+        fmadds(6, 3, 5, 4), // 0x100c: loop header
+        addi(3, 3, -1),     // 0x1010
+        cmpwi(0, 3, 0),     // 0x1014
+        bne(-12),           // 0x1018 -> 0x100c
+        blr,                // 0x101c
+    ];
+    let f_fp = lift_with(
+        &g,
+        &fetch_slice(0x1000, &fp_loop),
+        &dragoon_ir::Around::NONE,
+        None,
+        0x1000,
+        Shape::BEST,
+        Liveness::Calling,
+    );
+    verify(&g, &f_fp).unwrap();
+    let has_mixed_fma = f_fp.insts.iter().any(|inst| {
+        matches!(
+            inst.op,
+            dragoon_ir::ir::Op::Fma { a, .. }
+                if inst.ty == Some(dragoon_ir::Type::I32) && f_fp.inst(a).ty == Some(dragoon_ir::Type::I64)
+        )
+    });
+    assert!(!has_mixed_fma, "single-precision FP loop must keep single_flow without mixed-width FMA");
 }
 
 #[test]

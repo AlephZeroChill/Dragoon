@@ -1117,3 +1117,46 @@ fn memory_runs_out() {
     println!("{s:?}");
     assert!(s.code < 12 << 20 && s.code > 5 << 20);
 }
+
+/// A replacement hook that sets `stop` and returns a compiled target PC must stop before executing the target.
+#[test]
+fn compile_hook_respects_stop_flag() {
+    unsafe extern "C" fn stop_and_jump(target: *mut c_void, state: *mut u8, _: u64) -> u64 {
+        unsafe { &*state.cast::<State>() }.stop.store(1, Relaxed);
+        target as usize as u64
+    }
+    let mut w = Window::new(PLAN);
+    let mut s = w.core();
+    let target = START + 4;
+    // START: nop; target: addi r3, r3, 1; blr
+    s.store(START, 4, 0x6000_0000);
+    s.store(target, 4, 14u64 << 26 | 3 << 21 | 3 << 16 | 1);
+    s.store(target + 4, 4, BLR.into());
+    let code = Code { core: &raw const *s, range: START..START + 12 };
+    let engine = engine_with(Box::new(Decode), &code, Shape::BEST, None, 8 << 20, 1, layout(false));
+    s.use_links(engine.table());
+    // Precompile `target` so the direct link table has an entry for it.
+    engine.precompile([target.into()].into_iter(), s.gqr);
+    engine.wait();
+    assert_ne!(unsafe { *engine.table().add((target / 4) as usize) }, 0, "target must be compiled");
+    engine.hook(START.into(), Some(Hook::Call(stop_and_jump, target as usize as *mut c_void)));
+    (s.pc, s.lr, s.gpr[3], s.deadline) = (START.into(), HALT as u32, 42, s.cycles + 10_000);
+    let ev = unsafe { engine.run((&raw mut *s).cast()) };
+    assert_eq!(ev, Event::Stopped);
+    assert_eq!(s.pc, u64::from(target));
+    assert_eq!(s.gpr[3], 42, "target must not execute after hook sets stop");
+
+    // A replacement hook returning ORIGINAL must run the original instruction once and continue.
+    unsafe extern "C" fn once_original(count: *mut c_void, _: *mut u8, _: u64) -> u64 {
+        let prev = unsafe { &*count.cast::<AtomicU64>() }.fetch_add(1, Relaxed);
+        assert_eq!(prev, 0, "ORIGINAL hook must not re-enter endlessly");
+        ORIGINAL
+    }
+    let seen = AtomicU64::new(0);
+    engine.hook(START.into(), Some(Hook::Call(once_original, (&raw const seen).cast_mut().cast())));
+    (s.pc, s.lr, s.gpr[3], s.deadline) = (START.into(), HALT as u32, 42, s.cycles + 10_000);
+    s.stop.store(0, Relaxed);
+    let ev = unsafe { engine.run((&raw mut *s).cast()) };
+    assert_eq!(ev, Event::Interpret);
+    assert_eq!((s.pc, s.gpr[3], seen.into_inner()), (HALT, 43, 1));
+}
