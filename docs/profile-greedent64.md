@@ -61,7 +61,8 @@ Share of the emulation thread's user cycles, from one `perf` run each:
 - **No player input.** The run covers menus, demos and CPU-controlled fights.
 - **Rollback was run once per configuration.** Compiling fell from 26% to 22% of CPU with the fast allocator.
 - **The rollback self-test fails, with or without the changes.** Both report 14 mismatches in 870 cycles, so the allocator
-  is not the cause. The cause is not known. Dragoon's comparison in Greedent64 needs it fixed or explained first.
+  is not the cause. Later we found that the differing data in Super Smash Bros. are pixels: repeated frames do not draw,
+  and the graphics card writes its pictures to the guest's memory without telling the rollback code. The registers agree.
 - **One screenshot differed.** Five configurations gave identical images at frames 6000, 7200, 7600 and 8000, but one
   differed at frame 4000. This is not explained.
 

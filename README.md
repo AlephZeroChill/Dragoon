@@ -1,29 +1,40 @@
 # Dragoon
 
-A JIT library for emulators, in early development. It aims to give any emulator an optimizing JIT that understands guest
-registers, memory and exits, while the emulator keeps control of its own runtime.
+An optimizing JIT library for emulators, written in Rust with a C/C++ API. It understands guest registers, memory spaces,
+dirty-memory tracking, and exits, while the emulator keeps full control of its own runtime.
 
-**It is a prototype.** What exists is the IR and its specification, a reference evaluator that defines what every
-operation means, decoders for R4300, PowerPC and 64-bit Arm code, an x86-64 backend, and an [engine](docs/engine.md)
-that does everything around the compiler, also for C and C++. A second backend on Cranelift is there to test against. An
-[experimental branch of Greedent64](docs/greedent64.md) runs games with it, in half the CPU time per frame of its own
-JIT, and [a fork of Cemu-Poyo](docs/cemu.md) runs Smash 4, at 92% of Poyo's speed. [A fork of OpenSmash-Ultimate](docs/opensmash.md)
-has it in place of a static recompiler, and runs Smash Ultimate at 60 frames a second.
+Dragoon provides a specified [IR](docs/ir.md) with a reference evaluator, guest decoders for **MIPS R4300**, **PowerPC**,
+and **AArch64**, a custom x86-64 backend, and an [engine](docs/engine.md) that handles region compilation, background precompilation, linking, hooking, and code invalidation.
 
-| Step | State |
-| --- | --- |
-| 1. Profile Greedent64 | Done: [worth continuing](docs/profile-greedent64.md) |
-| 2. Specify the IR | [Version 0](docs/ir.md) |
-| 3. Test harness | Random programs against independent interpreters, and whole games in lockstep. Hardware test ROMs through Greedent64 |
-| 4. MIPS prototype | Done, and [in an emulator](docs/greedent64.md): [whole functions pay, live registers do not](docs/registers.md), [merged checks do](docs/x64.md#memory-checks) |
-| 5. Own x86-64 backend | Works: [a quarter of the cycles](docs/x64.md) of Greedent64's JIT, 6x to 10x faster to compile |
-| 6. AArch64 and PowerPC slices | PowerPC works, in [small programs](docs/ppc.md) and [in an emulator](docs/cemu.md). [AArch64 code](docs/arm64.md) works as a guest, also [in place of a static recompiler](docs/opensmash.md). AArch64 as a host is not started |
+It runs on x86-64 [Linux and Windows](docs/platforms.md); an AArch64 host backend is planned, but not yet started.
 
-Start with the [proposal](docs/proposal.md), then the [IR](docs/ir.md) and the [decisions](docs/decisions.md). It runs on x86-64 [Linux and Windows](docs/platforms.md).
+## Why Dragoon?
 
-```
-cargo test                  # a few seconds once built, on Linux and Windows
-python3 tools/mutants.py    # checks that the tests catch deliberate bugs
-```
+Rollback netcode demands two things ordinary JITs treat as afterthoughts: sub-millisecond resimulation and cheap,
+fine-grained dirty-memory tracking. Copying all of guest RAM on every frame does not scale, and OS write-protection
+traps (`mprotect` / `VirtualProtect`) are coarse (4 KiB pages) and expensive when hit every frame.
+
+Dragoon makes rollback memory tracking a first-class part of the IR and code generator. Stores write directly to a flat
+dirty-byte table, so snapshot save and restore copy only the lines that actually changed. Because the compiler understands guest memory spaces, adjacent loads and stores from the same base register share [merged address checks](docs/x64.md#memory-checks) and coalesced dirty marks, recovering more than half the cost of per-access bounds and table updates.
+
+Just as importantly for netplay, timing never changes results. Compiled code, slow paths, and single-instruction
+fallback produce the exact same state, stores, cycles, and polls regardless of when a region is compiled, evicted, or
+dropped. Region hashing lets rollback restores and self-modifying code drop only regions whose bytes actually
+changed rather than flushing the cache. Compile time scales linearly with code size, background engine threads compile
+whole functions ahead of the guest so fights do not hitch, and inline `Call` hooks invoke emulator HLEs directly from
+compiled code without exiting the engine.
+
+The goal of Dragoon is to make it easy to have performance on par or better than native gcc/clang -o3 compiled code while having extremely cheap rollback memory tracking.
+
+## Integrations
+
+To validate the Dragoon works, I built several emulators/runtimes with rollback to evaluate that it was both fast and useful.
+
+| Project | Guest | Status & Measured Results |
+| --- | --- | --- |
+| [Greedent64](docs/greedent64.md) | MIPS R4300 (N64) | Runs games including online rollback; cuts Smash Remix fight mean from 2.21 to 1.57 ms (1.54 to 1.64 ms), p99 from 7.8 to 3.0 ms, and rollback resim frames from 0.61 to 0.28 ms |
+| [Emissary-Dragoon](https://github.com/AlephZeroChill/Emissary-Dragoon) | PowerPC (Wii) | Replaces static recompilation in EmissaryRecomp for Brawl / Project+; across 3 replays with 4f rollback depth, 3.067 ms (2.810 to 3.257 ms) per update and 0.551 ms per resim frame vs 3.748 ms / 0.696 ms for static recomp and 5.148 ms / 1.023 ms for Dolphin |
+| [Cemu-Poyo](docs/cemu.md) | PowerPC (Wii U) | Runs Super Smash Bros. for Wii U at comparable speed |
+| [OpenSmash-Dragoon](docs/opensmash.md) | AArch64 (Switch) | Replaces static recompilation for Super Smash Bros. Ultimate at comparable speeds without recompilation |
 
 Licensed under [MIT](LICENSE).
