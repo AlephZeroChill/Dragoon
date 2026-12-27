@@ -1,8 +1,8 @@
 # Dragoon in Cemu
 
 Does the design hold up in a second real emulator, with another processor and code in C++? **Yes: Super Smash Bros. for
-Wii U runs with it, and rollback stays exact.** It is not faster than Poyo there yet. The average frame takes about 8% more
-CPU time, but the longest ones take far less.
+Wii U runs with it, and rollback stays exact.** Typical frame times are now roughly even with Poyo (ranges overlap across
+runs), while the longest frames stay shorter.
 
 Cemu-Dragoon is a fork of Cemu-Poyo, whose own JIT is the well-tuned Poyo. Dragoon comes in as a static library through its
 [C interface](engine.md), replaces the recompiler, and is on by default. `CEMU_DRAGOON=0` gives Poyo back.
@@ -13,16 +13,16 @@ A match between two characters without a speed limit, in ms per frame. Pictures 
 
 | | Poyo | Dragoon |
 | --- | --- | --- |
-| CPU time of all three guest cores, mean | **2.76** (2.61 to 2.85) | 2.98 (2.84 to 3.07) |
-| Whole frame, median | **2.54** (2.50 to 2.60) | 3.03 (2.90 to 3.12) |
-| 99% of the frames are below | 9.0 (6.9 to 10.0) | **5.8** (5.4 to 6.2) |
-| The longest frame | 57 (19 to 70) | **7.7** (7.4 to 8.3) |
+| CPU time of all three guest cores, mean | 2.89 (2.77 to 2.99) | 2.86 (2.63 to 3.16) |
+| Whole frame, median | 3.04 (2.93 to 3.14) | 2.98 (2.72 to 3.32) |
+| 99% of the frames are below | 4.64 (4.16 to 5.15) | 4.87 (4.65 to 5.06) |
+| The longest frame | 6.75 (6.44 to 7.25) | **5.63** (5.24 to 5.88) |
 
-Four runs each, taking turns, of about 560 frames, on a modern x86-64 CPU. Ranges are over the runs.
+Three runs each, taking turns, of about 570 frames, on a modern x86-64 CPU. Ranges are over the runs.
 
-- **Poyo is ahead in typical frames,** by about a fifth.
-- **Poyo has hitches, Dragoon does not.** The likely reason is that Dragoon compiles everything it finds before the game
-  starts, and Poyo most code only when it runs. That was not looked into.
+- **Typical frames are roughly even:** the ranges for guest CPU time, median and p99 overlap across runs.
+- **The longest frame is shorter with Dragoon:** 5.24 to 5.88 ms against 6.44 to 7.25 ms. The likely reason is that Dragoon
+  compiles everything it finds before the game starts, and Poyo compiles more code only when it runs.
 
 ### Large games are about the size of code
 
@@ -42,6 +42,7 @@ So what makes code smaller makes it faster, even if it saves no instruction that
 | Without values that only impossible exits need | 3.17 to 3.27 | 308 MiB |
 | Entries lead straight to their code | 3.06 to 3.12 | 303 MiB |
 | Shorter accesses and jumps to computed addresses | 2.82 to 3.07 | 264 MiB |
+| Calling-convention liveness, direct hooks and float lowering | 2.63 to 3.16 | 211 MiB |
 
 What is left, by how much of the time goes there: writing registers back at the ends of blocks, a quarter of the time, and
 paired singles, whose two halves are computed one after the other where Poyo computes both at once.
@@ -73,7 +74,7 @@ memory differs on purpose, with both JITs.
 - **One game.** Everything above is Super Smash Bros. for Wii U.
 - **One host thread for all guest cores.** That is how Cemu's rollback works. With a thread for each,
   [memory order](memory-ordering.md) is not done.
-- **Memory:** 265 MiB of machine code and 161 MiB of tables, against about 28 MiB with Poyo, which compiles only what runs.
+- **Memory:** 211 MiB of machine code and 143 MiB of tables, against about 28 MiB with Poyo, which compiles only what runs.
 
 ## Repeating it
 
