@@ -773,27 +773,60 @@ impl Lower<'_> {
                         self.count_int(y)
                     }
                 }
-                Op::Bin(op, x, y) if is_float(op) => [x, y].into_iter().for_each(|x| self.count_float(x)),
+                Op::Bin(op, x, y) if is_float(op) => {
+                    for a in [x, y] {
+                        if self.unwidened(a).is_some() { self.count_cond(a) } else { self.count_float(a) }
+                    }
+                }
                 Op::Cmp(Cmp::FEq | Cmp::FLt | Cmp::FLe | Cmp::FUn, x, y) => {
                     [x, y].into_iter().for_each(|x| self.count_float(x))
+                }
+                Op::Bin(Bin::And | Bin::Or | Bin::Xor, x, y)
+                    if matches!(self.ty(x), Type::I32 | Type::I64)
+                        && self.uses[v.0 as usize].float > 0
+                        && self.uses[v.0 as usize].int == 0
+                        && (self.constant(x).is_some() ^ self.constant(y).is_some()) =>
+                {
+                    let non_const = if self.constant(x).is_some() { y } else { x };
+                    self.count_float(non_const);
                 }
                 Op::Bin(_, x, y) | Op::Cmp(_, x, y) => [x, y].into_iter().for_each(|x| self.count_int(x)),
                 Op::Fma { a, b, c, .. } if f.inst(v).ty != f.inst(a).ty => {
                     [a, b, c].into_iter().for_each(|x| self.count_float(x))
                 }
-                Op::Fma { a, b, c, .. } | Op::VFma { a, b, c, .. } => {
+                Op::Fma { a, b, c, .. } => {
+                    if self.unwidened(b).is_some() {
+                        self.count_cond(b)
+                    } else {
+                        self.count_float(b)
+                    }
+                    for x in [a, c] {
+                        if self.opposite(op, x).is_some() || self.unwidened(x).is_some() {
+                            self.count_cond(x);
+                        } else {
+                            self.count_float(x);
+                        }
+                    }
+                }
+                Op::VFma { a, b, c, .. } => {
                     self.count_float(b);
                     for x in [a, c] {
                         if self.opposite(op, x).is_some() { self.count_cond(x) } else { self.count_float(x) }
                     }
                 }
                 Op::Un(Un::Clz | Un::SExt8 | Un::SExt16, x) => self.count_int(x),
+                Op::Cast(Cast::FToF, _) if self.unwidened(v).is_some() && self.folded(v) => {
+                    self.count_float(self.unwidened(v).unwrap());
+                }
                 Op::Cast(Cast::FToF | Cast::FToS | Cast::FWiden, x) | Op::Un(_, x) => self.count_float(x),
                 Op::Cast(_, x) => self.count_int(x),
                 Op::Select(c, x, y) => {
                     self.count_cond(c);
-                    // Either kind of register will do.
-                    [x, y].into_iter().for_each(|x| self.uses[x.0 as usize].all += 1);
+                    if self.floats(v) {
+                        [x, y].into_iter().for_each(|x| self.count_float(x));
+                    } else {
+                        [x, y].into_iter().for_each(|x| self.uses[x.0 as usize].all += 1);
+                    }
                 }
                 Op::Guard { cond, .. } => self.count_cond(cond),
                 Op::Load { acc, base, offset, .. } => self.count_address(acc, base, offset),
@@ -873,6 +906,23 @@ impl Lower<'_> {
             Op::Bin(Bin::Xor, x, y) if self.vector(y) == Some(u128::MAX) => Some(x),
             _ => None,
         }
+    }
+
+    /// If `v` narrows a widened single-precision float back to `i32`, returns the original `i32` value.
+    /// Sound for FP arithmetic operands under `NanRule::First` (hardware quiets signaling NaNs identically).
+    fn unwidened(&self, v: Value) -> Option<Value> {
+        if self.exact() || self.f.inst(v).ty != Some(Type::I32) {
+            return None;
+        }
+        let Op::Cast(Cast::FToF, wide) = self.f.inst(v).op else { return None };
+        match self.f.inst(wide).op {
+            Op::Cast(Cast::FWiden | Cast::FToF, orig) if self.ty(orig) == Type::I32 => Some(orig),
+            _ => None,
+        }
+    }
+
+    fn unwrap_f32(&self, v: Value) -> Value {
+        self.unwidened(v).filter(|_| self.folded(v)).unwrap_or(v)
     }
 
     /// If this operand of a multiply-add is the opposite of something, that. For NaN it is only the same if the guest's rule
@@ -1259,8 +1309,13 @@ impl Lower<'_> {
         }
         // The same for what is above a value in a vector register.
         self.c.zero[v.0 as usize] = match i.op {
-            Op::Bin(op, x, _) if is_float(op) => self.alone(x),
-            Op::Fma { b, .. } => self.ty(b) == i.ty.unwrap() && self.alone(b),
+            Op::Bin(op, x, _) if is_float(op) => self.alone(self.unwrap_f32(x)),
+            Op::Bin(Bin::And, x, y) if self.float_bit_op(v, x, y) => true,
+            Op::Bin(Bin::Or | Bin::Xor, x, y) if self.float_bit_op(v, x, y) => {
+                let a = if self.constant(x).is_some() { y } else { x };
+                self.alone(a)
+            }
+            Op::Fma { b, .. } => self.ty(b) == i.ty.unwrap() && self.alone(self.unwrap_f32(b)),
             Op::Un(_, x) | Op::Cast(Cast::FWiden, x) => self.alone(x),
             Op::Cast(Cast::FToF, x) => i.ty == Some(Type::I64) && self.alone(x),
             Op::Select(_, x, y) => self.alone(x) && self.alone(y),
@@ -1270,8 +1325,12 @@ impl Lower<'_> {
         // Every 32-bit instruction clears the upper half, but for one cast, and vector instructions that take the rest of
         // the register from their first operand.
         self.c.clean[v.0 as usize] = match i.op {
-            Op::Bin(op, x, _) if is_float(op) => self.clear(x),
-            Op::Fma { b, .. } => self.ty(b) == i.ty.unwrap() && self.clear(b),
+            Op::Bin(op, x, _) if is_float(op) => self.clear(self.unwrap_f32(x)),
+            Op::Bin(Bin::Or | Bin::Xor, x, y) if self.float_bit_op(v, x, y) => {
+                let a = if self.constant(x).is_some() { y } else { x };
+                self.clear(a)
+            }
+            Op::Fma { b, .. } => self.ty(b) == i.ty.unwrap() && self.clear(self.unwrap_f32(b)),
             Op::Un(Un::FSqrt | Un::FNearest | Un::FFloor | Un::FCeil | Un::FTrunc, x) => self.clear(x),
             Op::Cast(Cast::FToF, _) | Op::Call { .. } | Op::Compute { .. } | Op::Extract(..) => false,
             _ => true,
@@ -1280,6 +1339,7 @@ impl Lower<'_> {
             Op::Param => unreachable!(),
             Op::Const(_) | Op::Assumed(_) => return,
             Op::Bin(op, x, y) if is_float(op) => {
+                let (x, y) = (self.unwrap_f32(x), self.unwrap_f32(y));
                 let op = match op {
                     Bin::FAdd => Fp::Add,
                     Bin::FSub => Fp::Sub,
@@ -1334,6 +1394,7 @@ impl Lower<'_> {
             Op::Fence => return self.push(M::Fence, &[]),
             Op::Fma { sub, a, b, c } => {
                 if self.ty(a) == i.ty.unwrap() {
+                    let [a, b, c] = [a, b, c].map(|x| self.unwrap_f32(x));
                     let r = self.fma([sub, false, i.ty == Some(Type::I64)], &i.op, [a, b, c]);
                     self.vals[v.0 as usize] = r;
                     return;
@@ -1344,7 +1405,7 @@ impl Lower<'_> {
                 self.push(M::FmaSingle { sub }, &[made(d), from[0], from[1], from[2]]);
                 d
             }
-            Op::Bin(op, x, y) => self.bin(op, x, y),
+            Op::Bin(op, x, y) => self.bin(v, op, x, y),
             Op::Un(op, x) => self.un(op, x),
             Op::Cast(op, x) => match self.cast(op, x, i.ty.unwrap()) {
                 Ok(r) => r,
@@ -1510,6 +1571,19 @@ impl Lower<'_> {
         self.ty(v) == Type::V128 || u.float > u.int
     }
 
+    /// Whether a scalar bitwise op with a constant is better kept in a vector register (e.g., float sign manipulation).
+    fn float_bit_op(&self, v: Value, x: Value, y: Value) -> bool {
+        if !matches!(self.ty(x), Type::I32 | Type::I64) || !self.floats(v) {
+            return false;
+        }
+        let non_const = match (self.constant(x), self.constant(y)) {
+            (Some(_), None) => y,
+            (None, Some(_)) => x,
+            _ => return false,
+        };
+        self.vals[non_const.0 as usize].class() == RegClass::Float
+    }
+
     /// The same for one of two values.
     fn selects_vectors(&self, v: Value, x: Value, y: Value) -> bool {
         let here = |x: Value| self.vals[x.0 as usize].class() == RegClass::Float && self.constant(x).is_none();
@@ -1609,7 +1683,7 @@ impl Lower<'_> {
         self.push(M::Store { to, value: stored, exit }, &ops);
     }
 
-    fn bin(&mut self, op: Bin, x: Value, y: Value) -> VReg {
+    fn bin(&mut self, v: Value, op: Bin, x: Value, y: Value) -> VReg {
         let wide = self.wide(x);
         // Constants to the right.
         let (x, y) = match op {
@@ -1648,6 +1722,18 @@ impl Lower<'_> {
                 }
             }
             Bin::And | Bin::Or | Bin::Xor => {
+                if let Some(c) = self.constant(y)
+                    && self.float_bit_op(v, x, y)
+                {
+                    let a = self.float(x);
+                    let mask = self.pool(u128::from(c));
+                    let vop = match op {
+                        Bin::And => v::AND,
+                        Bin::Or => v::OR,
+                        _ => v::XOR,
+                    };
+                    return self.make(M::VPool(vop, mask), RegClass::Float, &[a]);
+                }
                 let alu = match op {
                     Bin::And => Alu::And,
                     Bin::Or => Alu::Or,

@@ -110,7 +110,16 @@ pub fn lift_with(
             }
         })
     };
-    let out = Outline::new(shape, pc.into(), &next, around);
+    let mut out = Outline::new(shape, pc.into(), &next, around);
+    // Internal join entries (e.g. loop headers) reset single-precision flow and force double-rounding FMA slow paths.
+    // Re-outline without join_entries only for regions that perform single-precision / paired-single arithmetic.
+    let single_arith = |insn| matches!(insn, Insn::Float { single: true, .. } | Insn::Pair { .. });
+    if shape.join_entries
+        && out.entries().len() > 1
+        && out.instructions().any(|at| insn(at.pc as u32).is_some_and(single_arith))
+    {
+        out = Outline::new(Shape { join_entries: false, ..shape }, pc.into(), &next, around);
+    }
 
     let mut b = Builder::new(g, pc.into());
     let floats = |insn| {
@@ -407,12 +416,20 @@ impl Lift<'_> {
         Place { pc: (self.at.pc as u32).wrapping_add(bytes).into(), ..self.at }
     }
 
+    /// Registers that may be read after leaving the region via `how` (at `to`, returning to `after` for calls).
+    fn exit_live(&self, how: Leave, to: Option<u64>, after: Place) -> u128 {
+        let exotic = to.is_some_and(|pc| self.exotic.contains(&pc));
+        let base = contract(self.liveness, how, exotic);
+        if matches!(how, Leave::Call(_)) { base | self.live.get(&after).copied().unwrap_or(u128::MAX) } else { base }
+    }
+
     /// Continues at `to`, in the region or not, after the instruction decoded now.
     fn go(&mut self, to: Place, how: Leave) {
         self.b.at(to.pc);
+        let after = self.near(4);
         self.b.live(match self.blocks.get(&to) {
             Some(_) => self.live.get(&to).copied().unwrap_or(u128::MAX),
-            None => contract(self.liveness, how, self.exotic.contains(&to.pc)),
+            None => self.exit_live(how, Some(to.pc), after),
         });
         match self.blocks.get(&to) {
             Some(&block) => {
@@ -478,7 +495,7 @@ impl Lift<'_> {
                     self.b.switch(other);
                 }
                 if back.is_none_or(|b| !b.1) {
-                    self.b.live(contract(self.liveness, reason, false));
+                    self.b.live(self.exit_live(reason, None, after));
                     self.b.poll_at(v);
                     self.b.leave_to(reason, v);
                 }
@@ -490,7 +507,7 @@ impl Lift<'_> {
                 if to.pc <= at.pc {
                     let live = match self.blocks.get(&to) {
                         Some(_) => self.live.get(&to).copied().unwrap_or(u128::MAX),
-                        None => contract(self.liveness, reason, self.exotic.contains(&to.pc)),
+                        None => self.exit_live(reason, Some(to.pc), after),
                     };
                     self.b.live(live);
                     self.b.poll();
@@ -1007,8 +1024,16 @@ impl Lift<'_> {
         if !x.any_single {
             return None;
         }
-        let v = self.b.cast(Cast::FToF, Type::I32, x.wide);
-        let kind = if x.exact_single { Kind::Exact } else { Kind::Quiet };
+        let (v, kind) = match self.b.op(x.wide) {
+            Op::Cast(Cast::FToF, orig) if self.b.ty(orig) == Type::I32 => {
+                (orig, if x.exact_single { Kind::Exact } else { Kind::Quiet })
+            }
+            Op::Cast(Cast::FWiden, orig) if self.b.ty(orig) == Type::I32 => (orig, Kind::Loaded),
+            _ => {
+                let v = self.b.cast(Cast::FToF, Type::I32, x.wide);
+                (v, if x.exact_single { Kind::Exact } else { Kind::Quiet })
+            }
+        };
         self.known.singles[i as usize] = Some(Single { v, kind });
         Some(v)
     }
@@ -1333,7 +1358,7 @@ fn analyze_liveness(
                         Some(&j) => to.push(j),
                         None => outside |= else_,
                     };
-                    if how & ALWAYS != ALWAYS {
+                    if how & ALWAYS != ALWAYS || link {
                         add(after, u128::MAX);
                     }
                     let reason = match dest {

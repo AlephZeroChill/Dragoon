@@ -430,6 +430,8 @@ pub(crate) unsafe fn set_jump(at: usize, to: usize) {
 pub(crate) struct Stubs {
     /// What they leave through.
     pub leave: usize,
+    /// Fast leave when all guest registers are already in `state` (`RAX` = pc, `RCX` = tag, `RDX` = reason).
+    pub leave_clean: usize,
     /// [`Cast::FCut`](dragoon_ir::ir::Cast) for any number, from [`TEMP`] to its lower half. Keeps all other registers.
     pub cut: usize,
     /// The first two numbers on the stack multiplied, plus the third, rounded once to single precision. Gives the result in
@@ -452,6 +454,26 @@ pub(crate) fn probe(a: &mut Asm, bytes: i32) {
     if cfg!(windows) {
         (1..=bytes / 4096).for_each(|i| a.cmp_byte(Mem { base: RSP, index: None, disp: -i * 4096 }, 0));
     }
+}
+
+/// Tags for [`Stubs::leave_clean`].
+pub(crate) const CLEAN_STOP: u64 = 0;
+pub(crate) const CLEAN_DEADLINE: u64 = 1;
+pub(crate) const CLEAN_RETURN: u64 = 2;
+pub(crate) const CLEAN_ORIG: u64 = 3;
+
+unsafe extern "C" fn write_clean_exit(exit: *mut Exit, tag: u32, reason: u32, pc: u64) {
+    let why = match tag {
+        0 => Why::Left(Leave::Stop(reason)),
+        1 => Why::Deadline,
+        2 => Why::Left(Leave::Return),
+        _ => Why::Left(Leave::Call(NO_NEXT)),
+    };
+    let exit = unsafe { &mut *exit };
+    exit.why = why;
+    exit.pc = Some(pc);
+    exit.next = Some(NO_NEXT);
+    exit.cycles = 0;
 }
 
 /// The way in, and the stubs.
@@ -531,6 +553,41 @@ pub(crate) fn stubs(s: &Own, bias: i64, memory: &mut Memory) -> (Entry, Stubs) {
     SAVED.iter().rev().for_each(|&r| a.pop(r));
     a.imm(RAX, 0);
     a.ret();
+
+    // Fast leave when zero guest registers are live (e.g. `Hook::Stop` and `compile_hook` exits).
+    // Inputs: RAX = pc, RCX = tag, RDX = reason. Only used when `calls(s).is_none()`.
+    a.code.resize(a.code.len().next_multiple_of(32), 0xcc);
+    let leave_clean = a.here();
+    if calls(s).is_none() {
+        let st = |offset| Mem { base: STATE, index: None, disp: offset - STATE_BIAS };
+        if s.layout.counts {
+            a.mov(true, R8, COUNT);
+            a.alu_rm(Alu::Add, true, R8, Rm::M(st(s.layout.deadline)));
+            a.store(8, st(s.layout.cycles), R8);
+        }
+        a.store(8, st(s.layout.pc), RAX);
+        a.imm(R8, NO_NEXT);
+        a.store(8, st(s.layout.next), R8);
+        if cfg!(windows) {
+            a.mov(true, R9, RAX);
+            a.mov(false, R8, RDX);
+            a.mov(false, RDX, RCX);
+            a.load(true, RCX, Mem { base: RSP, index: None, disp: FRAME });
+            a.alu_imm(Alu::Sub, true, Rm::R(RSP), 32);
+            a.imm(RAX, write_clean_exit as *const () as u64);
+            a.call_rm(Rm::R(RAX));
+            a.alu_imm(Alu::Add, true, Rm::R(RSP), 32);
+        } else {
+            a.mov(true, R8, RAX);
+            a.load(true, RDI, Mem { base: RSP, index: None, disp: FRAME });
+            a.mov(false, RSI, RCX);
+            // RDX already holds `reason`.
+            a.mov(true, RCX, R8);
+            a.imm(RAX, write_clean_exit as *const () as u64);
+            a.call_rm(Rm::R(RAX));
+        }
+        a.back(None, out);
+    }
 
     a.code.resize(a.code.len().next_multiple_of(32), 0xcc);
     let cut = a.here();
@@ -773,9 +830,9 @@ pub(crate) fn stubs(s: &Own, bias: i64, memory: &mut Memory) -> (Entry, Stubs) {
     let at = memory.add(&a.code);
     // What the code above does with its arguments is what `Entry` says.
     let entry = unsafe { std::mem::transmute::<*const u8, Enter>(at) };
-    let [leave, cut, fma, nan, search, fast_store, fast_store_int] =
-        [stub, cut, fma, nan, start, fast_store, fast_store_int].map(|x| at as usize + x);
-    (Entry(entry), Stubs { leave, cut, fma, nan, search, fast_store, fast_store_int })
+    let [leave, leave_clean, cut, fma, nan, search, fast_store, fast_store_int] =
+        [stub, leave_clean, cut, fma, nan, start, fast_store, fast_store_int].map(|x| at as usize + x);
+    (Entry(entry), Stubs { leave, leave_clean, cut, fma, nan, search, fast_store, fast_store_int })
 }
 
 /// [`Stubs::search`]. `out` is the way back to whoever ran compiled code.

@@ -238,6 +238,11 @@ impl<'g> Builder<'g> {
         if let Op::Const(x) = self.f.inst(v).op { Some(x) } else { None }
     }
 
+    /// The operation that produced `v`.
+    pub fn op(&self, v: Value) -> Op {
+        self.f.inst(v).op
+    }
+
     /// A constant that holds only while the emulator's `key` has this value.
     pub fn assume(&mut self, ty: Type, key: u64, value: u64) -> Value {
         let a = Assumption { key, value: ty.cut(value) };
@@ -293,6 +298,9 @@ impl<'g> Builder<'g> {
         }
         if let (Cast::Trunc, Op::Vector(i)) = (op, self.f.inst(a).op) {
             return self.iconst(ty, self.f.vectors[i as usize] as u64);
+        }
+        if let (Cast::FCut, Op::Cast(Cast::FWiden, orig)) = (op, self.f.inst(a).op) {
+            return orig;
         }
         if let (Cast::ZExt, Type::V128, Some(x)) = (op, ty, self.constant(a)) {
             return self.vector(x.into());

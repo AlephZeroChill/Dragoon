@@ -201,4 +201,143 @@ impl Backend for Compiler {
         let entries = entries.iter().map(|&(pc, at)| (pc, code + at)).collect();
         Region { address: code, entries, assumptions: f.assumptions.clone(), cost, jumps, landings, tables }
     }
+
+    fn compile_hook(
+        &mut self,
+        pc: u64,
+        original_pc: u64,
+        function: unsafe extern "C" fn(*mut std::ffi::c_void, *mut u8, u64) -> u64,
+        user: *mut std::ffi::c_void,
+        _reads: Option<&[(u32, u32)]>,
+        _writes: Option<&[(u32, u32)]>,
+        memory: &mut Memory,
+    ) -> Option<Region> {
+        use asm::*;
+        use dragoon_runtime::{Links, NO_NEXT};
+        use exits::{CLEAN_DEADLINE, CLEAN_ORIG, CLEAN_RETURN, COUNT, STATE, STATE_BIAS, TEMP};
+
+        let layout = &self.setup.layout;
+        let Some(Links::Direct(links)) = layout.links else { return None };
+        if exits::calls(&self.setup).is_some() || !layout.patch || links.twice {
+            return None;
+        }
+        assert_ne!(self.stubs.leave_clean, 0, "the memory has no entry yet");
+        let start = Instant::now();
+        let mut a = Asm::default();
+        let st = |offset| Mem { base: STATE, index: None, disp: offset - STATE_BIAS };
+
+        // Make `state` exact before calling the replacement hook directly.
+        if layout.counts {
+            a.mov(true, RAX, COUNT);
+            a.alu_rm(Alu::Add, true, RAX, Rm::M(st(layout.deadline)));
+            a.store(8, st(layout.cycles), RAX);
+        }
+        a.imm(RAX, pc);
+        a.store(8, st(layout.pc), RAX);
+        a.imm(RAX, NO_NEXT);
+        a.store(8, st(layout.next), RAX);
+
+        // Direct call: `function(user, state, pc) -> next_pc`.
+        if cfg!(windows) {
+            a.alu_imm(Alu::Sub, true, Rm::R(RSP), 32);
+            a.imm(RCX, user as usize as u64);
+            a.lea(true, RDX, st(0));
+            a.imm(R8, pc);
+            a.imm(RAX, function as usize as u64);
+            a.call_rm(Rm::R(RAX));
+            a.alu_imm(Alu::Add, true, Rm::R(RSP), 32);
+        } else {
+            a.imm(RDI, user as usize as u64);
+            a.lea(true, RSI, st(0));
+            a.imm(RDX, pc);
+            a.imm(RAX, function as usize as u64);
+            a.call_rm(Rm::R(RAX));
+        }
+
+        // Reload cycle counter in case the hook modified cycles or deadline.
+        if layout.counts {
+            a.load(true, COUNT, st(layout.cycles));
+            a.alu_rm(Alu::Sub, true, COUNT, Rm::M(st(layout.deadline)));
+        }
+
+        // Check for DRAGOON_ORIGINAL (u64::MAX).
+        a.alu_imm(Alu::Cmp, true, Rm::R(RAX), -1);
+        let to_orig = a.jcc(Cc::E);
+
+        // Poll deadline and stop flag, matching `hooked`.
+        let mut to_deadline = [None, None];
+        if layout.counts {
+            a.test(true, COUNT, COUNT);
+            to_deadline[0] = Some(a.jcc(Cc::G));
+        }
+        if let Some(stop) = layout.stop {
+            a.cmp_byte(st(stop), 0);
+            to_deadline[1] = Some(a.jcc(Cc::NE));
+        }
+
+        // Direct link-table dispatch on `RAX` (`to`).
+        if links.start == 0 {
+            a.rorx(true, TEMP, Rm::R(RAX), links.shift);
+        } else {
+            a.imm(TEMP, links.start.wrapping_neg());
+            a.alu(Alu::Add, true, TEMP, RAX);
+            a.rorx(true, TEMP, Rm::R(TEMP), links.shift);
+        }
+        if let Ok(c) = i32::try_from(links.count) {
+            a.alu_imm(Alu::Cmp, true, Rm::R(TEMP), c);
+        } else {
+            a.imm(RCX, u64::from(links.count));
+            a.alu(Alu::Cmp, true, TEMP, RCX);
+        }
+        let to_ret0 = a.jcc(Cc::AE);
+        a.load(true, RCX, st(links.table));
+        a.load(true, TEMP, Mem { base: RCX, index: Some((TEMP, 3)), disp: 0 });
+        a.test(true, TEMP, TEMP);
+        let to_ret1 = a.jcc(Cc::E);
+        a.jmp_rm(Rm::R(TEMP));
+
+        // Patchable jump to the original guest code when hook returns DRAGOON_ORIGINAL.
+        let orig_site = a.here();
+        a.patch(to_orig, orig_site);
+        let orig_at = a.jmp_later();
+
+        let code = memory.next();
+        let leave_rel = self.stubs.leave_clean.wrapping_sub(code);
+
+        // Cold exits: zero live guest registers -> jump straight to `stubs.leave_clean`.
+        let orig_exit = a.here();
+        a.patch(orig_at, orig_exit);
+        a.imm(RAX, original_pc);
+        a.imm(RCX, CLEAN_ORIG);
+        let j0 = a.jmp();
+        a.patch(j0, leave_rel);
+
+        let dl_exit = a.here();
+        for at in to_deadline.into_iter().flatten() {
+            a.patch(at, dl_exit);
+        }
+        a.imm(RCX, CLEAN_DEADLINE);
+        let j1 = a.jmp();
+        a.patch(j1, leave_rel);
+
+        let ret_exit = a.here();
+        a.patch(to_ret0, ret_exit);
+        a.patch(to_ret1, ret_exit);
+        a.imm(RCX, CLEAN_RETURN);
+        let j2 = a.jmp();
+        a.patch(j2, leave_rel);
+
+        memory.add(&a.code);
+        let cost = Cost { codegen: start.elapsed(), bytes: a.code.len(), ..Cost::default() };
+        let jumps = vec![Jump { pc: original_pc, at: code + orig_at, exit: code + orig_exit, set: exits::set_jump }];
+        Some(Region {
+            address: code,
+            entries: vec![(pc, code)],
+            assumptions: vec![],
+            cost,
+            jumps,
+            landings: vec![],
+            tables: Box::new(()),
+        })
+    }
 }
