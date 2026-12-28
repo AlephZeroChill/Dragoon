@@ -109,6 +109,26 @@ while keeping full precompiling as the default.
      longer hot↔cold jumps and far branch-target crossings, regressing cycles by **+1.3% to +1.6%** against keeping cold
      blocks at the tail of each region.
 
+### Parallel Core 2 (`CEMU_PARALLEL_CORE2`)
+
+In Smash 4, Core 0 and Core 1 are serialized by the low-latency loop-top patch, while Core 2 accounts for ~30% of guest CPU
+time (`0.54–0.56 ms/frame`) and is 94.1% `nus::DeviceUpdateThread` (software DSP audio mixing) plus 4.5% `AXIst`, with zero
+GX2 calls, zero shared events, zero cross-core wakeups, and only two shared mutexes with Core 1 (`3.5` locks/frame).
+
+Cemu-Dragoon can run Core-2-exclusive threads on a second scheduler thread (`OSSched[core=2]`) concurrently with Cores 0 and
+1 on `OSSched[core=0]`, pausing Core 2 cleanly before every rollback frame boundary (`CEMU_PARALLEL_CORE2=1`; auto-enabled
+for Smash 4 when `CEMU_ROLLBACK_GAME_OPT=1` on >=4-thread hosts, and auto-disabled for full-RAM verification). Dragoon
+itself needed no changes (`Engine::run` and `stwcx.` already handle multiple host threads).
+
+Five alternating rounds (`1,200` active fight frames per run, Dragoon with consensus region list + `seen` marks):
+
+| Match | Poyo 1T | Dragoon 1T | Poyo + Core 2 | Dragoon + Core 2 |
+| --- | --- | --- | --- | --- |
+| Battlefield (median ms) | 2.25 `[2.10..2.67]` (445 FPS) | 1.93 `[1.80..2.06]` (518 FPS) | 1.53 `[1.47..1.59]` (653 FPS) | **1.39** `[1.32..1.49]` (**719 FPS**, **-38.1%** vs Poyo 1T) |
+| Battlefield (Thread 0 Mcyc/f) | 11.07 `[10.30..13.40]` | 9.55 `[8.91..10.19]` | 7.35 `[7.21..7.55]` | **6.10** `[5.90..6.48]` (-17.1% vs Poyo 2T) |
+| Kalos held-out (median ms) | 2.11 `[2.05..2.18]` (474 FPS) | 1.70 `[1.66..1.73]` (589 FPS) | 1.35 `[1.33..1.43]` (739 FPS) | **1.35** `[1.23..1.45]` (**743 FPS**, **-36.1%** vs Poyo 1T) |
+| Kalos held-out (Thread 0 Mcyc/f) | 10.49 `[10.17..10.82]` | 8.20 `[8.04..8.30]` | 6.65 `[6.50..6.95]` | **6.15** `[5.69..6.62]` (-7.6% vs Poyo 2T) |
+
 What is left, by how much of the time goes there: writing registers back at the ends of blocks, hot-region code size
 (inlining heuristics and FPR state offsets), and paired singles (4.6% of guest JIT samples across a 3,600-frame Battlefield
 match: 1.6% arithmetic/FMA/select, 0.9% merges, 1.2% paired loads, 0.9% paired stores).
@@ -117,7 +137,10 @@ match: 1.6% arithmetic/FMA/select, 0.9% merges, 1.2% paired loads, 0.9% paired s
 
 - **Rollback:** the emulator goes back up to 8 frames, runs them again and compares all of the guest's memory. All of 111
   rollbacks in 1,200 frames of Battlefield and all 56 of 56 depth-8 chained rollbacks on held-out Kalos (with the region
-  list and `seen` marks loaded) matched with zero incremental errors (`incErr=0`).
+  list and `seen` marks loaded, single-threaded) matched with zero incremental errors (`incErr=0`). With parallel Core 2
+  enabled, Smash 4's gameplay checksum (`ComputeGameplayChecksum`: live PRNG and fighter states/positions) matched **54 of
+  54** depth-8 rollbacks (`incErr=0`, `clean=54/54`) under both `CEMU_ROLLBACK_GAME_OPT=1` and `0`; full-RAM hashes differ
+  in Core 2 audio buffers as expected from asynchronous audio execution.
 - **The picture is right** in menus and matches.
 - Results have not been compared between the two JITs over a whole match. They are not meant to be the same bit for bit:
   Poyo and Dragoon treat some rare floating-point cases differently.
@@ -139,8 +162,9 @@ screen needs, so memory differs on purpose, with both JITs.
 ## Limits
 
 - **One game.** Everything above is Super Smash Bros. for Wii U.
-- **One host thread for all guest cores.** That is how Cemu's rollback works. With a thread for each,
-  [memory order](memory-ordering.md) is not done.
+- **One host thread for full-RAM exact rollback.** Running Core 2 in parallel (`CEMU_PARALLEL_CORE2=1`, auto-enabled for
+  Smash 4 under `CEMU_ROLLBACK_GAME_OPT=1`) keeps Smash 4 gameplay state bit-exact, while full-RAM exact rollback uses one
+  host thread because general [memory order](memory-ordering.md) is not done.
 - **Memory:** 212 MiB of machine code and 146 MiB of tables (~2.00 GiB process Peak RSS) with full precompiling, against
   ~1.83 GiB Peak RSS with Poyo, which compiles only what runs. Using an optional saved region list
   (`DRAGOON_PRECOMPILE_LIST`) cuts that to 45–46 MiB of code and 30–31 MiB of tables (~1.30 GiB Peak RSS); adding
