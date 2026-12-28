@@ -6,7 +6,7 @@ usage: mutants.py [--windows] [WORD...]    only bugs whose name or file contains
 --windows puts in those that only Windows notices, and tests with windows.py.
 """
 import concurrent.futures, os, pathlib, queue, shutil, signal, subprocess, sys, time
-import windows
+import schemata, windows
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORK = ROOT / "build/mutants"
@@ -951,18 +951,25 @@ def worker(n, bugs, results):
 
 
 if __name__ == "__main__":
-    words = [w for w in sys.argv[1:] if w != "--windows"]
-    if len(words) < len(sys.argv) - 1:
+    flags = {w for w in sys.argv[1:] if w.startswith("--")}
+    words = [w for w in sys.argv[1:] if not w.startswith("--")]
+    is_windows = "--windows" in flags
+    if is_windows:
         BUGS, BUILT, ENVIRONMENT = WINDOWS, windows.WORK / "target", windows.environment()
     bugs = [b for b in BUGS if not words or any(w in b[0] or w in b[1] for w in words)]
     clean = [(f"(no bug in {c})", f"{c}/lib", "", "") for c in sorted({b[1].split("/")[0] for b in bugs})]
-    todo, results = queue.SimpleQueue(), {}
-    for b in clean + bugs:
-        todo.put(b)
-    subprocess.run(["cargo", "test", "-q", "--offline", "--no-run"], cwd=ROOT, check=True, env=ENVIRONMENT)
-    with concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
-        for f in [pool.submit(worker, n, todo, results) for n in range(pool._max_workers)]:
-            f.result()
+    if not is_windows and "--no-schema" not in flags:
+        results = schemata.run(
+            ROOT, WORK, BUILT, ENVIRONMENT, bugs, clean, attempt, worker, use_cache="--no-cache" not in flags
+        )
+    else:
+        todo, results = queue.SimpleQueue(), {}
+        for b in clean + bugs:
+            todo.put(b)
+        subprocess.run(["cargo", "test", "-q", "--offline", "--no-run"], cwd=ROOT, check=True, env=ENVIRONMENT)
+        with concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
+            for f in [pool.submit(worker, n, todo, results) for n in range(pool._max_workers)]:
+                f.result()
     # Without a bug the tests must pass; with one they must not.
     wrong = [b[0] for b in clean if results[b[0]] != "passes"] + [b[0] for b in bugs if results[b[0]] not in ("caught", "endless")]
     print(f"{len(bugs)} bugs, {len(wrong)} wrong", *wrong, sep="\n  ")
