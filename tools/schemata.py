@@ -1,7 +1,9 @@
 """Mutant schemata runner: compiles non-overlapping mutants together behind a runtime DRAGOON_MUTANT switch."""
 
+import atexit
 import collections
 import concurrent.futures
+import ctypes
 import hashlib
 import json
 import os
@@ -10,6 +12,7 @@ import queue
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -747,6 +750,30 @@ def restore_files(schema_dir, orig_texts, rels):
             dst.write_text(orig)
 
 
+_ACTIVE_PIDS = set()
+_ACTIVE_LOCK = threading.Lock()
+_LIBC = ctypes.CDLL("libc.so.6") if sys.platform.startswith("linux") else None
+
+
+def _kill_all_children(*_args):
+    with _ACTIVE_LOCK:
+        pids = list(_ACTIVE_PIDS)
+    for pid in pids:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+atexit.register(_kill_all_children)
+
+
+def _child_setup():
+    os.setsid()
+    if _LIBC is not None:
+        _LIBC.prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+
+
 def run_binary(exe, args, cwd, env, timeout):
     proc = subprocess.Popen(
         [str(exe), *args],
@@ -754,18 +781,32 @@ def run_binary(exe, args, cwd, env, timeout):
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        start_new_session=True,
+        preexec_fn=_child_setup,
         env=env,
     )
+    with _ACTIVE_LOCK:
+        _ACTIVE_PIDS.add(proc.pid)
     try:
         out, _ = proc.communicate(timeout=timeout)
         return proc.returncode, out
     except subprocess.TimeoutExpired as e:
         if proc.poll() is None:
-            os.killpg(proc.pid, signal.SIGKILL)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
             proc.wait()
         partial = e.output.decode("utf-8", "replace") if isinstance(e.output, bytes) else (e.output or "")
         return None, partial
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+        with _ACTIVE_LOCK:
+            _ACTIVE_PIDS.discard(proc.pid)
 
 
 FAILED_RE = re.compile(r"^test (\S+) \.\.\. FAILED$", re.M)
@@ -798,6 +839,12 @@ def matching_targets(exes, name, file_spec):
 
 
 def run(root, work, built, environment, bugs, clean, fallback_attempt, fallback_worker, use_cache=True):
+    def _on_term(signum, _frame):
+        _kill_all_children()
+        sys.exit(128 + signum)
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _on_term)
     schema_dir = work / "schema"
     cache_path = work / "cache.json"
     cache = load_cache(cache_path) if use_cache else {"incompatible": [], "killers": {}}

@@ -72,8 +72,11 @@ drops it and compiles it again. If that happens four times at one instruction, t
   Each compiler has its own piece of memory, so they do not wait for each other. An engine thread takes several pcs at
   once: a region ends where another begins, so threads that compile neighbors at the same moment both compile what lies
   between. With one pc at a time, twelve threads did 2.7 times the work. `begin` can give these threads a lower priority.
-- **Keeping a list:** `regions` gives the pcs that the guest or `precompile` wanted. An emulator can write them to a file and
-  precompile them at the next start, so that play begins with the code it needs.
+- **Keeping a list:** `regions` gives the pcs that the guest or `precompile` wanted. An emulator may optionally write them
+  to a file and pass them back to `precompile` on the next start instead of precompiling the whole game. That choice is up
+  to the emulator: it uses far less memory, but code not in the list is compiled when the guest first gets there, which can
+  cause a hitch. Because `regions` includes pcs given to `precompile`, a list saved after a full precompile holds
+  everything; an emulator that wants only what ran has to record it in a run without full precompiling.
 - **[What has run](#what-has-run)** goes into a file as well.
 - **Links** are one 64-bit entry for each pc, or jumps that are changed with one store. Other threads may run them at the
   same moment, and may go to the old region a moment later. So regions that are dropped stay in memory.

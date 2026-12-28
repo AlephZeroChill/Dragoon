@@ -140,7 +140,7 @@ pub fn lift_with(
     }
     let blocks = out.blocks(&mut b);
     let flow = single_flow(&out, &insn, &known);
-    let (live, exotic) = analyze_liveness(&out, &insn, liveness);
+    let LiveInfo { live, exotic, scanned } = analyze_liveness(&out, &insn, liveness);
     let (known, at) = (Known::default(), out.starts()[0]);
     let mut l = Lift {
         b,
@@ -154,6 +154,7 @@ pub fn lift_with(
         liveness,
         live,
         exotic,
+        scanned,
     };
     for (bi, &start) in out.starts().iter().enumerate() {
         if let Some(&block) = l.blocks.get(&start) {
@@ -168,7 +169,10 @@ pub fn lift_with(
             l.b.at(l.at.pc);
             l.b.live(l.live.get(&l.at).copied().unwrap_or(u128::MAX));
             match insn(l.at.pc as u32).filter(|_| out.contains(l.at)) {
-                None => l.b.leave(Leave::Jump),
+                None => {
+                    l.b.live(l.exit_live(Leave::Jump, Some(l.at.pc), l.near(4)));
+                    l.b.leave(Leave::Jump);
+                }
                 Some(Insn::Unknown) => l.b.leave(Leave::Stop(INTERPRET)),
                 Some(Insn::Branch { to, link, how, bit }) => l.branch(to, link, (how, bit)),
                 Some(insn) => {
@@ -218,6 +222,8 @@ struct Lift<'g> {
     live: Map<Place, u128>,
     /// Call targets whose functions may not follow the usual calling convention (hooked, unknown, or register-save helpers).
     exotic: Set<u64>,
+    /// Straight-line `(read_first, written_first)` scan results for outside jump/call/return targets.
+    scanned: Map<u32, (u128, u128)>,
 }
 
 /// What this block knows about registers.
@@ -418,19 +424,61 @@ impl Lift<'_> {
 
     /// Registers that may be read after leaving the region via `how` (at `to`, returning to `after` for calls).
     fn exit_live(&self, how: Leave, to: Option<u64>, after: Place) -> u128 {
-        let exotic = to.is_some_and(|pc| self.exotic.contains(&pc));
-        let base = contract(self.liveness, how, exotic);
-        if matches!(how, Leave::Call(_)) { base | self.live.get(&after).copied().unwrap_or(u128::MAX) } else { base }
+        if self.liveness == Liveness::Exact {
+            return u128::MAX;
+        }
+        let scan = |pc: u64| self.scanned.get(&(pc as u32)).copied().unwrap_or((0, 0));
+        match how {
+            Leave::Jump => to.map_or(u128::MAX, |pc| !scan(pc).1),
+            Leave::Call(_) => {
+                if to.is_some_and(|pc| self.exotic.contains(&pc)) {
+                    return u128::MAX;
+                }
+                let (t_read, t_written) = to.map_or((0, 0), scan);
+                if self.liveness != Liveness::Calling {
+                    return !t_written;
+                }
+                let undecided = !(t_read | t_written);
+                let after_live = self.live.get(&after).copied().unwrap_or_else(|| !scan(after.pc).1);
+                t_read | (undecided & (!DEAD_AT_CALL | after_live))
+            }
+            Leave::Return => {
+                if self.at.copy == 0 {
+                    contract(self.liveness, how, false)
+                } else {
+                    u128::MAX
+                }
+            }
+            Leave::Stop(_) => u128::MAX,
+        }
+    }
+
+    /// Live registers when transitioning to `to` (which may be in the region or outside it) via `how`.
+    fn target_live(&self, to: Place, how: Leave, after: Place) -> u128 {
+        match self.blocks.get(&to) {
+            Some(_) => {
+                let mut mask = self.live.get(&to).copied().unwrap_or(u128::MAX);
+                // A non-inlined call into the same region (`to.copy == self.at.copy`) returns via a `blr` that has no
+                // `out.back` edge to `after`; keep registers live at `after` so the sync before `to` does not drop them.
+                if matches!(how, Leave::Call(_)) && to.copy == self.at.copy && self.liveness != Liveness::Exact {
+                    let after_live = self
+                        .live
+                        .get(&after)
+                        .copied()
+                        .unwrap_or_else(|| !self.scanned.get(&(after.pc as u32)).copied().unwrap_or((0, 0)).1);
+                    mask |= after_live;
+                }
+                mask
+            }
+            None => self.exit_live(how, Some(to.pc), after),
+        }
     }
 
     /// Continues at `to`, in the region or not, after the instruction decoded now.
     fn go(&mut self, to: Place, how: Leave) {
         self.b.at(to.pc);
         let after = self.near(4);
-        self.b.live(match self.blocks.get(&to) {
-            Some(_) => self.live.get(&to).copied().unwrap_or(u128::MAX),
-            None => self.exit_live(how, Some(to.pc), after),
-        });
+        self.b.live(self.target_live(to, how, after));
         match self.blocks.get(&to) {
             Some(&block) => {
                 if self.out.single(to) {
@@ -505,11 +553,7 @@ impl Lift<'_> {
                 let to = if link { self.out.callee(at, to) } else { Place { pc: to, ..at } };
                 self.b.at(to.pc);
                 if to.pc <= at.pc {
-                    let live = match self.blocks.get(&to) {
-                        Some(_) => self.live.get(&to).copied().unwrap_or(u128::MAX),
-                        None => self.exit_live(reason, Some(to.pc), after),
-                    };
-                    self.b.live(live);
+                    self.b.live(self.target_live(to, reason, after));
                     self.b.poll();
                 }
                 self.go(to, reason);
@@ -1312,25 +1356,70 @@ fn effects(insn: Insn) -> (u128, u128) {
     }
 }
 
+/// Scans up to 16 straight-line instructions from `start` with `effects()`, returning `(read_first, written_first)`.
+/// Stops at a branch (recording the branch's own condition/target reads), an unknown instruction, `mtmsr`, or unfetched code.
+fn scan_straight(start: u32, insn: &dyn Fn(u32) -> Option<Insn>) -> (u128, u128) {
+    let (mut read, mut written) = (0u128, 0u128);
+    let mut pc = start;
+    for _ in 0..16 {
+        let Some(i) = insn(pc) else { break };
+        match i {
+            Insn::Unknown => break,
+            Insn::ToMsr { .. } => {
+                read |= !(read | written);
+                break;
+            }
+            Insn::Branch { to, how, bit, .. } => {
+                let mut r = 0u128;
+                if how & NO_COUNT == 0 {
+                    r |= 1u128 << CTR;
+                }
+                if how & ANY == 0 {
+                    r |= 1u128 << (CR + u16::from(bit / 4));
+                }
+                match to {
+                    To::Link => r |= 1u128 << LR,
+                    To::Count => r |= 1u128 << CTR,
+                    To::Pc(_) => {}
+                }
+                read |= r & !(read | written);
+                break;
+            }
+            _ => {
+                let (r, w) = effects(i);
+                let undecided = !(read | written);
+                read |= r & undecided;
+                written |= w & undecided & !r;
+                pc = pc.wrapping_add(4);
+            }
+        }
+    }
+    (read, written)
+}
+
+struct LiveInfo {
+    live: Map<Place, u128>,
+    exotic: Set<u64>,
+    scanned: Map<u32, (u128, u128)>,
+}
+
 /// The registers that may be read from each instruction on before something writes them, plus any call targets
-/// whose functions may not follow the usual calling convention (hooked, unknown, or compiler register-save helpers).
-fn analyze_liveness(
-    out: &Outline,
-    insn: &dyn Fn(u32) -> Option<Insn>,
-    liveness: Liveness,
-) -> (Map<Place, u128>, Set<u64>) {
-    let (mut live, mut exotic) = (Map::default(), Set::default());
+/// whose functions may not follow the usual calling convention (hooked, unknown, or compiler register-save helpers),
+/// and straight-line scan results for outside targets.
+fn analyze_liveness(out: &Outline, insn: &dyn Fn(u32) -> Option<Insn>, liveness: Liveness) -> LiveInfo {
+    let (mut live, mut exotic, mut scanned) = (Map::default(), Set::default(), Map::default());
     if liveness == Liveness::Exact {
-        return (live, exotic);
+        return LiveInfo { live, exotic, scanned };
     }
     struct LiveBlock {
         insns: Vec<(Place, u128, u128)>,
-        to: Vec<usize>,
+        to: Vec<(usize, u128)>,
         outside: u128,
     }
     const MAX_UPDATES: u8 = 8;
     let starts = out.starts();
     let index: Map<Place, usize> = starts.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+    let mut scan = |pc: u64| *scanned.entry(pc as u32).or_insert_with(|| scan_straight(pc as u32, insn));
     // Each block's instructions with their effects; where it goes on in the region; and what is read behind its other ways out.
     let mut blocks: Vec<LiveBlock> = Vec::with_capacity(starts.len());
     for &start in starts {
@@ -1338,7 +1427,11 @@ fn analyze_liveness(
         loop {
             let after = Place { pc: (at.pc as u32).wrapping_add(4).into(), ..at };
             match insn(at.pc as u32).filter(|_| out.contains(at)) {
-                None | Some(Insn::Unknown) => {
+                None => {
+                    outside |= !scan(at.pc).1;
+                    break;
+                }
+                Some(Insn::Unknown) => {
                     outside = u128::MAX;
                     break;
                 }
@@ -1354,12 +1447,13 @@ fn analyze_liveness(
                         writes |= 1u128 << LR;
                     }
                     // A conditional way out does not certainly write, but the link register is written either way.
-                    let mut add = |place: Place, else_: u128| match index.get(&place) {
-                        Some(&j) => to.push(j),
+                    let mut add = |place: Place, mask: u128, else_: u128| match index.get(&place) {
+                        Some(&j) => to.push((j, mask)),
                         None => outside |= else_,
                     };
-                    if how & ALWAYS != ALWAYS || link {
-                        add(after, u128::MAX);
+                    if how & ALWAYS != ALWAYS {
+                        let a_written = if index.contains_key(&after) { 0 } else { scan(after.pc).1 };
+                        add(after, u128::MAX, !a_written);
                     }
                     let reason = match dest {
                         _ if link => Leave::Call(after.pc),
@@ -1370,29 +1464,67 @@ fn analyze_liveness(
                         To::Pc(pc) => {
                             let place = Place { pc: pc.into(), ..at };
                             let place = if link { out.callee(at, pc.into()) } else { place };
-                            // Helpers of the compiler that save/restore registers get their address in r11 and keep all others.
-                            let helper = |i: Insn| match i {
-                                Insn::Unknown => true,
-                                Insn::Load { a, .. }
-                                | Insn::Store { a, .. }
-                                | Insn::LoadFloat { a, .. }
-                                | Insn::StoreFloat { a, .. } => a == Operand::Reg(11),
-                                _ => false,
-                            };
-                            let is_exotic = link && insn(pc).is_none_or(helper);
-                            if is_exotic {
-                                exotic.insert(pc.into());
+                            if index.contains_key(&place) {
+                                add(place, u128::MAX, u128::MAX);
+                                if link && place.copy == at.copy {
+                                    let a_written = if index.contains_key(&after) { 0 } else { scan(after.pc).1 };
+                                    add(after, u128::MAX, !a_written);
+                                }
+                            } else if !link {
+                                outside |= !scan(pc.into()).1;
+                            } else {
+                                // Helpers of the compiler that save/restore registers get their address in r11 and keep all others.
+                                let helper = |i: Insn| match i {
+                                    Insn::Unknown => true,
+                                    Insn::Load { a, .. }
+                                    | Insn::Store { a, .. }
+                                    | Insn::LoadFloat { a, .. }
+                                    | Insn::StoreFloat { a, .. } => a == Operand::Reg(11),
+                                    _ => false,
+                                };
+                                let is_exotic = insn(pc).is_none_or(helper);
+                                if is_exotic {
+                                    exotic.insert(pc.into());
+                                    outside |= u128::MAX;
+                                } else {
+                                    let (t_read, t_written) = scan(pc.into());
+                                    if liveness != Liveness::Calling {
+                                        outside |= !t_written;
+                                    } else {
+                                        let undecided = !(t_read | t_written);
+                                        let need_after = undecided & DEAD_AT_CALL;
+                                        if need_after != 0 {
+                                            let a_written =
+                                                if index.contains_key(&after) { 0 } else { scan(after.pc).1 };
+                                            add(after, need_after, need_after & !a_written);
+                                        }
+                                        outside |= t_read | (undecided & !DEAD_AT_CALL);
+                                    }
+                                }
                             }
-                            add(place, contract(liveness, reason, is_exotic));
                         }
                         _ => {
                             reads |= 1u128 << if dest == To::Link { LR } else { CTR };
-                            let back = out.back(at).filter(|_| reason == Leave::Return);
-                            if let Some((back, _)) = back {
-                                add(back, u128::MAX);
-                            }
-                            if back.is_none_or(|b| !b.1) {
-                                outside |= contract(liveness, reason, false);
+                            if link {
+                                if liveness != Liveness::Calling {
+                                    outside |= u128::MAX;
+                                } else {
+                                    let a_written = if index.contains_key(&after) { 0 } else { scan(after.pc).1 };
+                                    add(after, DEAD_AT_CALL, DEAD_AT_CALL & !a_written);
+                                    outside |= !DEAD_AT_CALL;
+                                }
+                            } else {
+                                let back = out.back(at).filter(|_| reason == Leave::Return);
+                                if let Some((back, _)) = back {
+                                    add(back, u128::MAX, u128::MAX);
+                                }
+                                if back.is_none_or(|b| !b.1) {
+                                    outside |= if reason == Leave::Return && at.copy != 0 {
+                                        u128::MAX
+                                    } else {
+                                        contract(liveness, reason, false)
+                                    };
+                                }
                             }
                         }
                     }
@@ -1403,7 +1535,7 @@ fn analyze_liveness(
                     let (reads, writes) = effects(i);
                     all.push((at, reads, writes));
                     if let Some(&j) = index.get(&after) {
-                        to.push(j);
+                        to.push((j, u128::MAX));
                         break;
                     }
                     at = after;
@@ -1427,14 +1559,14 @@ fn analyze_liveness(
     let mut begin = vec![0u128; blocks.len()];
     let mut updates = vec![0u8; blocks.len()];
     let mut preds = vec![vec![]; blocks.len()];
-    blocks.iter().enumerate().for_each(|(i, b)| b.to.iter().for_each(|&j| preds[j].push(i)));
+    blocks.iter().enumerate().for_each(|(i, b)| b.to.iter().for_each(|&(j, _)| preds[j].push(i)));
     let (mut work, mut waits): (Vec<usize>, _) = ((0..blocks.len()).collect(), vec![true; blocks.len()]);
     while let Some(i) = work.pop() {
         waits[i] = false;
         let new = if updates[i] >= MAX_UPDATES {
             u128::MAX
         } else {
-            let end = blocks[i].to.iter().fold(blocks[i].outside, |x, &j| x | begin[j]);
+            let end = blocks[i].to.iter().fold(blocks[i].outside, |x, &(j, mask)| x | (begin[j] & mask));
             let (gen_bits, kill_bits) = transfer[i];
             (end & !kill_bits) | gen_bits
         };
@@ -1450,7 +1582,8 @@ fn analyze_liveness(
     }
     for (i, b) in blocks.iter().enumerate() {
         let saturated = updates[i] >= MAX_UPDATES;
-        let mut x = if saturated { u128::MAX } else { b.to.iter().fold(b.outside, |x, &j| x | begin[j]) };
+        let mut x =
+            if saturated { u128::MAX } else { b.to.iter().fold(b.outside, |x, &(j, mask)| x | (begin[j] & mask)) };
         for &(at, reads, writes) in b.insns.iter().rev() {
             x = if saturated { u128::MAX } else { (x & !writes) | reads };
             live.insert(at, x);
@@ -1459,7 +1592,7 @@ fn analyze_liveness(
     for (i, at) in starts.iter().enumerate() {
         live.insert(*at, begin[i]);
     }
-    (live, exotic)
+    LiveInfo { live, exotic, scanned }
 }
 
 /// For each block of `out`, which floating-point halves are guaranteed to hold a widened single-precision number
