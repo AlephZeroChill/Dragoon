@@ -867,6 +867,15 @@ static inline void di_shadow_load_runs(
                 __m128i v4 = _mm_loadu_si128((const __m128i *)(src + (size_t)j * 4u));
                 _mm256_storeu_si256((__m256i *)(dst + j), _mm256_cvtepu32_epi64(v4));
             }
+#elif defined(__aarch64__) && defined(__clang__)
+            typedef uint32_t di_u32x4 __attribute__((vector_size(16)));
+            typedef uint64_t di_u64x4 __attribute__((vector_size(32)));
+            for (; j + 4u <= cnt; j += 4u) {
+                di_u32x4 v4;
+                __builtin_memcpy(&v4, src + (size_t)j * 4u, 16u);
+                di_u64x4 w4 = __builtin_convertvector(v4, di_u64x4);
+                __builtin_memcpy(dst + j, &w4, 32u);
+            }
 #else
             for (; j + 4u <= cnt; j += 4u) {
                 dst[j] = (uint64_t)di_rd32(src + (size_t)j * 4u);
@@ -899,6 +908,15 @@ static inline void di_shadow_store_runs(
                 __m256i v4 = _mm256_loadu_si256((const __m256i *)(src + j));
                 __m256i packed = _mm256_permutevar8x32_epi32(v4, shuf);
                 _mm_storeu_si128((__m128i *)(dst + (size_t)j * 4u), _mm256_castsi256_si128(packed));
+            }
+#elif defined(__aarch64__) && defined(__clang__)
+            typedef uint64_t di_u64x4 __attribute__((vector_size(32)));
+            typedef uint32_t di_u32x4 __attribute__((vector_size(16)));
+            for (; j + 4u <= cnt; j += 4u) {
+                di_u64x4 w4;
+                __builtin_memcpy(&w4, src + j, 32u);
+                di_u32x4 v4 = __builtin_convertvector(w4, di_u32x4);
+                __builtin_memcpy(dst + (size_t)j * 4u, &v4, 16u);
             }
 #else
             for (; j + 4u <= cnt; j += 4u) {

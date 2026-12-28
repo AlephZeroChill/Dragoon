@@ -36,7 +36,7 @@ pub fn recover(pc: usize) -> Option<usize> {
 }
 
 /// Handles faults in compiled code from now on, on all threads. Leaves all other faults to whoever handled them before.
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn catch() {
     use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
     use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -45,11 +45,15 @@ pub fn catch() {
 
     unsafe extern "system" fn handle(what: *mut EXCEPTION_POINTERS) -> i32 {
         let (record, context) = unsafe { (&*(*what).ExceptionRecord, &mut *(*what).ContextRecord) };
-        if record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
-            && let Some(to) = recover(context.Rip as usize)
-        {
-            context.Rip = to as u64;
-            return EXCEPTION_CONTINUE_EXECUTION;
+        if record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION {
+            #[cfg(target_arch = "x86_64")]
+            let pc = &mut context.Rip;
+            #[cfg(target_arch = "aarch64")]
+            let pc = &mut context.Pc;
+            if let Some(to) = recover(*pc as usize) {
+                *pc = to as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
         }
         EXCEPTION_CONTINUE_SEARCH
     }
@@ -59,21 +63,55 @@ pub fn catch() {
 }
 
 /// Handles faults in compiled code from now on, on all threads. Leaves all other faults to whoever handled them before.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 pub fn catch() {
     use libc::{c_int, c_void, siginfo_t};
     use std::mem::MaybeUninit;
     use std::sync::OnceLock;
 
-    static BEFORE: OnceLock<libc::sigaction> = OnceLock::new();
+    static BEFORE_SEGV: OnceLock<libc::sigaction> = OnceLock::new();
+    #[cfg(target_os = "macos")]
+    static BEFORE_BUS: OnceLock<libc::sigaction> = OnceLock::new();
+
+    unsafe fn recover_in(context: *mut c_void) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let pc = unsafe { &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs[libc::REG_RIP as usize] };
+            if let Some(to) = recover(*pc as usize) {
+                *pc = to as i64;
+                return true;
+            }
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let pc = unsafe { &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.pc };
+            if let Some(to) = recover(*pc as usize) {
+                *pc = to as u64;
+                return true;
+            }
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let pc = unsafe { &mut (*(*context.cast::<libc::ucontext_t>()).uc_mcontext).__ss.__pc };
+            if let Some(to) = recover(*pc as usize) {
+                *pc = to as u64;
+                return true;
+            }
+        }
+        false
+    }
 
     unsafe extern "C" fn handle(signal: c_int, info: *mut siginfo_t, context: *mut c_void) {
-        let pc = unsafe { &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs[libc::REG_RIP as usize] };
-        if let Some(to) = recover(*pc as usize) {
-            *pc = to as i64;
+        if unsafe { recover_in(context) } {
             return;
         }
-        let before = BEFORE.get().unwrap();
+        #[cfg(target_os = "macos")]
+        let before = if signal == libc::SIGBUS { BEFORE_BUS.get().unwrap() } else { BEFORE_SEGV.get().unwrap() };
+        #[cfg(not(target_os = "macos"))]
+        let before = BEFORE_SEGV.get().unwrap();
         match before.sa_sigaction {
             // Without a handler, the same instruction faults again and ends the process.
             libc::SIG_DFL | libc::SIG_IGN => unsafe { _ = libc::signal(signal, libc::SIG_DFL) },
@@ -86,16 +124,22 @@ pub fn catch() {
         }
     }
 
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| unsafe {
+    unsafe fn install(signal: c_int, slot: &OnceLock<libc::sigaction>) {
         let mut before = MaybeUninit::<libc::sigaction>::zeroed();
         // Asks first, so that the old handler is known as soon as the new one can run.
-        assert_eq!(libc::sigaction(libc::SIGSEGV, std::ptr::null(), before.as_mut_ptr()), 0);
-        BEFORE.set(before.assume_init()).unwrap();
-        let mut ours = MaybeUninit::<libc::sigaction>::zeroed().assume_init();
+        assert_eq!(unsafe { libc::sigaction(signal, std::ptr::null(), before.as_mut_ptr()) }, 0);
+        slot.set(unsafe { before.assume_init() }).unwrap();
+        let mut ours = unsafe { MaybeUninit::<libc::sigaction>::zeroed().assume_init() };
         ours.sa_sigaction = handle as *const () as usize;
         ours.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-        assert_eq!(libc::sigaction(libc::SIGSEGV, &ours, std::ptr::null_mut()), 0);
+        assert_eq!(unsafe { libc::sigaction(signal, &ours, std::ptr::null_mut()) }, 0);
+    }
+
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        install(libc::SIGSEGV, &BEFORE_SEGV);
+        #[cfg(target_os = "macos")]
+        install(libc::SIGBUS, &BEFORE_BUS);
     });
 }
 

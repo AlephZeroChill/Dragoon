@@ -39,7 +39,7 @@ const REACH: usize = 2 << 30;
 impl Arena {
     /// Reserves `size` bytes, less than 2 GiB because regions jump to each other with 32-bit distances.
     pub fn new(size: usize) -> Arc<Self> {
-        Self::from(Reserved::new(Self::whole(size)), size, true)
+        Self::from(Reserved::new_code(Self::whole(size)), size, true)
     }
 
     /// Reserves `size` bytes of read-write data memory (never executable), for backends that do not emit machine code.
@@ -49,7 +49,7 @@ impl Arena {
 
     /// The same, but if there is room not far below this address, so that code reaches what is there with 32-bit distances.
     pub fn below(end: usize, size: usize) -> Arc<Self> {
-        match Reserved::within(end.saturating_sub(REACH)..end, Self::whole(size)) {
+        match Reserved::code_within(end.saturating_sub(REACH)..end, Self::whole(size)) {
             Some(space) => Self::from(space, size, true),
             None => Self::new(size),
         }
@@ -83,6 +83,11 @@ impl Arena {
     /// Whether this arena maps executable pages.
     pub fn is_executable(&self) -> bool {
         self.executable
+    }
+
+    /// Total usable capacity of this arena, in bytes.
+    pub fn size(&self) -> usize {
+        self.size
     }
 
     /// The addresses before it that all of its code reaches with 32-bit distances.
@@ -150,7 +155,12 @@ impl Memory {
     pub fn add(&mut self, code: &[u8]) -> *const u8 {
         assert!(self.used + code.len() <= self.size, "out of code memory");
         let at = unsafe { self.start.add(self.used) };
-        unsafe { at.copy_from_nonoverlapping(code.as_ptr(), code.len()) };
+        if self.arena.executable {
+            crate::os::with_writable_code(|| unsafe { at.copy_from_nonoverlapping(code.as_ptr(), code.len()) });
+            unsafe { crate::os::flush_icache(at, code.len()) };
+        } else {
+            unsafe { at.copy_from_nonoverlapping(code.as_ptr(), code.len()) };
+        }
         self.used = (self.used + code.len()).next_multiple_of(32);
         at
     }

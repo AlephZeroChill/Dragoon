@@ -4,7 +4,9 @@
 | --- | --- |
 | Linux on x86-64 | Works |
 | Windows on x86-64, Microsoft's ABI | Passes the same tests [in Wine](#testing-for-windows). Nobody has run it on real Windows |
-| macOS, or 64-bit Arm as a host | [Not started](decisions.md) |
+| macOS on Apple Silicon (AArch64) | Runtime, W^X (`MAP_JIT`), I-cache, `SIGSEGV`/`SIGBUS`, and [`dragoon-a64`](a64.md) implemented and cross-compile-checked only; not run on real hardware |
+| Linux on AArch64 | Passes the test suite [in QEMU](#testing-for-aarch64) (see the note there on `several_cores*`). Not run on real hardware |
+| Windows on AArch64 | Runtime, `FlushInstructionCache`, stack probing, VEH, and [`dragoon-a64`](a64.md) implemented and cross-compile-checked only; not run on real hardware |
 
 The API and the compiled guest code are the same on both. These things differ, and `cfg!(windows)` marks nearly all of them.
 
@@ -46,6 +48,22 @@ itself.
 
 The engine's threads start with the priority of the thread that made the engine on Linux, but not on Windows. `begin` in the
 options lets the emulator set what it wants, on both.
+
+## AArch64 hosts
+
+See [`docs/a64.md`](a64.md) for the native AArch64 backend (`dragoon-a64`), register convention (`x18` is reserved on every OS), ARMv8.0-A baseline with optional `FEAT_LSE` detection, 128 MiB jump-slot fallback, W^X (`MAP_JIT` on Apple Silicon), and instruction-cache maintenance.
+
+On Linux, it takes pages to have 4 KiB. Some AArch64 kernels use 16 or 64 KiB, and there, changing the rights of memory that does not start at such a page fails with a panic.
+
+## Testing for AArch64
+
+```
+python3 tools/aarch64.py test                    # built for aarch64-unknown-linux-gnu and run in QEMU
+QEMU_AARCH64_FLAGS="-cpu cortex-a53" python3 tools/aarch64.py test -p dragoon-a64 --test random cas_llsc_and_lse
+python3 tools/mutants.py --aarch64               # deliberate bugs in AArch64 backend and runtime code
+```
+
+`tools/aarch64.py` documents the environment variables (`DRAGOON_AARCH64_CC`, `DRAGOON_AARCH64_AR`, `DRAGOON_AARCH64_SYSROOT`, `QEMU_AARCH64`, `QEMU_AARCH64_FLAGS`). On an AArch64 Linux machine, `cargo test` is enough. Under QEMU user-mode emulation, the two `dragoon-ppc` `engine` stress tests `several_cores` and `several_cores_that_do_not_count` can time out because their mutator thread sleeps 0–100 µs of host wall time between `engine.flush()`/`invalidate()` calls while four emulated cores each execute 10M loop iterations (they remain unmodified for real hardware; both pass under QEMU in a few seconds with a 5 ms flush sleep).
 
 ## Testing for Windows
 

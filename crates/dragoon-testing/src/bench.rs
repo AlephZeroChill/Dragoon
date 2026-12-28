@@ -152,7 +152,7 @@ fn modes() -> Vec<(String, Mode)> {
             How::Cranelift(dragoon_cranelift::Tuning { optimize, thorough_registers })
         } else {
             assert!(!optimize, "only Cranelift has an optimizer");
-            How::X64(dragoon_x64::Tuning { thorough_registers })
+            How::native(thorough_registers)
         };
         (name.to_owned(), Mode { shape, merge, guard, polls, link, how })
     };

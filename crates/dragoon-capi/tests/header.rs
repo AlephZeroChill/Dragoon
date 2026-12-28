@@ -765,7 +765,8 @@ fn arm_modules_and_switches() {
             assert_eq!((first.map(|x| x & 1), marks[0x1034 / 4]), ([1; 7], 0));
             // Both sides of a branch.
             assert_eq!([0x100c, 0x1040].map(|at: usize| marks[at / 4] & 6), [6; 2]);
-            if again {
+            // Without the table, how the code is divided into regions depends on when each case is compiled.
+            if again && ready {
                 assert!(marks == before.0 && stats.code < before.1, "{} is not less than {}", stats.code, before.1);
             }
             before = (marks.to_vec(), stats.code);

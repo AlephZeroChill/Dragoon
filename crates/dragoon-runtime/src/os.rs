@@ -17,20 +17,24 @@ pub enum Rights {
     Execute,
 }
 
-/// Bytes in a page (16 KiB on iOS, 4 KiB elsewhere).
-#[cfg(target_os = "ios")]
+/// Bytes in a page (16 KiB on iOS and Apple Silicon macOS, 4 KiB elsewhere).
+#[cfg(any(target_os = "ios", all(target_os = "macos", target_arch = "aarch64")))]
 pub const PAGE: usize = 16384;
 /// Bytes in a page.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", all(target_os = "macos", target_arch = "aarch64"))))]
 pub const PAGE: usize = 4096;
 /// The same for a large one.
 pub(crate) const LARGE: usize = 2 << 20;
+
+/// Whether this system enforces per-thread W^X on `MAP_JIT` code pages.
+const MAP_JIT: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
 /// Address space. It goes when this is dropped.
 #[derive(Debug)]
 pub struct Reserved {
     start: *mut u8,
     size: usize,
+    jit: bool,
 }
 
 // Who may touch what is up to the owner.
@@ -40,20 +44,34 @@ unsafe impl Sync for Reserved {}
 impl Reserved {
     /// Reserves `size` bytes, a multiple of [`PAGE`]. Nothing can be touched yet.
     pub fn new(size: usize) -> Self {
-        Self::reserve(0, size).unwrap_or_else(|| panic!("no address space: {}", std::io::Error::last_os_error()))
+        Self::reserve(0, size, false).unwrap_or_else(|| panic!("no address space: {}", std::io::Error::last_os_error()))
     }
 
     /// The same at this address, a multiple of 64 KiB. None if something is there.
     pub fn at(address: usize, size: usize) -> Option<Self> {
-        Self::reserve(address, size)
+        Self::reserve(address, size, false)
+    }
+
+    /// Reserves `size` bytes for JIT machine code (using `MAP_JIT` on Apple Silicon macOS).
+    pub(crate) fn new_code(size: usize) -> Self {
+        Self::reserve(0, size, true).unwrap_or_else(|| panic!("no address space: {}", std::io::Error::last_os_error()))
+    }
+
+    /// Like [`Self::within`], for JIT machine code.
+    pub(crate) fn code_within(range: Range<usize>, size: usize) -> Option<Self> {
+        Self::within_with(range, size, true)
     }
 
     /// The same somewhere in this range, as far up as there is room.
     pub fn within(range: Range<usize>, size: usize) -> Option<Self> {
+        Self::within_with(range, size, false)
+    }
+
+    fn within_with(range: Range<usize>, size: usize, jit: bool) -> Option<Self> {
         const STEP: usize = 64 << 20;
         let last = range.end.checked_sub(size)? / LARGE * LARGE;
         let places = (0..=last / STEP).map(|i| last - i * STEP).take_while(|&at| at > 0 && at >= range.start);
-        places.take(32).find_map(|at| Self::at(at, size))
+        places.take(32).find_map(|at| Self::reserve(at, size, jit))
     }
 
     /// The first byte.
@@ -70,7 +88,7 @@ impl Reserved {
     pub fn allow(&self, pages: Range<usize>, access: Rights) {
         assert!(pages.start <= pages.end && pages.end <= self.size, "not part of this space");
         assert!(pages.start.is_multiple_of(PAGE) && pages.end.is_multiple_of(PAGE), "not whole pages");
-        if !pages.is_empty() {
+        if !pages.is_empty() && !(MAP_JIT && self.jit && access == Rights::Execute) {
             let done = unsafe { allow(self.start.add(pages.start), pages.len(), access) };
             assert!(done, "no memory: {}", std::io::Error::last_os_error());
         }
@@ -90,18 +108,25 @@ impl Reserved {
 
 #[cfg(unix)]
 impl Reserved {
-    fn reserve(address: usize, size: usize) -> Option<Self> {
+    #[allow(unused_mut)]
+    fn reserve(address: usize, size: usize, jit: bool) -> Option<Self> {
         let mut kind = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        let mut prot = libc::PROT_NONE;
         #[cfg(target_os = "linux")]
         (kind |= libc::MAP_NORESERVE);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if jit {
+            kind |= libc::MAP_JIT;
+            prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+        }
         if address != 0 {
             #[cfg(target_os = "linux")]
             (kind |= libc::MAP_FIXED_NOREPLACE);
         }
-        let start = unsafe { libc::mmap(address as *mut _, size, libc::PROT_NONE, kind, -1, 0) };
+        let start = unsafe { libc::mmap(address as *mut _, size, prot, kind, -1, 0) };
         let given = Some(start).filter(|&s| s != libc::MAP_FAILED)?;
         // Dropped if it is somewhere else.
-        let space = Self { start: given.cast(), size };
+        let space = Self { start: given.cast(), size, jit };
         (address == 0 || given as usize == address).then_some(space)
     }
 }
@@ -131,10 +156,10 @@ use windows_sys::Win32::System::Memory as memory;
 
 #[cfg(windows)]
 impl Reserved {
-    fn reserve(address: usize, size: usize) -> Option<Self> {
+    fn reserve(address: usize, size: usize, jit: bool) -> Option<Self> {
         let start =
             unsafe { memory::VirtualAlloc(address as *const _, size, memory::MEM_RESERVE, memory::PAGE_NOACCESS) };
-        let space = Self { start: start.cast(), size };
+        let space = Self { start: start.cast(), size, jit };
         if start.is_null() {
             std::mem::forget(space);
             return None;
@@ -249,6 +274,85 @@ mod touched {
     }
 }
 
+/// Runs `f` with the current thread permitted to write to JIT code pages, restoring execute protection on return.
+///
+/// On Apple Silicon macOS (`MAP_JIT`), this toggles `pthread_jit_write_protect_np`. Everywhere else it simply calls `f`.
+pub fn with_writable_code<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                unsafe { libc::pthread_jit_write_protect_np(1) };
+            }
+        }
+        unsafe { libc::pthread_jit_write_protect_np(0) };
+        let _guard = Guard;
+        f()
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        f()
+    }
+}
+
+/// Ensures newly written or patched machine code in `[start, start + len)` is visible to instruction fetch on all cores.
+///
+/// # Safety
+/// `[start, start + len)` must point to valid mapped code memory.
+pub unsafe fn flush_icache(start: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    {
+        unsafe extern "C" {
+            fn sys_icache_invalidate(start: *mut libc::c_void, len: libc::size_t);
+        }
+        unsafe { sys_icache_invalidate(start.cast_mut().cast(), len) };
+    }
+    #[cfg(all(target_arch = "aarch64", windows))]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        unsafe { FlushInstructionCache(GetCurrentProcess(), start.cast(), len) };
+    }
+    #[cfg(all(target_arch = "aarch64", unix, not(target_vendor = "apple")))]
+    {
+        // ARMv8-A cache maintenance for self-modifying / JIT code: clean D-cache to PoU (`dc cvau`) unless CTR_EL0.IDC
+        // is set, invalidate I-cache to PoU (`ic ivau`) unless CTR_EL0.DIC is set, then synchronize context (`isb`).
+        let ctr: u64;
+        unsafe { std::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+        let begin = start as usize;
+        let end = begin.wrapping_add(len);
+        let idc = (ctr >> 28) & 1 != 0;
+        let dic = (ctr >> 29) & 1 != 0;
+        if !idc {
+            let step = 4usize << (ctr & 0xf);
+            let mut addr = begin & !(step - 1);
+            while addr < end {
+                unsafe { std::arch::asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags)) };
+                addr = addr.wrapping_add(step);
+            }
+            unsafe { std::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
+        } else {
+            unsafe { std::arch::asm!("dsb ishst", options(nostack, preserves_flags)) };
+        }
+        if !dic {
+            let step = 4usize << ((ctr >> 16) & 0xf);
+            let mut addr = begin & !(step - 1);
+            while addr < end {
+                unsafe { std::arch::asm!("ic ivau, {}", in(reg) addr, options(nostack, preserves_flags)) };
+                addr = addr.wrapping_add(step);
+            }
+            unsafe { std::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
+        }
+        unsafe { std::arch::asm!("isb", options(nostack, preserves_flags)) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (start, len);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,7 +366,7 @@ mod tests {
         *byte(2 * PAGE) = 7;
         // What is there stays, whatever may be done with it.
         space.allow(2 * PAGE..3 * PAGE, Rights::None);
-        space.allow(PAGE..3 * PAGE, Rights::Execute);
+        space.allow(PAGE..3 * PAGE, if MAP_JIT { Rights::Write } else { Rights::Execute });
         assert_eq!(*byte(2 * PAGE), 7);
 
         let address = 0x51_0000_0000;

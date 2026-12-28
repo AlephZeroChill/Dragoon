@@ -171,6 +171,7 @@ unsafe extern "C" fn blend32(state: *mut u8, exit: *const Exit, n: u64, w: u64, 
 }
 
 /// Overwrites every register that a function may, and asks for the stack that it may ask for.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn use_registers() {
     #[repr(align(16))]
@@ -193,9 +194,40 @@ fn use_registers() {
           "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14" "xmm15"]);
 }
 
-/// Runs `f` with the processor told to do floating point as `mode` says. That is the MXCSR register.
+/// Overwrites every caller-saved register (plus the upper 64 bits of `v8..v15`, which AAPCS64 leaves caller-saved),
+/// leaving `x18` untouched, and checks 16-byte stack alignment.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn use_registers() {
+    #[repr(align(16))]
+    struct Aligned(#[allow(dead_code)] u128);
+    let on_stack = std::hint::black_box(&raw const *std::hint::black_box(&Aligned(0)));
+    assert!(on_stack.addr().is_multiple_of(16), "the stack is not aligned");
+    macro_rules! all {
+        ([$($int:tt)*] [$($float:tt)*] [$($high:tt)*]) => {
+            unsafe {
+                asm!(
+                    $(concat!("mov ", $int, ", #-7"),)*
+                    $(concat!("movi ", $float, ".16b, #0xff"),)*
+                    $(concat!("mov ", $high, ".d[1], x16"),)*
+                    $(out($int) _,)* $(out($float) _,)*
+                    clobber_abi("C"),
+                )
+            }
+        };
+    }
+    all!(["x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7" "x8" "x9" "x10" "x11" "x12" "x13" "x14" "x15" "x16" "x17"]
+         ["v0" "v1" "v2" "v3" "v4" "v5" "v6" "v7" "v16" "v17" "v18" "v19" "v20" "v21" "v22" "v23"
+          "v24" "v25" "v26" "v27" "v28" "v29" "v30" "v31"]
+         ["v8" "v9" "v10" "v11" "v12" "v13" "v14" "v15"]);
+}
+
+/// Runs `f` with the processor told to do floating point as `mode` says (MXCSR on x86-64, FPCR on AArch64).
 fn floating<T>(mode: u32, f: impl FnOnce() -> T) -> T {
+    #[cfg(target_arch = "x86_64")]
     let set = |mode: u32| unsafe { asm!("ldmxcsr [{}]", in(reg) &mode, options(nostack, readonly)) };
+    #[cfg(target_arch = "aarch64")]
+    let set = |mode: u32| unsafe { asm!("msr fpcr, {:x}", in(reg) u64::from(mode), options(nostack, nomem)) };
     set(mode);
     let r = f();
     set(NORMAL);
@@ -203,11 +235,22 @@ fn floating<T>(mode: u32, f: impl FnOnce() -> T) -> T {
 }
 
 /// Rounds to nearest and keeps tiny numbers, as every thread does at first.
+#[cfg(target_arch = "x86_64")]
 const NORMAL: u32 = 0x1f80;
 /// Results that are tiny become zero.
+#[cfg(target_arch = "x86_64")]
 const FLUSH: u32 = NORMAL | 1 << 15;
 /// Rounds up.
+#[cfg(target_arch = "x86_64")]
 const UP: u32 = NORMAL | 2 << 13;
+
+/// Rounds to nearest and keeps tiny numbers, as every thread does at first (`FPCR = 0`).
+#[cfg(target_arch = "aarch64")]
+const NORMAL: u32 = 0;
+/// Rounds toward +infinity (`FPCR.RMode = 01`, bits 23:22). Note `FPCR.FZ` (bit 24) flushes both subnormal inputs and
+/// outputs on AArch64, which violates `FWiden`'s precondition in `docs/ir.md`.
+#[cfg(target_arch = "aarch64")]
+const UP: u32 = 1 << 22;
 
 /// A backend, the memory for its code, and a state to run it on.
 struct Runner {
@@ -644,7 +687,12 @@ pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
         all(&mut b, x, &mut 0);
         b.leave(Leave::Jump);
         let f = finish(b);
-        for how in [FLUSH, UP, NORMAL] {
+        // AArch64 `FPCR.FZ` flushes subnormal *inputs* as well as outputs, violating `FWiden`'s precondition (`docs/ir.md`).
+        #[cfg(target_arch = "x86_64")]
+        let modes: &[u32] = &[FLUSH, UP, NORMAL];
+        #[cfg(target_arch = "aarch64")]
+        let modes: &[u32] = &[UP, NORMAL];
+        for &how in modes {
             mode.set(how);
             compare(&f, &mut every());
         }
@@ -719,7 +767,12 @@ pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
         }
         b.leave(Leave::Jump);
         let f = finish(b);
-        for how in [FLUSH, UP, NORMAL] {
+        // AArch64 `FPCR.FZ` flushes subnormal *inputs* as well as outputs, violating `FWiden`'s precondition (`docs/ir.md`).
+        #[cfg(target_arch = "x86_64")]
+        let modes: &[u32] = &[FLUSH, UP, NORMAL];
+        #[cfg(target_arch = "aarch64")]
+        let modes: &[u32] = &[UP, NORMAL];
+        for &how in modes {
             mode.set(how);
             let narrow = numbers(Type::I32).chain(narrow.map(u64::from)).map(|x| [x, 0, 0, 0]);
             compare(&f, &mut narrow.chain(numbers(Type::I64).chain(wide_values).map(|x| [0, 0, x, 0])));
@@ -776,7 +829,12 @@ pub fn operations(backend: impl FnOnce(Setup) -> Box<dyn Backend>) {
         others.into_iter().chain(x).chain([v]).zip(0..).for_each(|(v, i)| put(&mut b, &mut (i * 8), v));
         b.leave(Leave::Jump);
         let f = finish(b);
-        for how in [FLUSH, UP, NORMAL] {
+        // AArch64 `FPCR.FZ` flushes subnormal *inputs* as well as outputs, violating `FWiden`'s precondition (`docs/ir.md`).
+        #[cfg(target_arch = "x86_64")]
+        let modes: &[u32] = &[FLUSH, UP, NORMAL];
+        #[cfg(target_arch = "aarch64")]
+        let modes: &[u32] = &[UP, NORMAL];
+        for &how in modes {
             mode.set(how);
             let any = triples(26).step_by(3).map(|x| x.map(|i| wide[i]));
             compare(&f, &mut middles().chain(any).map(|[x, y, z]| [z & 0xffff_ffff, z >> 32, x, y]));

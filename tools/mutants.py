@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Puts one deliberate bug at a time into a copy of the workspace and checks that the random tests notice.
 
-usage: mutants.py [--windows] [WORD...]    only bugs whose name or file contains one of the words
+usage: mutants.py [--windows | --aarch64] [WORD...]    only bugs whose name or file contains one of the words
 
 --windows puts in those that only Windows notices, and tests with windows.py.
+--aarch64 puts in those that test the AArch64 host backend and runtime, and tests with aarch64.py.
 """
 import concurrent.futures, os, pathlib, queue, shutil, signal, subprocess, sys, time
-import schemata, windows
+import aarch64, schemata, windows
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORK = ROOT / "build/mutants"
@@ -667,8 +668,8 @@ BUGS = [
     ("arm64: estimate one step off", "arm64/float", "let a = scaled * 2 + 1;", "let a = scaled * 2 + 3;"),
     ("arm64: half precision rounds down", "arm64/float", "power - last, ROUND[0])", "power - last, ROUND[3])"),
     ("arm64: unknown instruction taken for another", "arm64/decode", "if shift > 4 || w.bits(22, 2) != 0 {", "if shift > 4 {"),
-    ("arm64: pairs are not atomic", "arm64/host", "return unsafe { exchange(addr as *mut u128, old, new) };", "let was = self.load(addr, 16); if was == old { self.store(addr, 16, new) }; return was;"),
-    ("arm64: a pair is loaded in two halves", "arm64/host", "let x: __m128i;", "return u128::from(self.load(addr, 8) as u64) | self.load(addr + 8, 8) << 64;\n            #[allow(unreachable_code)]\n            let x: __m128i;"),
+    ("arm64: pairs are not atomic", "arm64/host", "return unsafe { exchange16(addr as *mut u128, old, new) };", "let was = self.load(addr, 16); if was == old { self.store(addr, 16, new) }; return was;"),
+    ("arm64: a pair is loaded in two halves", "arm64/host", "return unsafe { load16(addr) };", "return u128::from(self.load(addr, 8) as u64) | self.load(addr + 8, 8) << 64;"),
     ("arm64: misaligned memory", "arm64/host", "copy_to_nonoverlapping(x.as_mut_ptr(), bytes as usize)", "copy_to_nonoverlapping(x.as_mut_ptr(), 8)"),
     ("capi: Arm code from another address on", "capi/arm64", "options, code, helpers", "options, code + 4, helpers"),
     ("capi: no Arm function passes flags", "capi/arm64", "if passes { FlagsAt::Calls } else", "if passes && false { FlagsAt::Calls } else"),
@@ -697,7 +698,7 @@ BUGS = [
     ("capi: slow load flips endianness", "capi/lib", "load(slow.user, state, address, u32::from(acc.bytes), acc.big)", "load(slow.user, state, address, u32::from(acc.bytes), !acc.big)"),
     ("capi: PPC dirty marks always in state", "capi/ppc", "base: if m.dirty_in_memory { Base::Memory } else { Base::State },", "base: Base::State,"),
     ("capi: PPC checked space loses check mask", "capi/ppc", "check_mask: self.check_mask.into(),", "check_mask: 0,"),
-    ("ppc: icbi stays a nop", "ppc/decode", "54 | 86 | 246 | 278 | 470 | 598 | 854 => Nop,", "54 | 86 | 246 | 278 | 470 | 598 | 854 | 982 => Nop,"),
+    ("ppc: icbi stays a nop", "ppc/decode", "54 | 86 | 246 | 278 | 470 => Nop,", "54 | 86 | 246 | 278 | 470 | 982 => Nop,"),
     ("ppc: mtmsr ignores non-EE bit changes", "ppc/lift", "let other = self.b.bin_imm(Bin::And, diff, u64::from(!0x8000u32));", "let other = self.b.iconst(Type::I32, 0);"),
     ("ppc: mtmsr ignores pending interrupt", "ppc/lift", "let irq = self.b.select(any, enable, zero);", "let irq = zero;"),
     ("capi: PPC MSR option ignored", "capi/ppc", "let msr = m.has_msr.then_some((m.msr, m.has_pending.then_some(m.pending)));", "let msr = None;"),
@@ -837,11 +838,39 @@ WINDOWS = [
     ("a helper's last arguments missing", "x64/emit", "a.store(8, stack(40), R9);", ""),
     ("slow loads look for their value too late", "cranelift/lower", "[0, 8].map(|at|", "[8, 8].map(|at|"),
     ("only the first page of a piece can be executed", "runtime/memory", "(at + size).next_multiple_of(PAGE)", "(at + 1).next_multiple_of(PAGE)"),
-    ("faults of compiled code are left alone", "runtime/faults", "context.Rip = to as u64;\n            return EXCEPTION_CONTINUE_EXECUTION;", "let _ = (&context, to, EXCEPTION_CONTINUE_EXECUTION);"),
+    ("faults of compiled code are left alone", "runtime/faults", "*pc = to as u64;\n                return EXCEPTION_CONTINUE_EXECUTION;", "let _ = (pc, to, EXCEPTION_CONTINUE_EXECUTION);"),
     ("touched memory is not there", "runtime/os", "if done { EXCEPTION_CONTINUE_EXECUTION }", "if done && false { EXCEPTION_CONTINUE_EXECUTION }"),
     ("sparse memory ends with a whole block", "runtime/os", "BLOCK.min(size - block)", "BLOCK"),
     ("a block goes to the heap of who frees it", "capi/heaps", "let freed = HeapFree(block.cast::<*mut c_void>().read(), 0,", "let freed = HeapFree(mine(), 0,"),
     ("all threads share one heap", "capi/heaps", "THREADS.fetch_add(1, Ordering::Relaxed) % COUNT", "THREADS.fetch_add(1, Ordering::Relaxed) % 1"),
+]
+
+# The same, for code that runs on AArch64 hosts.
+AARCH64 = [
+    ("a64: vperm2 turns trn into zip", "a64/asm", "self.w(0x4e00_0800 | (u32::from(sz) << 22)", "self.w(0x4e00_1800 | (u32::from(sz) << 22)"),
+    ("a64: vfrintz encoded as fcvtps", "a64/asm", "_ => self.v2misc(false, 2 | d, 0b11001, vd, vn), // frintz", "_ => self.v2misc(false, 2 | d, 0b11010, vd, vn), // frintz"),
+    ("a64: far arena threshold disabled", "a64/lib", "let far_jumps = memory.arena().size() >= B26_RANGE;", "let far_jumps = false;"),
+    ("a64: set_slot drops target update", "a64/exits", "os::with_writable_code(|| unsafe { AtomicU64::from_ptr(at as *mut u64).store(to as u64, Release) });", "let _ = (at, to);"),
+    ("a64: cold blocks stay inline", "a64/emit", "kept[1..].sort_by_key(|&b| c.blocks[b].note.is_some());", ""),
+    ("a64: NanRule::First skips NaN check on F", "a64/emit", "if self.s.guest.nan != dragoon_ir::guest::NanRule::Signaling {\n                    let op = match op {", "if false && self.s.guest.nan != dragoon_ir::guest::NanRule::Signaling {\n                    let op = match op {"),
+    ("a64: need_nan always false", "a64/lower", "self.s.guest.nan != NanRule::Signaling", "false"),
+    ("a64: Fma skips NaN check when subtracting", "a64/lower", "let check_nan = self.need_nan() || orig_sub || less.is_some();", "let check_nan = self.need_nan();"),
+    ("a64: shuffle ext offset off by one", "a64/shuffle", "return Some(How::Ext(n));", "return Some(How::Ext((n + 1) & 15));"),
+    ("a64: casal omits old-value move", "a64/emit", "self.asm().mov(bytes == 8, d, old);\n                self.asm().casal(bytes, d, new, ptr);", "let _ = old;\n                self.asm().casal(bytes, d, new, ptr);"),
+    ("a64: Linux fault handler leaves pc alone", "runtime/faults", "let pc = unsafe { &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.pc };\n            if let Some(to) = recover(*pc as usize) {\n                *pc = to as u64;", "let pc = unsafe { &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.pc };\n            if let Some(to) = recover(*pc as usize) {\n                let _ = (pc, to);"),
+    ("a64: compile_hook ignores DRAGOON_ORIGINAL", "a64/lib", "a.cmn_imm(true, X0, 1, false);", "a.cmp_imm(true, X0, 0, false);"),
+    ("a64: compile_hook ignores stop flag", "a64/lib", "to_deadline[1] = Some(a.cbnz(false, TEMP));", ""),
+    ("a64: compile_hook patches a far jump as a near one", "a64/lib", "(at, exits::set_slot)", "(at, exits::set_jump)"),
+    ("a64: compile_hook jumps to regions that are not there", "a64/lib", "let empty = a.cbz(true, TEMP);", "let empty = a.cbz(true, STATE);"),
+    ("a64: clean leave omits cycles", "a64/exits", "a.str(8, TEMP, STATE, i64::from(s.layout.cycles), TEMP2);", ""),
+    ("a64: clean leave omits the pc", "a64/exits", "a.str(8, X0, STATE, i64::from(s.layout.pc), TEMP2);", ""),
+    ("barrier: ldar lets later accesses pass", "arm64/lift", "// Nothing after it may come before it.\n                    self.order(WEAK);", ""),
+    ("barrier: stlr passes earlier accesses", "arm64/lift", "// Nor may it come before anything that is before it.\n                    self.order(WEAK);", ""),
+    ("barrier: ldaxr is only ldxr", "arm64/lift", "self.order(ordered && WEAK);", "let _ = ordered;"),
+    ("barrier: none for only loads or stores", "arm64/decode", "matches!(w.bits(8, 2), 1 | 2) && !WEAK", "matches!(w.bits(8, 2), 1 | 2)"),
+    ("barrier: sync and eieio do nothing", "ppc/decode", "598 | 854 => Order,", "598 | 854 => Nop,"),
+    ("barrier: isync does nothing", "ppc/decode", "150 => Order,", "150 => Nop,"),
+    ("a64: arm64 host exchange16 ignores high word compare", "arm64/host", "\"ccmp {got_hi}, {old_hi}, #0, eq\",", "\"ccmp {got_hi}, {old_hi}, #0, eq\",\n            \"cmp {got_lo}, {old_lo}\","),
 ]
 
 
@@ -854,18 +883,33 @@ def attempt(copy, bug):
     if old and old not in text:
         return "OUT OF DATE: text to replace not found"
     # The MIPS programs test the backends too: the toy guest has no delay slots.
-    crates = {"cranelift": [crate, "mips", "ppc"], "x64": [crate, "mips", "ppc", "arm64"], "interp": [crate, "mips", "ppc"], "runtime": ["cranelift", "x64", "mips", "ppc"], "ir": ["ir", "x64", "arm64"], "engine": ["ppc"]}.get(crate, [crate])
+    native = "a64" if ENVIRONMENT.get("CARGO_BUILD_TARGET", "").startswith("aarch64-") else "x64"
+    if native == "a64":
+        crates = {"a64": ["a64"], "runtime": ["capi"], "arm64": ["arm64"]}.get(crate, [crate])
+    else:
+        crates = {"cranelift": [crate, "mips", "ppc"], "x64": [crate, "mips", "ppc", "arm64"], "interp": [crate, "mips", "ppc"], "runtime": ["cranelift", "x64", "mips", "ppc"], "ir": ["ir", "x64", "arm64"], "engine": ["ppc"]}.get(crate, [crate])
     if "data arena" in name:
         crates = ["interp"]
     if file in ("builder", "checks", "polls", "shape", "signed"):
         crates += ["mips", "ppc"]
     test = {"engine": "engine", "capi": "header"}.get(crate, "random")
-    cargo = ["cargo", "test", "-q", "-j2", "--offline", *(f"-pdragoon-{c}" for c in crates), "--test", test]
-    if file in ("shape", "heaps", "hash", "asm"):
-        cargo += ["--lib"]
+    if native == "a64" and crate == "runtime":
+        test = "header"
+    if native == "a64" and crate == "a64" and file in ("emit", "lower", "shuffle") and "casal" not in name:
+        test = "vectors"
+    if native == "a64" and crate == "a64" and file == "asm":
+        cargo = ["cargo", "test", "-q", "-j2", "--offline", "-pdragoon-a64", "--lib"]
+    elif native == "a64" and crate == "arm64" and file == "host":
+        cargo = ["cargo", "test", "-q", "-j2", "--offline", "-pdragoon-arm64", "--test", "known"]
+    else:
+        cargo = ["cargo", "test", "-q", "-j2", "--offline", *(f"-pdragoon-{c}" for c in crates), "--test", test]
+        if file in ("shape", "heaps", "hash", "asm"):
+            cargo += ["--lib"]
     if "ir" in crates:
         cargo += ["--test", "checks", "--test", "forward", "--test", "rules"]
-    if "x64" in crates:
+    if native != "a64" and "x64" in crates:
+        cargo += ["--test", "vectors"]
+    if native == "a64" and crate == "a64" and test == "random" and file != "asm" and (not old or "casal" in name):
         cargo += ["--test", "vectors"]
     if "interp" in crates:
         cargo += ["--test", "vectors", "--test", "engine"]
@@ -893,14 +937,15 @@ def attempt(copy, bug):
         cargo += ["-pdragoon-capi", "--test", "header"]
     if file == "seen":
         cargo += ["-pdragoon-engine", "--lib"]
-    if file in ("os", "exits"):
+    if file in ("os", "faults", "exits"):
         cargo += ["-pdragoon-runtime", "--lib"]
     if "others can" in name:
         cargo += ["--test", "cores"]
     # Only the tests that run this backend.
     only = {
-        "cranelift": ["--", "--skip", "x64", "--skip", "interp"],
+        "cranelift": ["--", "--skip", "x64", "--skip", "a64", "--skip", "interp"],
         "x64": ["--", "--skip", "cranelift", "--skip", "interp"],
+        "a64": ["--", "--skip", "cranelift", "--skip", "interp"],
         "interp": [
             "--",
             "interp",
@@ -928,6 +973,12 @@ def attempt(copy, bug):
             "interpreter_names_no_guest",
         ],
     }.get(crate, [])
+    limit = 360 if native == "a64" else 90
+    if native == "a64" and (crate == "ppc" or any(w in name for w in ["compile_hook", "clean leave", "barrier"])):
+        # All tests of a guest would take minutes in QEMU.
+        guest, test, some = ("ppc", "engine", "hook") if crate == "a64" else (crate, {"arm64": "known"}.get(crate, "random"), "barriers")
+        cargo = ["cargo", "test", "-q", "-j2", "--offline", f"-pdragoon-{guest}", "--test", test]
+        only, limit = ["--", some], 60
     try:
         src.write_text(text.replace(old, new) if old else text)
         if subprocess.run(cargo + ["--no-run"], cwd=copy, capture_output=True, env=environment).returncode:
@@ -935,7 +986,7 @@ def attempt(copy, bug):
         quiet = subprocess.DEVNULL
         test = subprocess.Popen(cargo + only, cwd=copy, stdout=quiet, stderr=quiet, start_new_session=True, env=environment)
         try:
-            failed = test.wait(timeout=90)
+            failed = test.wait(timeout=limit)
         finally:
             # Cargo's children too, or a test that never ends would go on after this.
             if test.poll() is None:
@@ -970,12 +1021,18 @@ def worker(n, bugs, results):
 if __name__ == "__main__":
     flags = {w for w in sys.argv[1:] if w.startswith("--")}
     words = [w for w in sys.argv[1:] if not w.startswith("--")]
-    is_windows = "--windows" in flags
-    if is_windows:
+    # Schemata need a runtime switch in the mutated code, and only the native plan of tests knows which runs what.
+    native = not flags & {"--aarch64", "--windows"}
+    workers = max(1, (os.cpu_count() or 2) // 2)
+    if "--aarch64" in flags:
+        BUGS, BUILT, ENVIRONMENT = AARCH64, aarch64.WORK / "target", aarch64.environment()
+        # Tests in QEMU have more threads than there are processors.
+        workers = min(workers, 8)
+    elif "--windows" in flags:
         BUGS, BUILT, ENVIRONMENT = WINDOWS, windows.WORK / "target", windows.environment()
     bugs = [b for b in BUGS if not words or any(w in b[0] or w in b[1] for w in words)]
     clean = [(f"(no bug in {c})", f"{c}/lib", "", "") for c in sorted({b[1].split("/")[0] for b in bugs})]
-    if not is_windows and "--no-schema" not in flags:
+    if native and "--no-schema" not in flags:
         results = schemata.run(
             ROOT, WORK, BUILT, ENVIRONMENT, bugs, clean, attempt, worker, use_cache="--no-cache" not in flags
         )
@@ -984,7 +1041,7 @@ if __name__ == "__main__":
         for b in clean + bugs:
             todo.put(b)
         subprocess.run(["cargo", "test", "-q", "--offline", "--no-run"], cwd=ROOT, check=True, env=ENVIRONMENT)
-        with concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
             for f in [pool.submit(worker, n, todo, results) for n in range(pool._max_workers)]:
                 f.result()
     # Without a bug the tests must pass; with one they must not.

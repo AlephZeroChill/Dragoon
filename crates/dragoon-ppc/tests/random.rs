@@ -91,14 +91,28 @@ fn cranelift_optimized() {
     programs(How::Cranelift(Tuning { optimize: true, thorough_registers: true }), 100..200);
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn x64_quick() {
     programs(How::X64(dragoon_x64::Tuning { thorough_registers: false }), 200..400);
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn x64_thorough() {
     programs(How::X64(dragoon_x64::Tuning { thorough_registers: true }), 400..600);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn a64_quick() {
+    programs(How::A64(dragoon_a64::Tuning { thorough_registers: false }), 200..400);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn a64_thorough() {
+    programs(How::A64(dragoon_a64::Tuning { thorough_registers: true }), 400..600);
 }
 
 #[test]
@@ -136,7 +150,7 @@ fn cross_block_single_flow_boundaries() {
         guard: false,
         polls: None,
         link: Linking::Patch,
-        how: How::X64(dragoon_x64::Tuning { thorough_registers: false }),
+        how: How::native(false),
     };
     let (mut left, mut right) = (Window::new(PLAN), Window::new(PLAN));
     let (mut want, mut got) = (left.core(), right.core());
@@ -208,6 +222,20 @@ fn cross_block_single_flow_boundaries() {
     assert_eq!(jit.totals.stepped, stepped);
     assert_eq!(got.fpr[4][0], want_f4);
     got.compare(&want, &"multi-entry region entry 1 with double");
+}
+
+/// Barriers. Neither the interpreter nor a processor in QEMU shows if one is missing.
+#[test]
+fn barriers() {
+    use dragoon_ir::ir::Op;
+    // sync, eieio, isync, and dcbf 0,r3, which is none.
+    for (w, weak) in [(0x7c00_04ac, 1), (0x7c00_06ac, 1), (0x4c00_012c, 1), (0x7c00_18ac, 0)] {
+        let fetch = |pc| (pc == 0x1000).then_some(w);
+        let f = dragoon_ppc::lift(&PLAN.guest(), &fetch, &dragoon_ir::Around::NONE, None, 0x1000, Shape::BEST);
+        let fences = f.insts.iter().filter(|i| matches!(i.op, Op::Fence)).count();
+        // x86-64 only lets a load pass an earlier store.
+        assert_eq!(fences, if cfg!(target_arch = "aarch64") { weak } else { 0 }, "{w:08x}");
+    }
 }
 
 #[test]
@@ -411,7 +439,7 @@ fn liveness_contracts_and_edge_cases() {
         guard: false,
         polls: None,
         link: Linking::Patch,
-        how: How::X64(dragoon_x64::Tuning { thorough_registers: false }),
+        how: How::native(false),
     };
     let (mut left, mut right) = (Window::new(PLAN), Window::new(PLAN));
     let (mut want, mut got) = (left.core(), right.core());
@@ -892,14 +920,8 @@ fn liveness_random_programs() {
             right.copy(&mut first);
             want.copy(&start);
             got.copy(&start);
-            let mode = Mode {
-                shape,
-                merge: true,
-                guard: false,
-                polls: None,
-                link: Linking::Patch,
-                how: How::X64(dragoon_x64::Tuning { thorough_registers: false }),
-            };
+            let mode =
+                Mode { shape, merge: true, guard: false, polls: None, link: Linking::Patch, how: How::native(false) };
             let mut jit = Jit::new(mode, PLAN, START..end);
             jit.liveness = dragoon_ppc::Liveness::Region;
             let mut rng = Rng(seed ^ 0x55aa);

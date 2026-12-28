@@ -107,7 +107,8 @@ counting cycles Poyo reaches 0.841, in about 4.2 ms. Dragoon always counts, for 
 - **Vectors.** Paired singles are two numbers per register. Each half is computed on its own.
 - **Overflow and floating-point status.** Both are possible with ordinary registers, at some cost.
 - **Host calls and returns,** see [decisions](decisions.md#one-entry-convention).
-- **[Memory order](memory-ordering.md).** `sync` does nothing. On x86-64 that is only wrong between a store and a load.
+- **[Memory order](memory-ordering.md).** `sync`, `eieio` and `isync` do nothing on x86-64, which is only wrong between a store
+  and a load. On an AArch64 host, each is a full barrier.
 - **Compiled code that can be saved or moved**, and code memory that is never writable and executable at once.
 
 **Other emulators:** Eden's memory is different again. Its JIT finds pages through a table of pointers, or relies on the

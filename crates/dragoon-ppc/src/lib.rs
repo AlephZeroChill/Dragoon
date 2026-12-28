@@ -8,7 +8,8 @@
 //! - FPSCR is not kept. Numbers are rounded as the emulator has told the processor, which must be to nearest, because
 //!   conversions to an integer do that. It also says whether very small results become zero.
 //! - A NaN follows the IR's rule.
-//! - `sync` and its relatives do nothing. That is only right for code that needs no order between a store and a load.
+//! - `sync`, `eieio` and `isync` do nothing on a host that keeps the order of stores, and of loads, as x86-64 does. That is only
+//!   right for code that needs no order between a store and a load. On an AArch64 host, each is a full barrier.
 //!
 //! Single-precision instructions round once, whatever is in their operands, and a second factor only counts with 25 bits,
 //! as in the hardware. The emulator supplies the two estimates, see [`guest`].
@@ -58,6 +59,9 @@ pub const PENDING: u16 = 118;
 pub const NONE: u32 = 1;
 /// The memory space.
 pub const MEMORY: SpaceId = SpaceId(0);
+
+/// Whether the host may change the order of loads, or of stores, as other threads see them. x86-64 does neither.
+pub(crate) const WEAK: bool = cfg!(target_arch = "aarch64");
 
 /// Where the emulator's state structure has what the guest needs, as byte offsets.
 #[derive(Clone, Copy, Debug)]

@@ -1,5 +1,6 @@
 //! Machine code from this backend against the toy guest's interpreter.
 
+#![cfg(target_arch = "x86_64")]
 #![allow(unsafe_code)]
 
 #[path = "../../dragoon-runtime/tests/jit/mod.rs"]

@@ -1,5 +1,6 @@
 //! What instruction words mean, except for those that work on vector registers: see [`simd`](crate::simd).
 
+use crate::WEAK;
 use crate::simd::{self, Simd};
 
 /// A general-purpose register: 0 to 30, [`SP`] or [`ZR`].
@@ -127,7 +128,7 @@ pub(crate) enum Insn {
     /// The emulator has to run it.
     Unknown,
     Nop,
-    /// Orders all accesses. The kinds for only some of them need nothing here, because the host keeps that order.
+    /// Orders all accesses. The kinds for only some of them need nothing if the host keeps that order, see [`WEAK`].
     Fence,
     /// Forgets the exclusive address.
     ClearExclusive,
@@ -441,7 +442,9 @@ fn control(w: Word, pc: u64) -> Option<Insn> {
     match w.0 & 0xffff_f0ff {
         0xd503_305f => return Some(Insn::ClearExclusive),
         // Data barriers for loads or for stores only.
-        0xd503_309f | 0xd503_30bf => return Some(if matches!(w.bits(8, 2), 1 | 2) { Insn::Nop } else { Insn::Fence }),
+        0xd503_309f | 0xd503_30bf => {
+            return Some(if matches!(w.bits(8, 2), 1 | 2) && !WEAK { Insn::Nop } else { Insn::Fence });
+        }
         0xd503_30df => return Some(Insn::Fence),
         _ => {}
     }

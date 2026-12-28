@@ -238,7 +238,7 @@ pub struct Setup {
 
 /// Optional fast paths for memory accesses that miss a checked space's primary fast path.
 ///
-/// Shared across native backends (`dragoon-x64`, `dragoon-interp`) so emulator configuration stays uniform.
+/// Shared across native backends (`dragoon-x64`, `dragoon-a64`, `dragoon-interp`) so emulator configuration stays uniform.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Quick {
     /// First argument of [`Self::store`].

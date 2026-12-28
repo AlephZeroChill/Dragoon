@@ -1,7 +1,7 @@
 //! Finds the instructions of a region and turns them into IR.
 
 use crate::decode::{Carry, FloatOp, Half, Insn, Operand, To, Width, decode};
-use crate::{CA, CR, CTR, FLOATS, GQR, INTERPRET, LR, MEMORY, MSR, NONE, PENDING, PS0, RESERVE, RESERVED};
+use crate::{CA, CR, CTR, FLOATS, GQR, INTERPRET, LR, MEMORY, MSR, NONE, PENDING, PS0, RESERVE, RESERVED, WEAK};
 use dragoon_ir::guest::{HelperId, Reg};
 use dragoon_ir::hash::{Map, Set};
 use dragoon_ir::ir::*;
@@ -581,6 +581,11 @@ impl Lift<'_> {
         match insn {
             Insn::Unknown | Insn::Branch { .. } => unreachable!(),
             Insn::Nop => {}
+            Insn::Order => {
+                if WEAK {
+                    self.b.fence();
+                }
+            }
             Insn::Sum { d, a, invert, y, carry, out, record } => {
                 let v = self.sum(a, invert, y, carry, out);
                 self.result(d, v, record);
@@ -1306,7 +1311,7 @@ fn effects(insn: Insn) -> (u128, u128) {
     let up = |a: Operand, update: bool| if update { get(a) } else { 0 };
     match insn {
         Insn::Unknown | Insn::Branch { .. } | Insn::ToMsr { .. } => (u128::MAX, 0),
-        Insn::Nop => (0, 0),
+        Insn::Nop | Insn::Order => (0, 0),
         Insn::Sum { d, a, y, carry, out, record, .. } => {
             let flag = if carry == Carry::Flag { one(CA) } else { 0 };
             (get(a) | get(y) | flag, r(d) | rec(record) | if out || carry == Carry::Flag { one(CA) } else { 0 })

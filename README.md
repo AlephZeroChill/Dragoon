@@ -4,9 +4,9 @@ An optimizing JIT library for emulators, written in Rust with a C/C++ API. It un
 dirty-memory tracking, and exits, while the emulator keeps full control of its own runtime.
 
 Dragoon provides a specified [IR](docs/ir.md) with a reference evaluator, guest decoders for **MIPS R4300**, **PowerPC**,
-and **AArch64**, a custom x86-64 backend, and an [engine](docs/engine.md) that handles region compilation, background precompilation, linking, hooking, and code invalidation.
+and **AArch64**, custom x86-64 and AArch64 backends, and an [engine](docs/engine.md) that handles region compilation, background precompilation, linking, hooking, and code invalidation.
 
-It runs on x86-64 [Linux and Windows](docs/platforms.md); an AArch64 host backend is planned, but not yet started.
+It runs on x86-64 and AArch64 ([see platforms](docs/platforms.md) for OS support and what has been tested on hardware vs. emulation).
 
 ## Why Dragoon?
 

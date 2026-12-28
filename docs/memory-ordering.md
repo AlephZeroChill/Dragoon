@@ -136,6 +136,12 @@ store-to-load forwarding stalls.
 - Let the emulator say how cores run. If they take turns, all of this compiles to nothing. In rounds, `sync` and atomics
   end the round for their core, and the rest compiles to nothing.
 
+**Until then,** the decoders do the simple thing. On x86-64, PowerPC's `sync`, `eieio` and `isync` and Arm's `dmb ishld` and
+`dmb ishst` are nothing, `ldar` is a load, and `stlr` a store with a full `fence` behind it. On an AArch64 host, all of those
+barriers are a full `fence`, `ldar` has one behind it, and `stlr` one on each side. If the open question
+about dependencies below turns out well, that is enough for free-running cores. It costs more than the table says, and cores
+that take turns pay for it too.
+
 Expected fences on each host for free-running cores, all still to be checked:
 
 | Guest | x86-64 | AArch64 |

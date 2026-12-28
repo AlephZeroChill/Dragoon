@@ -15,13 +15,21 @@ fn main() {
     for file in ["c/interp.c", "c/cold.c", "c/ops.h", "c/fused.h", "include/dragoon_interp.h"] {
         println!("cargo:rerun-if-changed={}", manifest_dir.join(file).display());
     }
+    let target = env::var("TARGET").ok();
+    let target_env = target.as_deref().map(|t| t.replace('-', "_"));
     println!("cargo:rerun-if-env-changed=DRAGOON_CC");
+    if let Some(ref te) = target_env {
+        println!("cargo:rerun-if-env-changed=CC_{te}");
+        println!("cargo:rerun-if-env-changed=AR_{te}");
+    }
     println!("cargo:rerun-if-env-changed=CC");
+    println!("cargo:rerun-if-env-changed=AR");
     println!("cargo:rerun-if-env-changed=DRAGOON_INTERP_PROFILE");
 
     let cc = env::var("DRAGOON_CC")
-        .or_else(|_| env::var("CC"))
         .ok()
+        .or_else(|| target_env.as_deref().and_then(|te| env::var(format!("CC_{te}")).ok()))
+        .or_else(|| env::var("CC").ok())
         .filter(|c| c.contains("clang"))
         .unwrap_or_else(|| "clang".to_owned());
 
@@ -47,7 +55,7 @@ fn main() {
         flags.push("-fPIC".into());
     }
 
-    if let Ok(target) = env::var("TARGET") {
+    if let Some(ref target) = target {
         // Only pass --target when cross-compiling (host != target).
         if env::var("HOST").ok().as_deref() != Some(target.as_str()) {
             flags.push(format!("--target={target}"));
@@ -66,7 +74,11 @@ fn main() {
     compile(&cc, &flags, &c_dir.join("cold.c"), &obj_cold);
 
     let lib = out_dir.join("libdragoon_interp_c.a");
-    let ar = env::var("AR").unwrap_or_else(|_| "ar".to_owned());
+    let ar = target_env
+        .as_deref()
+        .and_then(|te| env::var(format!("AR_{te}")).ok())
+        .or_else(|| env::var("AR").ok())
+        .unwrap_or_else(|| "ar".to_owned());
     let status = Command::new(&ar)
         .args(["crs"])
         .arg(&lib)
