@@ -467,6 +467,10 @@ pub(crate) struct MBlock {
     pub edge: bool,
     /// What to set when it runs, unless it has before: see [`Function::note`].
     pub note: Option<Note>,
+    /// Optional profiled execution weight (`0` = unprofiled): see [`Function::weight`].
+    pub weight: u32,
+    /// Optional 32-bit profiling counter address: see [`Function::count`].
+    pub count: Option<usize>,
 }
 
 /// Machine code before register allocation.
@@ -993,7 +997,9 @@ impl Lower<'_> {
             }
             let first = self.c.lists.len() as u32;
             let note = |b: usize| f.notes.get(b).copied().flatten();
-            let mut block = MBlock { params, note: note(b), ..MBlock::default() };
+            let weight = |b: usize| f.weights.get(b).copied().unwrap_or(0);
+            let count = |b: usize| f.counts.get(b).copied().flatten();
+            let mut block = MBlock { params, note: note(b), weight: weight(b), count: count(b), ..MBlock::default() };
             match &data.term {
                 Term::Leave(how, s) => {
                     let mut ops = vec![];
@@ -1051,7 +1057,12 @@ impl Lower<'_> {
                 let (insts, succs) = ((from, self.c.insts.len() as u32), (first, first + 1));
                 // An edge has run at most as often as what is at its ends.
                 let note = note(b).or(note(e.to.0 as usize));
-                self.c.blocks.push(MBlock { insts, succs, args, edge: true, note, ..MBlock::default() });
+                let w = match (weight(b), weight(e.to.0 as usize)) {
+                    (0, y) => y,
+                    (x, 0) => x,
+                    (x, y) => x.min(y),
+                };
+                self.c.blocks.push(MBlock { insts, succs, args, edge: true, note, weight: w, ..MBlock::default() });
             }
         }
         // Predecessors, now that every edge is known.

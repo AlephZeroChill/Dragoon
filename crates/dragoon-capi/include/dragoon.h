@@ -325,6 +325,13 @@ uint64_t *dragoon_table(const dragoon_engine *engine);
  * Only the first call for an engine counts, and it has to come before anything is compiled. Bytes from a file have to come
  * before the code there is compiled. */
 uint8_t *dragoon_seen(const dragoon_engine *engine, uint64_t start, uint64_t count);
+/* Optional per-instruction profile weights (1 byte per instruction from `start`) for profile-guided intra-region block
+ * layout: low 4 bits = log-scale hotness (0 = unprofiled, 1..15), high 4 bits = taken-side fraction in sixteenths (1..15).
+ * Only the first call counts, and bytes must be populated before code is compiled. Never changes guest semantics. */
+uint8_t *dragoon_weights(const dragoon_engine *engine, uint64_t start, uint64_t count);
+/* Optional per-spot 32-bit execution counters (`3 * count` uint32_t entries: side 0, 1, 2 per instruction from `start`)
+ * for offline dynamic profile recording. Only the first call counts. Never changes guest semantics. */
+uint32_t *dragoon_profile_counts(const dragoon_engine *engine, uint64_t start, uint64_t count);
 
 /* Runs the guest until something happens that the emulator has to see to. Nothing of the engine is on the stack after that,
  * so the emulator may do anything before it calls this again, or never call it again for this state. */

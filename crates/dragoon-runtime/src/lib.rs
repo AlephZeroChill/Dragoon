@@ -8,6 +8,7 @@
 
 pub mod exits;
 pub mod faults;
+pub mod layout;
 mod linker;
 mod memory;
 pub mod os;

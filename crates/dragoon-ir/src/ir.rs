@@ -605,6 +605,12 @@ pub struct Function {
     pub begins: Vec<Option<Spot>>,
     /// Those of which nobody knows whether they ever run: see [`Self::note`]. Empty if nobody wants to know.
     pub notes: Vec<Option<Note>>,
+    /// Optional per-block execution weights for profile-guided intra-region block layout: see [`Self::weight`].
+    /// Empty when no profile weights were supplied. Never changes guest semantics.
+    pub weights: Vec<u32>,
+    /// Optional per-block 32-bit counter addresses incremented when recording a dynamic profile: see [`Self::count`].
+    /// Empty outside profiling runs. Never changes guest semantics.
+    pub counts: Vec<Option<usize>>,
     /// True if the decoder used [`crate::Builder::live`] to omit dead registers from snapshots and `sync`s.
     pub partial_exits: bool,
 }
@@ -634,6 +640,34 @@ impl Function {
             }
         }
         self.notes = notes.into_iter().map(Option::flatten).collect();
+    }
+
+    /// Assigns optional per-block execution weights (`0` = unprofiled, positive = relative frequency)
+    /// for profile-guided intra-region block layout.
+    ///
+    /// Backends may ignore weights. The guest does the same regardless of block order.
+    pub fn weight(&mut self, find: impl Fn(Spot) -> u32) {
+        let mut weights: Vec<u32> = self.begins.iter().map(|spot| spot.map_or(0, &find)).collect();
+        for b in 0..weights.len() {
+            let own = weights[b];
+            if own == 0 {
+                continue;
+            }
+            for to in self.blocks[b].term.edges().map(|e| e.to.0 as usize) {
+                if to > b && self.begins[to].is_none() {
+                    weights[to] = weights[to].max(own);
+                }
+            }
+        }
+        self.weights = if weights.iter().any(|&w| w != 0) { weights } else { vec![] };
+    }
+
+    /// Assigns optional per-block 32-bit counter addresses for dynamic profile recording.
+    ///
+    /// Backends may ignore counts. Incrementing counters never changes what the guest does.
+    pub fn count(&mut self, find: impl Fn(Spot) -> Option<usize>) {
+        let counts: Vec<Option<usize>> = self.begins.iter().map(|spot| spot.and_then(&find)).collect();
+        self.counts = if counts.iter().any(Option::is_some) { counts } else { vec![] };
     }
 
     /// The instruction defining `v`.

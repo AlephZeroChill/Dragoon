@@ -1250,3 +1250,42 @@ fn a_hook_that_stops_after_a_jump() {
         assert_eq!((s.pc, s.gpr[3], s.cycles), (u64::from(START) + 16, n, 2));
     }
 }
+
+/// Profile weights and dynamic profile counters never alter guest results, and counters record branch sides.
+#[test]
+fn profile_counts_and_weights_preserve_results() {
+    let mut w = Window::new(PLAN);
+    let mut s = w.core();
+    // cmpwi cr0, r3, 0; beq +8 (to START+12); addi r4, r4, 1; b +8 (to START+16); addi r4, r4, 10; blr
+    let insns: [u32; 5] = [
+        (11u32 << 26) | (3 << 16),                   // cmpwi cr0, r3, 0
+        (16u32 << 26) | (12 << 21) | (2 << 16) | 12, // beq +12 (START+16)
+        (14u32 << 26) | (4 << 21) | (4 << 16) | 1,   // addi r4, r4, 1
+        (18u32 << 26) | 8,                           // b +8 (START+20)
+        (14u32 << 26) | (4 << 21) | (4 << 16) | 10,  // addi r4, r4, 10
+    ];
+    for (i, &word) in insns.iter().enumerate() {
+        s.store(START + i as u32 * 4, 4, word.into());
+    }
+    s.store(START + 20, 4, 0x4e80_0020); // blr
+    let code = Code { core: &raw const *s, range: START..START + 24 };
+    let engine = engine_with(Box::new(Decode), &code, Shape::BEST, None, 8 << 20, 0, layout(false));
+    s.use_links(engine.table());
+    let counts = engine.profile_counts(START.into(), 64);
+    let weights = engine.weights(START.into(), 64);
+    // Run 3 times taken (r3 == 0) and 1 time not taken (r3 == 1).
+    for (r3, want_r4) in [(0, 10), (0, 20), (1, 21), (0, 31)] {
+        (s.pc, s.lr, s.gpr[3], s.cycles, s.deadline) = (START.into(), HALT as u32, r3, 0, 10_000);
+        assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Interpret);
+        assert_eq!((s.pc, s.gpr[4]), (HALT, want_r4));
+    }
+    // Branch is at instruction index 1 (START+4): side 1 (taken) ran 3x, side 2 (fallthrough) ran 1x.
+    let (c1, c2) = unsafe { (*counts.add(3 + 1), *counts.add(3 + 2)) };
+    assert_eq!((c1, c2), (3, 1));
+    // Feed strong weights for the branch, flush, and verify execution still produces exact results.
+    unsafe { *weights.add(1) = (12 << 4) | 3 };
+    engine.flush();
+    (s.pc, s.lr, s.gpr[3], s.cycles, s.deadline) = (START.into(), HALT as u32, 0, 0, 10_000);
+    assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Interpret);
+    assert_eq!((s.pc, s.gpr[4]), (HALT, 41));
+}

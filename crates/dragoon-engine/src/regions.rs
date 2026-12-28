@@ -406,6 +406,12 @@ impl Inner {
         if let Some(seen) = self.seen.get() {
             function.note(|spot| seen.missing(spot));
         }
+        if let Some(weights) = self.weights.get() {
+            function.weight(|spot| weights.weight(spot));
+        }
+        if let Some(counts) = self.profile_counts.get() {
+            function.count(|spot| counts.counter(spot));
+        }
         let region = compiler.backend.compile(&function, &mut compiler.memory);
         assert!(region.cost.bytes < ROOM, "a region with {} bytes of code", region.cost.bytes);
         let took = start.elapsed();

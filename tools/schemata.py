@@ -152,7 +152,7 @@ def test_plan(name, file_spec):
     if rel == "seen":
         crates.append("engine")
         want_lib = True
-    if rel in ("os", "faults", "exits"):
+    if rel in ("os", "faults", "exits", "layout"):
         crates.append("runtime")
         want_lib = True
     if "others can" in name:
