@@ -172,7 +172,7 @@ impl Backend for Compiler {
 
         let code = memory.next();
         let (calls, sites) = out.calls.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
-        let tables = Box::new(Tables { setup: self.setup.clone(), cold, map, constants, code, extra, calls });
+        let tables = Box::new(Tables::pack(self.setup.clone(), cold, map, constants, code, extra, calls));
         asm.patch(stub, self.stubs.leave.wrapping_sub(code));
         out.shared.into_iter().for_each(|(at, stub)| asm.patch(at, stub(&self.stubs).wrapping_sub(code)));
         let mut point = |at: usize, to: u64| asm.code[at..at + 8].copy_from_slice(&to.to_le_bytes());

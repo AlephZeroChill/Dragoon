@@ -115,10 +115,10 @@ BUGS = [
     ("flag remembered past a write of the control register", "mips/lift", "self.flag = Some(c);", "self.flag = Some(c); if f & 1 != 0 { self.flag = main; }"),
     ("mov.s copies one half", "mips/lift", "return self.b.write(Reg(FPR + fd + 1), high);", "let _ = high; return;"),
 
-    ("x64: exit forgets a register", "x64/exits", "in &t.map[c.map as usize..][..c.n as usize] {", "in t.map[c.map as usize..][..c.n as usize].iter().skip(1) {"),
+    ("x64: exit forgets a register", "x64/exits", "let (d, part) = (&guest.regs[r as usize % EXTENDED[0] as usize], r / EXTENDED[0]);", "if (r & 1) == 0 { return; } let (d, part) = (&guest.regs[r as usize % EXTENDED[0] as usize], r / EXTENDED[0]);"),
     ("x64: exit writes all 64 bits", "x64/exits", "Type::I32 => unsafe { *to.cast() = x as u32 }", "Type::I32 => unsafe { *to.cast() = x }"),
     ("x64: exit reads the wrong spill slot", "x64/exits", ".add(p as usize - 32)", ".add(p as usize - 31)"),
-    ("x64: exit loses the next pc", "x64/exits", "if c.next == Place::NONE", "if true"),
+    ("x64: exit loses the next pc", "x64/exits", "let next = match c.next {\n        None => NO_NEXT,\n        Some(p) => get(p),\n    };", "let next = NO_NEXT;"),
     ("x64: counter not read again after a handler", "x64/exits", "f.int[COUNT as usize] = unsafe { (*cycles).wrapping_sub(*deadline) };", ""),
     ("x64: counter not written for a handler", "x64/exits", "unsafe { *cycles = f.int[COUNT as usize].wrapping_add(*deadline) };", ""),
     ("x64: slow load not sign-extended", "x64/exits", "if acc.signed {", "if false {"),
@@ -611,7 +611,7 @@ BUGS = [
     ("x64: exit takes the rest of a register for zero", "x64/emit", "Some(_) if whole || zero => reg", "Some(_) if whole || zero || wide => reg"),
     ("x64: exit writes a condition as 32 bits", "x64/emit", "                Type::I1 => 1,", "                Type::I1 => 4,"),
     ("x64: condition read as 32 bits", "x64/emit", "Type::I1 => a.load_extend(1, false, false, r(0), Rm::M(from))", "Type::I1 => a.load(false, r(0), from)"),
-    ("x64: exit of a call loses upper halves", "x64/exits", "unsafe { f.get_wide(t, p) }", "get(p).into()"),
+    ("x64: exit of a call loses upper halves", "x64/exits", "unsafe { f.get_wide(p) }", "get(p).into()"),
     ("x64: vectors selected the wrong way", "x64/emit", "let over = a.skip(Some(c.cc));", "let over = a.skip(Some(c.cc.not()));"),
     ("x64: vectors selected in spite of NaN", "x64/emit", "let nan = c.ordered.then(|| a.skip(Some(Cc::P)));", "let nan = false.then(|| a.skip(Some(Cc::P)));"),
     ("x64: constants beside each other", "x64/emit", "a.patch_pool(end, after, start + 16 * i as usize);", "a.patch_pool(end, after, start + 8 * i as usize);"),
@@ -785,6 +785,12 @@ BUGS = [
     ("x64: guarded faulting cold store skips faults mark", "x64/emit", "self.out.cold[i].faults = true;", "let _ = i;"),
     ("x64: guarded cold pipe skips non-faulting store", "x64/emit", "if self.out.cold[i].faults || acc.bytes > 8 {", "if self.out.cold[i].faults || space.guarded || acc.bytes > 8 {"),
     ("x64: leave_on_fault ignored in cold fault stub", "x64/exits", "if c.faults && t.setup.quick.leave_on_fault {", "if false && c.faults && t.setup.quick.leave_on_fault {"),
+    ("runtime: packed exit skips wrong base register", "runtime/exits", "if skip_mask == 0 || idx >= 64 || (skip_mask >> idx) & 1 == 0 {", "if skip_mask == 0 || idx >= 64 || (skip_mask >> idx) & 1 != 0 {"),
+    ("runtime: packed exit drops register extension part", "runtime/exits", "visit(reg | (part << PART_SHIFT), loc);", "visit(reg, loc);"),
+    ("runtime: packed exit omits base delta skip mask", "runtime/exits", "let skip_mask = if has_skip { get_uleb(&mut cur) } else { 0 };", "let skip_mask = if has_skip { let _ = get_uleb(&mut cur); 0 } else { 0 };"),
+    ("runtime: packed exit uses wrong pc delta reference", "runtime/exits", "Loc::Const64(ref_pc.wrapping_add(unzigzag_i64(val) as u64))", "Loc::Const64(ref_pc.wrapping_sub(unzigzag_i64(val) as u64))"),
+    ("runtime: packed exit truncates u32 offsets to u16", "runtime/exits", "if offsets.last().copied().unwrap_or(0) <= u32::from(u16::MAX) {", "if true {"),
+    ("runtime: packed exit forgets exact base reuse offset", "runtime/exits", "1 => put_uleb(&mut data, exact_back as u64),", "1 => put_uleb(&mut data, 0),"),
     ("engine: Why::Fault not unmerged on first fault", "engine/lib", "self.faulted(at(layout.pc));", ""),
     ("capi: ppc ignores guarded option", "capi/ppc", "guarded: self.guarded,", "guarded: false,"),
     ("capi: ppc ignores low option", "capi/ppc", "let low = (m.low != 0).then(|| i32::try_from(m.low).expect(\"low address must fit below 2 GiB\"));", "let low = None;"),
@@ -887,7 +893,7 @@ def attempt(copy, bug):
         cargo += ["-pdragoon-capi", "--test", "header"]
     if file == "seen":
         cargo += ["-pdragoon-engine", "--lib"]
-    if file == "os":
+    if file in ("os", "exits"):
         cargo += ["-pdragoon-runtime", "--lib"]
     if "others can" in name:
         cargo += ["--test", "cores"]
