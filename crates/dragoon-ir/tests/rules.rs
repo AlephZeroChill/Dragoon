@@ -437,6 +437,31 @@ fn partial_exits_and_live_masks() {
     let broken = b.finish();
     let err = verify(&g, &broken).expect_err("omitted dirty register read via Get must fail verify");
     assert!(err.contains("reads a dirty register"), "got {err}");
+
+    // 4. Omitting a dirty register from `sync` must clear its cached SSA value so that a later write of the
+    //    exact same SSA value (e.g. `mr r4, r3; sync(r3 dead); mr r3, r4`) still marks `r3` dirty again.
+    let mut b = Builder::new(&g, 0x1000);
+    let v = b.read(Reg(3));
+    let v = b.bin_imm(Bin::Add, v, 1);
+    b.write(Reg(3), v);
+    b.write(Reg(4), v);
+    b.live(1 << 4); // r3 is dead at sync and omitted from Op::Sync.
+    b.sync();
+    let b1 = b.block();
+    b.pass(&[b1]);
+    b.jump(b1);
+    b.switch(b1);
+    let v4 = b.read(Reg(4));
+    b.write(Reg(3), v4); // Same SSA value `v`, but State[r3] was NOT written at sync!
+    b.live(u128::MAX);
+    b.leave(Leave::Call(0x2000));
+    let f = b.finish();
+    verify(&g, &f).unwrap();
+    let Term::Leave(_, s_call) = f.blocks[1].term else { unreachable!() };
+    assert!(
+        f.snap(s_call).1.iter().any(|&(r, val)| r == Reg(3) && val == v),
+        "r3 must be written back after being omitted from an earlier sync and re-written with the same SSA value"
+    );
 }
 
 /// Which blocks ever run: parts of an instruction go with what comes before them.

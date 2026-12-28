@@ -362,8 +362,10 @@ void dragoon_precompile(const dragoon_engine *engine, const uint64_t *pcs, size_
 /* Waits until all of that is done. */
 void dragoon_wait(const dragoon_engine *engine);
 /* Writes the pcs that the guest or dragoon_precompile wanted regions for, of those that there are now: at most `room` of them
- * and in no order. Gives their number. An emulator can keep them in a file and give them to dragoon_precompile the next
- * time. */
+ * and in no order. Gives their number. An emulator may optionally save them and pass them back to dragoon_precompile on the
+ * next start instead of precompiling the whole game: that uses far less memory, at the cost of compiling on demand (and
+ * possibly hitching) when the guest first reaches code not in the list. Because pcs passed to dragoon_precompile are included
+ * here, an emulator that wants only what ran has to record the list in a run without full precompiling. */
 size_t dragoon_regions(const dragoon_engine *engine, uint64_t *pcs, size_t room);
 
 /* Drops all regions. Waits until no thread is in compiled code. */

@@ -185,6 +185,15 @@ impl<'g> Builder<'g> {
         let exit = self.exit();
         self.push(Op::Sync { exit }, None);
         self.clean();
+        let live = self.live;
+        if live != u128::MAX {
+            let now = &mut self.blocks[self.cur].now;
+            for (r, slot) in now.iter_mut().enumerate().take(128) {
+                if live >> r & 1 == 0 {
+                    *slot = None;
+                }
+            }
+        }
     }
 
     fn clean(&mut self) {

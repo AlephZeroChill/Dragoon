@@ -583,6 +583,258 @@ fn liveness_contracts_and_edge_cases() {
         "r0 must stay live at Leave::Call when return site is taken by another region"
     );
 
+    // 7c. Proved dead/live registers by scanning direct call targets (up to 16 insns) and outside return sites:
+    //     - Callee writing r5 before reading it proves r5 dead even under Liveness::Region and even if `after` reads r5.
+    //     - Callee reading r0 (a DEAD_AT_CALL reg) before writing it proves r0 LIVE even under Liveness::Calling.
+    //     - Branch inside callee stops the scan (so r6 written after `beq` is NOT proved dead, while cr0 read by `beq` IS live).
+    //     - Outside return site overwriting r0 before reading it allows undecided DEAD_AT_CALL r0 to be omitted,
+    //       whereas an outside return site leaving r0 undecided (`blr`) keeps r0 live.
+    let provable_caller = [
+        addi(0, 0, 1),  // 0x1000: r0 (DEAD_AT_CALL)
+        addi(5, 0, 5),  // 0x1004: r5 (arg)
+        addi(6, 0, 6),  // 0x1008: r6 (arg)
+        cmpwi(0, 3, 0), // 0x100c: cr0 (DEAD_AT_CALL)
+        bl(0x100),      // 0x1010 -> 0x1110
+        or_r(3, 5, 5),  // 0x1014: reads r5 (but callee overwrote r5 first!)
+        blr,            // 0x1018
+    ];
+    let provable_callee = [
+        or_r(4, 0, 0),  // 0x1110: reads r0 before writing -> proves r0 LIVE even under Calling!
+        addi(5, 0, 99), // 0x1114: writes r5 before reading -> proves r5 DEAD even under Region!
+        beq(8),         // 0x1118: branch reads cr0 (proves cr0 LIVE!) and stops scan
+        addi(6, 0, 77), // 0x111c: behind branch -> must NOT prove r6 dead
+        blr,
+    ];
+    let fetch_provable = |pc: u32| {
+        if let Some(d) = pc.checked_sub(0x1000).filter(|d| d % 4 == 0 && (*d / 4) < provable_caller.len() as u32) {
+            return Some(provable_caller[(d / 4) as usize]);
+        }
+        pc.checked_sub(0x1110).filter(|d| d % 4 == 0).and_then(|d| provable_callee.get((d / 4) as usize).copied())
+    };
+    let f_prov_region = lift_with(
+        &g,
+        &fetch_provable,
+        &dragoon_ir::Around::NONE,
+        None,
+        0x1000,
+        Shape { entries: true, ..shape },
+        Liveness::Region,
+    );
+    verify(&g, &f_prov_region).unwrap();
+    let live_prov_reg = regs_in_leave(&f_prov_region, |h| matches!(h, Leave::Call(_)));
+    assert_eq!(live_prov_reg & (1u128 << 5), 0, "r5 written before read at callee must be omitted under Region");
+    assert_ne!(live_prov_reg & (1u128 << 6), 0, "r6 written only after a branch in callee must stay live");
+    assert_ne!(live_prov_reg & (1u128 << 0), 0, "r0 read before written at callee must stay live under Region");
+
+    let f_prov_calling = lift_with(
+        &g,
+        &fetch_provable,
+        &dragoon_ir::Around::NONE,
+        None,
+        0x1000,
+        Shape { entries: true, ..shape },
+        Liveness::Calling,
+    );
+    verify(&g, &f_prov_calling).unwrap();
+    let live_prov_call = regs_in_leave(&f_prov_calling, |h| matches!(h, Leave::Call(_)));
+    assert_eq!(live_prov_call & (1u128 << 5), 0, "r5 written before read at callee must be omitted under Calling");
+    assert_ne!(live_prov_call & (1u128 << 0), 0, "r0 read before written at callee must stay live under Calling");
+    assert_ne!(live_prov_call & (1u128 << CR), 0, "cr0 read by branch stopping callee scan must stay live");
+    assert_ne!(live_prov_call & (1u128 << 6), 0, "r6 written after callee branch must stay live");
+
+    // Outside return site scanned: `after` at 0x100c writes r0 before reading -> r0 omitted; `after` at 0x100c is `blr` -> r0 kept.
+    let outside_after_caller = [addi(0, 0, 7), bl(0x100), addi(0, 0, 9), blr];
+    let fetch_after_writes = |pc: u32| {
+        if pc == 0x1104 {
+            return Some(addi(3, 3, 1));
+        }
+        pc.checked_sub(0x1000).filter(|d| d % 4 == 0).and_then(|d| outside_after_caller.get((d / 4) as usize).copied())
+    };
+    let f_after_writes = lift_with(
+        &g,
+        &fetch_after_writes,
+        &dragoon_ir::Around { taken: &|pc| pc == 0x1008, wanted: &[] },
+        None,
+        0x1000,
+        Shape { entries: true, ..shape },
+        Liveness::Calling,
+    );
+    verify(&g, &f_after_writes).unwrap();
+    let live_after_writes = regs_in_leave(&f_after_writes, |h| matches!(h, Leave::Call(_)));
+    assert_eq!(live_after_writes & (1u128 << 0), 0, "outside return site writing r0 first must allow r0 omission");
+
+    let outside_after_undecided = [addi(0, 0, 7), bl(0x100), blr];
+    let fetch_after_undecided = |pc: u32| {
+        if pc == 0x1104 {
+            return Some(addi(3, 3, 1));
+        }
+        pc.checked_sub(0x1000)
+            .filter(|d| d % 4 == 0)
+            .and_then(|d| outside_after_undecided.get((d / 4) as usize).copied())
+    };
+    let f_after_undecided = lift_with(
+        &g,
+        &fetch_after_undecided,
+        &dragoon_ir::Around { taken: &|pc| pc == 0x1008, wanted: &[] },
+        None,
+        0x1000,
+        Shape { entries: true, ..shape },
+        Liveness::Calling,
+    );
+    verify(&g, &f_after_undecided).unwrap();
+    let live_after_undecided = regs_in_leave(&f_after_undecided, |h| matches!(h, Leave::Call(_)));
+    assert_ne!(live_after_undecided & (1u128 << 0), 0, "undecided outside return site must keep r0 live");
+
+    // 7d. Plain leaving jump (`Leave::Jump`) omits registers proven written-before-read at the jump target
+    //     under Region/Calling, keeps read-before-written registers, and keeps everything under Exact.
+    let jump_src = [addi(5, 0, 5), addi(6, 0, 6), b(0x100)];
+    let jump_dst = [addi(5, 0, 99), addi(6, 6, 1), blr];
+    let fetch_jump = |pc: u32| {
+        if let Some(d) = pc.checked_sub(0x1000).filter(|d| d % 4 == 0 && (*d / 4) < jump_src.len() as u32) {
+            return Some(jump_src[(d / 4) as usize]);
+        }
+        pc.checked_sub(0x1108).filter(|d| d % 4 == 0).and_then(|d| jump_dst.get((d / 4) as usize).copied())
+    };
+    let around_jump = dragoon_ir::Around { taken: &|pc| pc == 0x1108, wanted: &[] };
+    let f_jump_exact = lift_with(&g, &fetch_jump, &around_jump, None, 0x1000, shape, Liveness::Exact);
+    let live_jump_exact = regs_in_leave(&f_jump_exact, |h| h == Leave::Jump);
+    assert_ne!(live_jump_exact & (1u128 << 5), 0, "Exact must keep r5 at leaving jump");
+    let f_jump_region = lift_with(&g, &fetch_jump, &around_jump, None, 0x1000, shape, Liveness::Region);
+    verify(&g, &f_jump_region).unwrap();
+    let live_jump_region = regs_in_leave(&f_jump_region, |h| h == Leave::Jump);
+    assert_eq!(live_jump_region & (1u128 << 5), 0, "r5 written before read at jump target must be omitted");
+    assert_ne!(live_jump_region & (1u128 << 6), 0, "r6 read before written at jump target must stay live");
+
+    // 7e. Inlined callee (`at.copy != 0`) returning out of the region (`out.back(at)` is None because the caller's
+    //     return site is taken) must NOT apply DEAD_AT_RETURN — doing so would drop the caller's own dirty registers
+    //     (such as r12) that the inlined callee never touched!
+    let inline_ret_outer = [
+        addi(12, 0, 7),  // 0x1000: caller sets r12 (in DEAD_AT_RETURN!)
+        bl(0x100),       // 0x1004: calls small inlined leaf at 0x1104
+        or_r(3, 12, 12), // 0x1008: caller reads r12 after return (taken by another region!)
+        blr,
+    ];
+    let inline_ret_leaf = [
+        lwz(6, 1, 0), // 0x1104: earlier exit inside inlined copy — caller's r12 must stay live here too
+        blr,          // 0x1108: returns to 0x1008 (outside region)
+    ];
+    let fetch_inline_ret = |pc: u32| {
+        if let Some(d) = pc.checked_sub(0x1000).filter(|d| d % 4 == 0 && (*d / 4) < inline_ret_outer.len() as u32) {
+            return Some(inline_ret_outer[(d / 4) as usize]);
+        }
+        pc.checked_sub(0x1104).filter(|d| d % 4 == 0).and_then(|d| inline_ret_leaf.get((d / 4) as usize).copied())
+    };
+    let f_inline_ret = lift_with(
+        &g,
+        &fetch_inline_ret,
+        &dragoon_ir::Around { taken: &|pc| pc == 0x1008, wanted: &[] },
+        None,
+        0x1000,
+        Shape { inline: 8, entries: true, ..shape },
+        Liveness::Calling,
+    );
+    verify(&g, &f_inline_ret).unwrap();
+    let inlined_load_snap = f_inline_ret
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find_map(|&v| {
+            matches!(f_inline_ret.inst(v).op, dragoon_ir::ir::Op::Load { .. })
+                .then(|| f_inline_ret.inst(v).op.exit())
+                .flatten()
+        })
+        .expect("inlined leaf load has exit");
+    assert!(
+        f_inline_ret.snap(inlined_load_snap).1.iter().any(|&(r, _)| r == Reg(12)),
+        "caller r12 must stay live at earlier exit inside inlined leaf whose return leaves the region"
+    );
+    let live_inline_ret = regs_in_leave(&f_inline_ret, |h| h == Leave::Return);
+    assert_ne!(
+        live_inline_ret & (1u128 << 12),
+        0,
+        "caller r12 must stay live at Leave::Return of inlined leaf (copy != 0)"
+    );
+    // Also when `out.back(at)` is unsure (`mtlr` in inlined callee) and `0x1008` is in the region (`blr`):
+    let mtlr = |s: u32| (31 << 26) | (s << 21) | (8 << 16) | (467 << 1);
+    let inline_unsure_outer = [addi(12, 0, 7), bl(0x100), blr];
+    let inline_unsure_leaf = [lwz(6, 1, 0), mtlr(3), blr];
+    let fetch_inline_unsure = |pc: u32| {
+        if let Some(d) = pc.checked_sub(0x1000).filter(|d| d % 4 == 0 && (*d / 4) < inline_unsure_outer.len() as u32) {
+            return Some(inline_unsure_outer[(d / 4) as usize]);
+        }
+        pc.checked_sub(0x1104).filter(|d| d % 4 == 0).and_then(|d| inline_unsure_leaf.get((d / 4) as usize).copied())
+    };
+    let f_inline_unsure = lift_with(
+        &g,
+        &fetch_inline_unsure,
+        &dragoon_ir::Around::NONE,
+        None,
+        0x1000,
+        Shape { inline: 8, entries: true, ..shape },
+        Liveness::Calling,
+    );
+    verify(&g, &f_inline_unsure).unwrap();
+    let unsure_load_snap = f_inline_unsure
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find_map(|&v| {
+            matches!(f_inline_unsure.inst(v).op, dragoon_ir::ir::Op::Load { .. })
+                .then(|| f_inline_unsure.inst(v).op.exit())
+                .flatten()
+        })
+        .expect("inlined unsure leaf load has exit");
+    assert!(
+        f_inline_unsure.snap(unsure_load_snap).1.iter().any(|&(r, _)| r == Reg(12)),
+        "caller r12 must stay live at earlier exit inside inlined callee with unsure return"
+    );
+
+    // 7f. Non-inlined call into the same multi-entry region (`to.copy == at.copy`, e.g. callee in `wanted`
+    //     and larger than `shape.inline`): `blr` in callee has no `out.back` edge to the caller's return site,
+    //     so liveness and `sync` before the call must still keep registers live at `after`.
+    //     Caller at 0x1000: addi r6, 0, 7; lwz r5, 0(r1); bl 0x1100; addi r3, r6, 1; blr.
+    //     Callee at 0x1100: 10 nops + blr (> inline = 4, never touches r6).
+    let nop = 0x6000_0000u32;
+    let same_reg_caller = [addi(6, 0, 7), lwz(5, 1, 0), bl(0x100 - 8), addi(3, 6, 1), blr];
+    let same_reg_callee = [nop, nop, nop, nop, nop, nop, nop, nop, nop, nop, blr];
+    let fetch_same_reg = |pc: u32| {
+        if let Some(d) = pc.checked_sub(0x1000).filter(|d| d % 4 == 0 && (*d / 4) < same_reg_caller.len() as u32) {
+            return Some(same_reg_caller[(d / 4) as usize]);
+        }
+        pc.checked_sub(0x1100).filter(|d| d % 4 == 0).and_then(|d| same_reg_callee.get((d / 4) as usize).copied())
+    };
+    let f_same_reg = lift_with(
+        &g,
+        &fetch_same_reg,
+        &dragoon_ir::Around { taken: &|_| false, wanted: &[0x1100] },
+        None,
+        0x1000,
+        Shape { inline: 4, entries: true, ..shape },
+        Liveness::Calling,
+    );
+    verify(&g, &f_same_reg).unwrap();
+    let same_reg_load_snap = f_same_reg
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find_map(|&v| {
+            matches!(f_same_reg.inst(v).op, dragoon_ir::ir::Op::Load { .. })
+                .then(|| f_same_reg.inst(v).op.exit())
+                .flatten()
+        })
+        .expect("caller load before intra-region call has exit");
+    assert!(
+        f_same_reg.snap(same_reg_load_snap).1.iter().any(|&(r, _)| r == Reg(6)),
+        "caller r6 must stay live at earlier exit before non-inlined intra-region call"
+    );
+    let has_sync_r6 = f_same_reg.blocks.iter().flat_map(|b| &b.insts).any(|&v| {
+        matches!(
+            f_same_reg.inst(v).op,
+            dragoon_ir::ir::Op::Sync { exit } if f_same_reg.snap(exit).1.iter().any(|&(r, _)| r == Reg(6))
+        )
+    });
+    assert!(has_sync_r6, "caller r6 must be synced before non-inlined intra-region call");
+
     // 8. Single-precision FP loop under Shape::BEST (`join_entries: true`) preserves single_flow into the loop
     //    (avoiding double-rounding `Fma { i64 -> i32 }` slow paths when operands were loaded by `lfs`).
     let fmadds = |d: u32, a: u32, b: u32, c: u32| (59 << 26) | (d << 21) | (a << 16) | (b << 11) | (c << 6) | (29 << 1);

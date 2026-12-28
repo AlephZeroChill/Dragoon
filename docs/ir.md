@@ -214,7 +214,8 @@ the pc.
 After an exit the guest state is exact, unless the emulator opts into dead-register omission (`Builder::live`,
 `Function::partial_exits`). When opted in, a decoder may tell the builder which registers later code may still read;
 registers outside that set need not be written back at exits or `sync`s (helper calls still write back every dirty
-register). The emulator promises that nothing observes the omitted dead registers — neither slow paths, nor hooks, nor
+register), and any register omitted from a `sync` is forgotten as clean so a later write of the same value marks it
+dirty again. The emulator promises that nothing observes the omitted dead registers — neither slow paths, nor hooks, nor
 code after the region, nor a self-modifying store that rewrites upcoming instructions of the same region.
 Calling-convention rules that treat scratch registers as dead at calls or returns belong outside `dragoon-ir` in the
 guest decoder and are off by default: enabling them is an explicit exception to "every way of running a guest gives the
