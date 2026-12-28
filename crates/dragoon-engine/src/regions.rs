@@ -295,30 +295,20 @@ impl Inner {
             let alone = self.alone.read().unwrap();
             let hook = alone.hooks.get(&pc).filter(|_| kind != Kind::Original).cloned();
             if let Some(hook) = hook {
-                let try_fast = if self.seen.get().is_none() {
-                    match &hook {
-                        Hook::Call(function, user) => compiler.backend.compile_hook(
-                            pc,
-                            pc + OWN,
-                            *function,
-                            *user,
-                            None,
-                            None,
-                            &mut compiler.memory,
-                        ),
-                        Hook::CallRanges { function, user, reads, writes } => compiler.backend.compile_hook(
-                            pc,
-                            pc + OWN,
-                            *function,
-                            *user,
-                            reads.as_deref(),
-                            writes.as_deref(),
-                            &mut compiler.memory,
-                        ),
-                        Hook::Stop(_) => None,
+                let try_fast = match &hook {
+                    Hook::Call(function, user) => {
+                        compiler.backend.compile_hook(pc, pc + OWN, *function, *user, None, None, &mut compiler.memory)
                     }
-                } else {
-                    None
+                    Hook::CallRanges { function, user, reads, writes } => compiler.backend.compile_hook(
+                        pc,
+                        pc + OWN,
+                        *function,
+                        *user,
+                        reads.as_deref(),
+                        writes.as_deref(),
+                        &mut compiler.memory,
+                    ),
+                    Hook::Stop(_) => None,
                 };
                 if let Some(region) = try_fast {
                     fast_hook = Some((region, alone.version));
