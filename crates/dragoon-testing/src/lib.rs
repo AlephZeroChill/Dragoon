@@ -40,18 +40,42 @@ impl Rng {
 pub enum How {
     /// Cranelift.
     Cranelift(dragoon_cranelift::Tuning),
-    /// Our own.
+    /// Our own x86-64 backend.
+    #[cfg(target_arch = "x86_64")]
     X64(dragoon_x64::Tuning),
+    /// Our own AArch64 backend.
+    #[cfg(target_arch = "aarch64")]
+    A64(dragoon_a64::Tuning),
     /// Fast threaded C interpreter.
     Interp(dragoon_interp::Tuning),
 }
 
 impl How {
+    /// The native Dragoon backend for the current host architecture.
+    pub const fn native(thorough_registers: bool) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            How::X64(dragoon_x64::Tuning { thorough_registers })
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            How::A64(dragoon_a64::Tuning { thorough_registers })
+        }
+    }
+
+    /// Whether this is the native Dragoon backend (x86-64 or AArch64).
+    pub const fn is_native(self) -> bool {
+        !matches!(self, How::Cranelift(_) | How::Interp(_))
+    }
+
     /// The compiler.
     pub fn compiler(self, setup: Setup) -> Box<dyn Backend> {
         match self {
             How::Cranelift(t) => Box::new(dragoon_cranelift::Compiler::new(setup, t)),
+            #[cfg(target_arch = "x86_64")]
             How::X64(t) => Box::new(dragoon_x64::Compiler::new(setup, t)),
+            #[cfg(target_arch = "aarch64")]
+            How::A64(t) => Box::new(dragoon_a64::Compiler::new(setup, t)),
             How::Interp(t) => Box::new(dragoon_interp::Compiler::new(setup, t)),
         }
     }
@@ -90,7 +114,7 @@ pub struct Mode {
 impl Mode {
     /// The same without what the backend cannot do.
     pub fn possible(mut self) -> Self {
-        self.shape.entries &= matches!(self.how, How::X64(_) | How::Interp(_));
+        self.shape.entries &= self.how.is_native() || matches!(self.how, How::Interp(_));
         self
     }
 }

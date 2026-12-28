@@ -5,9 +5,8 @@
 - **How to run several guest cores.** Running them in rounds would allow parallel cores and rollback together. Three
   measurements in Cemu-Poyo decide whether it is worth building. See
   [memory-ordering.md](memory-ordering.md#rounds-parallel-cores-with-rollback).
-- **How to keep guest memory order on AArch64** if cores run freely instead.
-- **Whether an AArch64 host can keep x86-64's rule for NaN cheaply.** The other way round costs a comparison for every
-  result, see the [IR](ir.md#floating-point).
+- **How to keep guest memory order on AArch64** if cores run freely instead without more barriers than they need. For now, the decoders ask for [a full one each time](memory-ordering.md#plan).
+- **Whether an AArch64 host can keep x86-64's rule for NaN cheaply.** [`dragoon-a64`](a64.md) handles `NanRule::Signaling` natively (checking only `Fma` with `sub`/`less`) and routes `NanRule::First` NaN results to a shared cold stub; the cost has not yet been measured on real AArch64 hardware.
 
 ## Made
 

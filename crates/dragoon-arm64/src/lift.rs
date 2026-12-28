@@ -3,7 +3,7 @@
 
 use crate::decode::*;
 use crate::simd::Simd;
-use crate::{CRC, EXCLUSIVE, FLAGS, INTERPRET, MEMORY, NOTHING, STATUS, THREAD, THREAD_READ_ONLY, V0, VALUE};
+use crate::{CRC, EXCLUSIVE, FLAGS, INTERPRET, MEMORY, NOTHING, STATUS, THREAD, THREAD_READ_ONLY, V0, VALUE, WEAK};
 use dragoon_ir::guest::Reg;
 use dragoon_ir::hash::Map;
 use dragoon_ir::ir::*;
@@ -793,22 +793,28 @@ impl Lift<'_> {
                 let at = self.get(n, true);
                 if load {
                     let v = self.b.load(access(bytes), ty(bytes == 8), at, 0);
+                    // Nothing after it may come before it.
+                    self.order(WEAK);
                     self.set(t, v);
                 } else {
                     let v = self.get(t, bytes == 8);
+                    // Nor may it come before anything that is before it.
+                    self.order(WEAK);
                     self.b.store(access(bytes), at, 0, v);
                     // Nothing after it may come before it, as if it were an exchange.
                     self.b.fence();
                 }
             }
-            Insn::Exclusive { load: true, bytes, t, n, .. } => {
+            Insn::Exclusive { load: true, ordered, bytes, t, n, .. } => {
                 let at = self.get(n, true);
                 let v = self.b.load(access(bytes), ty(bytes == 8), at, 0);
+                self.order(ordered && WEAK);
                 let v = self.long(v);
                 self.set(t, v);
                 self.b.write(Reg(EXCLUSIVE), at);
                 self.b.write(Reg(VALUE), v);
             }
+            // The exchange has the order that both kinds of store need.
             Insn::Exclusive { bytes, t, n, s, .. } => {
                 let at = self.get(n, true);
                 let expected = self.b.read(Reg(EXCLUSIVE));
@@ -836,6 +842,13 @@ impl Lift<'_> {
                 self.set(s, failed);
             }
             Insn::Simd(simd) => self.simd(simd),
+        }
+    }
+
+    /// A barrier, if there has to be one.
+    fn order(&mut self, needed: bool) {
+        if needed {
+            self.b.fence();
         }
     }
 

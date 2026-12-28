@@ -8,7 +8,7 @@ mod words;
 use dragoon_arm64::{FlagsAt, HELPERS, Host, INTERPRET, Memory, NOTHING, Step};
 use dragoon_ir::Shape;
 use dragoon_ir::hash::Map;
-use dragoon_ir::ir::{Leave, Term};
+use dragoon_ir::ir::{Leave, Op, Term};
 use dragoon_testing::Rng;
 use machine::*;
 use words::*;
@@ -46,6 +46,52 @@ fn half_precision() {
     let halfway = (0..=u32::MAX >> 12).flat_map(|x| [0, 1, 0xfff].map(|low| x << 12 | low));
     for x in halfway.chain((0..200_000).map(|_| single(&mut rng))) {
         assert_eq!(HELPERS[2](to_half, x.into(), 0), unsafe { narrow(x) }.into(), "{x:#x}");
+    }
+}
+
+/// Half precision against AArch64's `fcvt` instructions (NaN handling matches ARMv8 directly).
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn half_precision() {
+    use std::arch::asm;
+    let widen = |x: u16| -> u32 {
+        let out: u32;
+        unsafe {
+            asm!(
+                "fmov s0, {x:w}",
+                "fcvt s0, h0",
+                "fmov {out:w}, s0",
+                x = in(reg) u32::from(x),
+                out = out(reg) out,
+                out("v0") _,
+                options(pure, nomem, nostack),
+            );
+        }
+        out
+    };
+    let narrow = |x: u32| -> u16 {
+        let out: u32;
+        unsafe {
+            asm!(
+                "fmov s0, {x:w}",
+                "fcvt h0, s0",
+                "fmov {out:w}, s0",
+                x = in(reg) x,
+                out = out(reg) out,
+                out("v0") _,
+                options(pure, nomem, nostack),
+            );
+        }
+        out as u16
+    };
+    let [to_half, to_single] = [1 << 2, 1];
+    for x in 0..=u16::MAX {
+        assert_eq!(HELPERS[2](to_single, x.into(), 0), widen(x).into(), "{x:#x}");
+    }
+    let mut rng = Rng(1);
+    let halfway = (0..=u32::MAX >> 12).flat_map(|x| [0, 1, 0xfff].map(|low| x << 12 | low));
+    for x in halfway.chain((0..200_000).map(|_| single(&mut rng))) {
+        assert_eq!(HELPERS[2](to_half, x.into(), 0), narrow(x).into(), "{x:#x}");
     }
 }
 
@@ -271,6 +317,35 @@ fn unknown_instructions() {
     assert!(known > 100_000 && unknown > 20_000, "{known} and {unknown}");
 }
 
+/// Barriers and ordered accesses. Neither the interpreter nor a processor in QEMU shows if one is missing.
+#[test]
+fn barriers() {
+    let runner = Runner::new(20_004, false);
+    // Loads, stores and barriers, on an AArch64 host and on x86-64, which only lets a load pass an earlier store.
+    for (w, weak, strong) in [
+        (0xf940_0022, "L", "L"),    // ldr x2,[x1]
+        (0xf900_0022, "S", "S"),    // str x2,[x1]
+        (0xc8df_fc22, "LF", "L"),   // ldar x2,[x1]
+        (0xc89f_fc22, "FSF", "SF"), // stlr x2,[x1]
+        (0xc85f_7c22, "L", "L"),    // ldxr x2,[x1]
+        (0xc85f_fc22, "LF", "L"),   // ldaxr x2,[x1]
+        (0xd503_3bbf, "F", "F"),    // dmb ish
+        (0xd503_39bf, "F", ""),     // dmb ishld
+        (0xd503_3abf, "F", ""),     // dmb ishst
+        (0xd503_3fdf, "F", "F"),    // isb
+    ] {
+        let f = runner.lift(&Map::from_iter([(0x1000, w)]), 0x1000, Shape::BEST, FlagsAt::Ends);
+        let kind = |&v| match f.inst(v).op {
+            Op::Load { .. } => Some('L'),
+            Op::Store { .. } => Some('S'),
+            Op::Fence => Some('F'),
+            _ => None,
+        };
+        let got: String = f.blocks[0].insts.iter().filter_map(kind).collect();
+        assert_eq!(got, if cfg!(target_arch = "aarch64") { weak } else { strong }, "{w:08x}");
+    }
+}
+
 /// The interpreter in the process's own memory: accesses of all sizes anywhere, and several threads that count in the same
 /// place with exclusive pairs and single registers.
 #[test]
@@ -297,6 +372,17 @@ fn memory_of_the_process() {
             host.store(start + at, bytes, old);
         }
     }
+
+    // 16-byte exchange must compare both 64-bit halves, not only the low one.
+    let init = 0x1111_2222_3333_4444_5555_6666_7777_8888u128;
+    let next = 0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_1234u128;
+    host.store(start, 16, init);
+    assert_eq!(host.exchange(start, 16, init ^ (1u128 << 64), next), init);
+    assert_eq!(host.load(start, 16), init);
+    assert_eq!(host.exchange(start, 16, init ^ 1, next), init);
+    assert_eq!(host.load(start, 16), init);
+    assert_eq!(host.exchange(start, 16, init, next), init);
+    assert_eq!(host.load(start, 16), next);
 
     const EACH: u64 = 100_000;
     for (load, store, sizes) in

@@ -15,7 +15,12 @@ dragoon-engine = { path = "../dragoon-engine" }
 dragoon-interp = { path = "../dragoon-interp" }
 dragoon-runtime = { path = "../dragoon-runtime" }
 dragoon-testing = { path = "../dragoon-testing" }
+
+[target.'cfg(target_arch = "x86_64")'.dev-dependencies]
 dragoon-x64 = { path = "../dragoon-x64" }
+
+[target.'cfg(target_arch = "aarch64")'.dev-dependencies]
+dragoon-a64 = { path = "../dragoon-a64" }
 
 [lints]
 workspace = true

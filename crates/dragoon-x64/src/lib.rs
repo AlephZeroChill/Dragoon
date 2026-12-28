@@ -6,6 +6,7 @@
 //!
 //! It needs a processor of level x86-64-v3, which has AVX2, BMI, FMA, LZCNT and MOVBE.
 
+#![cfg(target_arch = "x86_64")]
 // Generated code is called through raw pointers.
 #![allow(unsafe_code)]
 

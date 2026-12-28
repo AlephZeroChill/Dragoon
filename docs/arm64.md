@@ -89,4 +89,5 @@ What they found, besides plain mistakes:
 ## Limits
 
 - **One real game so far,** Super Smash Bros. Ultimate, [in the fork of OpenSmash](opensmash.md#the-real-game).
-- **Memory order between threads** is only right on a host that keeps the order of stores and of loads, such as x86-64.
+- **Memory order between threads** relies on x86-64 keeping the order of stores and of loads. On an AArch64 host, barriers
+  and ordered accesses get full barriers instead, which is more than they ask for. Nobody has tested that on real hardware.

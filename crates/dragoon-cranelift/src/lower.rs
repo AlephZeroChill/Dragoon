@@ -437,12 +437,13 @@ impl Lower<'_, '_> {
             Op::Assumed(i) => self.iconst(result.unwrap(), self.f.assumptions[i as usize].value),
             Op::Bin(op @ (Bin::FAdd | Bin::FSub | Bin::FMul | Bin::FDiv), a, b) => {
                 let (a, b) = (self.f(a), self.f(b));
-                match op {
+                let r = match op {
                     Bin::FAdd => self.fb.ins().fadd(a, b),
                     Bin::FSub => self.fb.ins().fsub(a, b),
                     Bin::FMul => self.fb.ins().fmul(a, b),
                     _ => self.fb.ins().fdiv(a, b),
-                }
+                };
+                self.nan_first(result.unwrap(), r, &[b, a])
             }
             Op::Fma { sub, a, b, c } => self.fma(sub, [a, b, c], result.unwrap()),
             Op::Bin(op, a, b) => {
@@ -451,13 +452,14 @@ impl Lower<'_, '_> {
             }
             Op::Un(op @ (Un::FSqrt | Un::FNearest | Un::FTrunc | Un::FCeil | Un::FFloor), a) => {
                 let a = self.f(a);
-                match op {
+                let r = match op {
                     Un::FSqrt => self.fb.ins().sqrt(a),
                     Un::FNearest => self.fb.ins().nearest(a),
                     Un::FTrunc => self.fb.ins().trunc(a),
                     Un::FCeil => self.fb.ins().ceil(a),
                     _ => self.fb.ins().floor(a),
-                }
+                };
+                if op == Un::FSqrt { self.nan_first(result.unwrap(), r, &[a]) } else { r }
             }
             Op::Un(op, a) => {
                 let (t, a) = (ty(self.ty(a)), self.v(a));
@@ -881,6 +883,27 @@ impl Lower<'_, '_> {
         let (default, quiet) = if t == Type::I32 { (0xffc0_0000, 1 << 22) } else { (0xfff8 << 48, 1u64 << 51) };
         let mut nan = self.iconst(t, default);
         for x in [c, b, a] {
+            let is = self.fb.ins().fcmp(FloatCC::Unordered, x, x);
+            let x = bits(self, x);
+            let quiet = self.iconst(t, quiet);
+            let x = self.fb.ins().bor(x, quiet);
+            nan = self.fb.ins().select(is, x, nan);
+        }
+        let is = self.fb.ins().fcmp(FloatCC::Unordered, r, r);
+        let r = bits(self, r);
+        self.fb.ins().select(is, nan, r)
+    }
+
+    /// On AArch64, hardware FP ops follow `NanRule::Signaling` and generate `+qNaN`; match `NanRule::First` (`-qNaN`
+    /// default and first NaN operand, passed in `rev_from` from last to first).
+    fn nan_first(&mut self, t: Type, r: clif::Value, rev_from: &[clif::Value]) -> clif::Value {
+        if !cfg!(target_arch = "aarch64") || self.g.nan != dragoon_ir::guest::NanRule::First {
+            return r;
+        }
+        let bits = |l: &mut Self, x| l.fb.ins().bitcast(ty(t), MemFlagsData::new(), x);
+        let (default, quiet) = if t == Type::I32 { (0xffc0_0000, 1 << 22) } else { (0xfff8 << 48, 1u64 << 51) };
+        let mut nan = self.iconst(t, default);
+        for &x in rev_from {
             let is = self.fb.ins().fcmp(FloatCC::Unordered, x, x);
             let x = bits(self, x);
             let quiet = self.iconst(t, quiet);

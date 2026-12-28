@@ -5,10 +5,13 @@
 
 mod espresso;
 
+#[cfg(target_arch = "aarch64")]
+use dragoon_a64::{Compiler, Tuning};
 use dragoon_engine::*;
 use dragoon_ir::{Around, Function, Guest, Live, Shape};
 use dragoon_runtime::Layout;
 use dragoon_testing::Rng;
+#[cfg(target_arch = "x86_64")]
 use dragoon_x64::{Compiler, Tuning};
 use espresso::programs::*;
 use espresso::*;
@@ -1121,6 +1124,11 @@ fn memory_runs_out() {
 /// A replacement hook that sets `stop` and returns a compiled target PC must stop before executing the target.
 #[test]
 fn compile_hook_respects_stop_flag() {
+    // Regions jump to each other in another way if they may be far apart.
+    [8 << 20, 256 << 20].into_iter().for_each(compile_hook_respects_stop_flag_in);
+}
+
+fn compile_hook_respects_stop_flag_in(memory: usize) {
     unsafe extern "C" fn stop_and_jump(target: *mut c_void, state: *mut u8, _: u64) -> u64 {
         unsafe { &*state.cast::<State>() }.stop.store(1, Relaxed);
         target as usize as u64
@@ -1133,7 +1141,7 @@ fn compile_hook_respects_stop_flag() {
     s.store(target, 4, 14u64 << 26 | 3 << 21 | 3 << 16 | 1);
     s.store(target + 4, 4, BLR.into());
     let code = Code { core: &raw const *s, range: START..START + 12 };
-    let engine = engine_with(Box::new(Decode), &code, Shape::BEST, None, 8 << 20, 1, layout(false));
+    let engine = engine_with(Box::new(Decode), &code, Shape::BEST, None, memory, 1, layout(false));
     s.use_links(engine.table());
     // Precompile `target` so the direct link table has an entry for it.
     engine.precompile([target.into()].into_iter(), s.gqr);
@@ -1163,23 +1171,33 @@ fn compile_hook_respects_stop_flag() {
 
 #[test]
 fn direct_hook_works_with_seen_marks() {
+    // Regions jump to each other in another way if they may be far apart.
+    [8 << 20, 256 << 20].into_iter().for_each(direct_hook_works_with_seen_marks_in);
+}
+
+fn direct_hook_works_with_seen_marks_in(memory: usize) {
     let mut w = Window::new(PLAN);
     let mut s = w.core();
     // START: addi r3, r3, 10; blr
     s.store(START, 4, 14u64 << 26 | 3 << 21 | 3 << 16 | 10);
     s.store(START + 4, 4, BLR.into());
-    let code = Code { core: &raw const *s, range: START..START + 8 };
-    let engine = engine_with(Box::new(Decode), &code, Shape::BEST, None, 8 << 20, 1, layout(false));
+    // Somewhere else: addi r3, r3, 100; blr
+    s.store(START + 8, 4, 14u64 << 26 | 3 << 21 | 3 << 16 | 100);
+    s.store(START + 12, 4, BLR.into());
+    let code = Code { core: &raw const *s, range: START..START + 16 };
+    let engine = engine_with(Box::new(Decode), &code, Shape::BEST, None, memory, 1, layout(false));
     let seen_ptr = engine.seen(START.into(), 16);
     s.use_links(engine.table());
 
     unsafe extern "C" fn mode_hook(mode: *mut c_void, state: *mut u8, _: u64) -> u64 {
         let s = unsafe { &mut *state.cast::<State>() };
-        if unsafe { &*mode.cast::<AtomicU64>() }.load(Relaxed) == 0 {
-            s.gpr[3] += 1;
-            u64::from(s.lr)
-        } else {
-            ORIGINAL
+        match unsafe { &*mode.cast::<AtomicU64>() }.load(Relaxed) {
+            0 => {
+                s.gpr[3] += 1;
+                s.lr.into()
+            }
+            1 => ORIGINAL,
+            _ => (START + 8).into(),
         }
     }
     let mode = AtomicU64::new(0);
@@ -1193,10 +1211,42 @@ fn direct_hook_works_with_seen_marks() {
         "direct compile_hook (0 exit tables) must be used even with seen marks active"
     );
 
-    // Returning ORIGINAL must still run original guest code and set its seen mark.
+    // Returning ORIGINAL must still run original guest code and set its seen mark. The first time, the engine finds that code.
+    // Then the hook jumps there itself.
     mode.store(1, Relaxed);
-    (s.pc, s.lr, s.deadline) = (START.into(), HALT as u32, s.cycles + 10_000);
-    assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Interpret);
-    assert_eq!((s.pc, s.gpr[3]), (HALT, 16));
+    for n in [16, 26, 36] {
+        (s.pc, s.lr, s.deadline) = (START.into(), HALT as u32, s.cycles + 10_000);
+        assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Interpret);
+        assert_eq!((s.pc, s.gpr[3]), (HALT, n));
+    }
     assert_ne!(unsafe { *seen_ptr } & 1, 0, "ORIGINAL body must mark its seen byte");
+
+    // The first time, there is no region yet where the guest goes on.
+    mode.store(2, Relaxed);
+    for n in [136, 236] {
+        (s.pc, s.lr, s.deadline) = (START.into(), HALT as u32, s.cycles + 10_000);
+        assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Interpret);
+        assert_eq!((s.pc, s.gpr[3]), (HALT, n));
+    }
+}
+
+/// A region that jumps to a hook has cycles that are not in the state yet. Nothing else is left to save there.
+#[test]
+fn a_hook_that_stops_after_a_jump() {
+    let mut w = Window::new(PLAN);
+    let mut s = w.core();
+    // addi r3, r3, 1; b to the hook
+    s.store(START, 4, 14u64 << 26 | 3 << 21 | 3 << 16 | 1);
+    s.store(START + 4, 4, 18 << 26 | 12);
+    s.store(START + 16, 4, 0x6000_0000);
+    let code = Code { core: &raw const *s, range: START..START + 20 };
+    let engine = engine_with(Box::new(Decode), &code, Shape::BEST, None, 8 << 20, 0, layout(false));
+    engine.hook((START + 16).into(), Some(Hook::Stop(7)));
+    s.use_links(engine.table());
+    s.gpr[3] = 0;
+    for n in 1..=3 {
+        (s.pc, s.lr, s.cycles, s.deadline) = (START.into(), HALT as u32, 0, 10_000);
+        assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Hook(7));
+        assert_eq!((s.pc, s.gpr[3], s.cycles), (u64::from(START) + 16, n, 2));
+    }
 }

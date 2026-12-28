@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+#[cfg(target_arch = "aarch64")]
+use dragoon_a64::{Compiler, Tuning};
 use dragoon_arm64::*;
 use dragoon_ir::eval::{self, Host, Machine as Evaluated, Slow};
 use dragoon_ir::guest::*;
@@ -12,6 +14,7 @@ use dragoon_ir::verify::verify;
 use dragoon_ir::{Around, Function, Guest, Shape};
 use dragoon_runtime::os::{Reserved, Rights};
 use dragoon_runtime::{Backend, Entry, Exit, Handlers, Layout, Loaded, Region, Setup, Why};
+#[cfg(target_arch = "x86_64")]
 use dragoon_x64::{Compiler, Tuning};
 use std::cell::{Cell, RefCell};
 use std::mem::offset_of;

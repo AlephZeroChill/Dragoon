@@ -10,14 +10,15 @@
 //!   with it. Whether tiny numbers become zero is up to what the emulator tells the processor as well.
 //! - An exclusive store succeeds if memory still has the value that the exclusive load found, even if it has changed in
 //!   between.
-//! - Barriers and ordered accesses are right on a host that keeps the order of stores, and of loads, as x86 does.
+//! - A host that keeps the order of stores, and of loads, as x86-64 does, gets no code for barriers and ordered loads that ask
+//!   for no more than that. An AArch64 host gets a full barrier for each of them.
 
 // The helpers are called from compiled code.
 #![allow(unsafe_code)]
 
 mod decode;
 mod float;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod host;
 mod interpreter;
 mod lift;
@@ -27,7 +28,7 @@ mod vector;
 use dragoon_ir::Guest;
 use dragoon_ir::guest::*;
 use dragoon_ir::ir::Type;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use host::Host;
 pub use interpreter::{Memory, Registers, Step, step};
 pub use lift::{FlagsAt, lift};
@@ -57,6 +58,9 @@ pub const VALUE: u16 = 73;
 pub const NOTHING: u64 = !0;
 /// The memory space.
 pub const MEMORY: SpaceId = SpaceId(0);
+
+/// Whether the host may change the order of loads, or of stores, as other threads see them. x86-64 does neither.
+pub(crate) const WEAK: bool = cfg!(target_arch = "aarch64");
 
 const CRC: HelperId = HelperId(0);
 const ESTIMATE: HelperId = HelperId(1);

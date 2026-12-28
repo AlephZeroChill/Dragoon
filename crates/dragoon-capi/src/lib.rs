@@ -9,11 +9,14 @@ mod heaps;
 mod ppc;
 
 pub use arm64::*;
+#[cfg(target_arch = "aarch64")]
+use dragoon_a64::{Compiler, Tuning};
 use dragoon_engine::{Begin, Config, Decoder, Engine, Event, Fetch, Hook, Replacement};
 use dragoon_ir::{Live, Shape};
 use dragoon_runtime::faults::Guarded;
 use dragoon_runtime::os::Sparse;
 use dragoon_runtime::{Backend, Direct, Exit, FastWindow, Handlers, Layout, Links, Loaded, Pipe, Quick, Setup, Why};
+#[cfg(target_arch = "x86_64")]
 use dragoon_x64::{Compiler, Tuning};
 pub use ppc::*;
 use std::cell::Cell;

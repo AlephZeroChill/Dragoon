@@ -1,6 +1,7 @@
 //! Vectors, conditions in registers, and memory at the emulator's own addresses: machine code against the evaluator, whose
 //! arithmetic on lanes is plain Rust. Which NaN comes out has a third opinion here.
 
+#![cfg(target_arch = "x86_64")]
 #![allow(unsafe_code)]
 
 use dragoon_ir::eval::{self, Host, Machine, Slow};

@@ -183,7 +183,7 @@ const MODE: Mode = Mode {
     guard: false,
     polls: Some(1.0),
     link: Linking::Patch,
-    how: X64,
+    how: How::native(false),
 };
 
 fn cores(how: How, link: Linking) {
@@ -281,15 +281,26 @@ fn counts(how: How) {
     assert_eq!(cores[0].load(0x8000, 4), u64::from(TIMES) * 4);
 }
 
+#[cfg(target_arch = "x86_64")]
 const X64: How = How::X64(dragoon_x64::Tuning { thorough_registers: false });
+#[cfg(target_arch = "aarch64")]
+const A64: How = How::A64(dragoon_a64::Tuning { thorough_registers: false });
 const CRANELIFT: How = How::Cranelift(dragoon_cranelift::Tuning { optimize: false, thorough_registers: false });
 const INTERP: How =
     How::Interp(dragoon_interp::Tuning { pinned: [Some(dragoon_ir::guest::Reg(1)), Some(dragoon_ir::guest::Reg(3))] });
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn x64() {
     cores(X64, Linking::Patch);
     cores(X64, Linking::Calls);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn a64() {
+    cores(A64, Linking::Patch);
+    cores(A64, Linking::Calls);
 }
 
 #[test]
@@ -303,9 +314,16 @@ fn interp() {
     cores(INTERP, Linking::Calls);
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn x64_counts() {
     counts(X64);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn a64_counts() {
+    counts(A64);
 }
 
 #[test]

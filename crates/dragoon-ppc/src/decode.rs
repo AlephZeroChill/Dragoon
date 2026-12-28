@@ -74,8 +74,10 @@ pub(crate) enum To {
 pub(crate) enum Insn {
     /// Left to the emulator.
     Unknown,
-    /// Only matters to caches or other processors.
+    /// Only matters to caches.
     Nop,
+    /// Orders accesses for other processors.
+    Order,
     /// `d = a + y + carry`, with all bits of `a` inverted first if `invert`. `out`: sets the carry bit.
     Sum {
         d: u8,
@@ -361,7 +363,8 @@ fn special(w: u32, branch: impl Fn(To) -> Insn) -> Insn {
         16 => branch(To::Link),
         33 => logic(Bin::Or, false, true),
         129 => logic(Bin::And, true, false),
-        150 => Nop,
+        // isync, which keeps what follows behind a load that a branch has looked at.
+        150 => Order,
         193 => logic(Bin::Xor, false, false),
         225 => logic(Bin::And, false, true),
         257 => logic(Bin::And, false, false),
@@ -439,8 +442,10 @@ fn registers(w: u32) -> Insn {
         146 => ToMsr { s: d },
         339 => which.map_or(Unknown, |special| FromSpecial { d, special }),
         467 => which.map_or(Unknown, |special| ToSpecial { s: d, special }),
-        // dcbst, dcbf, dcbtst, dcbt, dcbi, sync, eieio. `icbi` (982) is left to the emulator so it can drop changed code.
-        54 | 86 | 246 | 278 | 470 | 598 | 854 => Nop,
+        // dcbst, dcbf, dcbtst, dcbt, dcbi. `icbi` (982) is left to the emulator so it can drop changed code.
+        54 | 86 | 246 | 278 | 470 => Nop,
+        // sync, eieio
+        598 | 854 => Order,
         1014 => Clear { a: base, y: Reg(b) },
         // The same as the instructions with an offset, in the same order.
         x @ (23 | 55 | 87 | 119 | 151 | 183 | 215 | 247 | 279 | 311 | 343 | 375 | 407 | 439) => {

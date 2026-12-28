@@ -314,7 +314,7 @@ fn programs(how: How, seeds: std::ops::Range<u64>) {
             let polls = merge.then_some(1.0);
             // Either a table right behind memory, or nothing there at all.
             let near = seed % 2 == 1;
-            let guard = merge && !near && matches!(how, How::X64(_));
+            let guard = merge && !near && how.is_native();
             got.table(near);
             let mode = Mode { shape, merge, guard, polls, link, how };
             let mut jit = Jit::new(mode, code, near);
@@ -357,7 +357,7 @@ fn edges(how: How) {
         let bytes = 1 << (i % 4);
         let modes = [(false, 0), (true, 0), (true, 8), (true, -24_i16 as u16 as u32)];
         let modes = [false, true].into_iter().flat_map(|guard| modes.map(|(merge, first)| (guard, merge, first)));
-        for (guard, merge, first) in modes.filter(|m| !m.0 || matches!(how, How::X64(_))) {
+        for (guard, merge, first) in modes.filter(|m| !m.0 || how.is_native()) {
             let at = |k: u32| op << 26 | 8 << 21 | (2 + k) << 16 | (first + 2 * k * bytes) & 0xffff;
             let code = [at(0), at(1), 2 << 26 | (CODE / 4) as u32, 0];
             let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_be_bytes()).collect();
@@ -476,9 +476,16 @@ fn edges_cranelift() {
     edges(How::Cranelift(Tuning { optimize: false, thorough_registers: false }));
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn edges_x64() {
     edges(How::X64(dragoon_x64::Tuning { thorough_registers: false }));
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn edges_a64() {
+    edges(How::A64(dragoon_a64::Tuning { thorough_registers: false }));
 }
 
 #[test]
@@ -496,14 +503,28 @@ fn cranelift_optimized() {
     programs(How::Cranelift(Tuning { optimize: true, thorough_registers: true }), 100..200);
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn x64_quick() {
     programs(How::X64(dragoon_x64::Tuning { thorough_registers: false }), 200..400);
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn x64_thorough() {
     programs(How::X64(dragoon_x64::Tuning { thorough_registers: true }), 400..600);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn a64_quick() {
+    programs(How::A64(dragoon_a64::Tuning { thorough_registers: false }), 200..400);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn a64_thorough() {
+    programs(How::A64(dragoon_a64::Tuning { thorough_registers: true }), 400..600);
 }
 
 #[test]
