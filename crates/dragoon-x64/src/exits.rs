@@ -13,6 +13,7 @@ use crate::lower::RETURN;
 use dragoon_ir::guest::NanRule;
 use dragoon_ir::ir::{Access, Lane, Leave, VBin, VUn};
 use dragoon_ir::{Type, sem};
+use dragoon_runtime::exits::{self as packed, Loc, PackedExits};
 use dragoon_runtime::{Enter, Entry, Exit, Link, Links, Memory, NO_NEXT, Setup, Why};
 use std::mem::offset_of;
 use std::sync::Arc;
@@ -142,27 +143,80 @@ pub(crate) const EXTENDED: [u16; 2] = [1 << 14, 2 << 14];
 #[derive(Debug)]
 pub(crate) struct Tables {
     pub setup: Arc<Own>,
-    pub cold: Vec<Cold>,
-    /// Guest registers and where they are. If only the lower part of a vector register is there, the rest of it is zero, and
-    /// [`EXTENDED`] says how much.
-    pub map: Vec<(u16, Place)>,
-    pub constants: Vec<u64>,
+    pub exits: PackedExits,
     /// Where the region starts.
     pub code: usize,
     /// Stack space beyond [`FRAME`].
     pub extra: i32,
     /// What helpers get to see. Compiled code points to these.
-    pub calls: Vec<Exit>,
+    pub calls: Box<[Exit]>,
 }
 
 impl Tables {
+    /// Packs the emitted cold exits, register maps and constants into a compact table.
+    pub fn pack(
+        setup: Arc<Own>,
+        cold: Vec<Cold>,
+        map: Vec<(u16, Place)>,
+        constants: Vec<u64>,
+        code: usize,
+        extra: i32,
+        calls: Vec<Exit>,
+    ) -> Self {
+        let guest = &setup.guest;
+        let resolve = |Place(p): Place| {
+            if p >= Place::CONST { Loc::Const64(constants[(p & !Place::CONST) as usize]) } else { Loc::Slot(p) }
+        };
+        let resolved_map: Vec<(u16, Loc)> = map
+            .into_iter()
+            .map(|(r, p)| {
+                let loc = if p.0 >= Place::CONST {
+                    let idx = (p.0 & !Place::CONST) as usize;
+                    let (reg, part) = (r as usize % EXTENDED[0] as usize, r / EXTENDED[0]);
+                    if guest.regs[reg].ty == Type::V128 && part == 0 {
+                        Loc::Const128(u128::from(constants[idx]) | (u128::from(constants[idx + 1]) << 64))
+                    } else {
+                        Loc::Const64(constants[idx])
+                    }
+                } else {
+                    Loc::Slot(p.0)
+                };
+                (r, loc)
+            })
+            .collect();
+        let exits = PackedExits::pack(cold.iter().map(|c| {
+            let kind = match c.kind {
+                Kind::Jump => packed::Kind::Jump,
+                Kind::Call(p) => packed::Kind::Call(resolve(p)),
+                Kind::Return => packed::Kind::Return,
+                Kind::Stop(n) => packed::Kind::Stop(n),
+                Kind::Deadline => packed::Kind::Deadline,
+                Kind::Guard => packed::Kind::Guard,
+                Kind::Check => packed::Kind::Check,
+                Kind::Load { acc, to, base, offset, result } => {
+                    packed::Kind::Load { acc, to, base: resolve(base), offset, result: result.0 }
+                }
+                Kind::Store { acc, base, offset, value, .. } => {
+                    packed::Kind::Store { acc, base: resolve(base), offset, value: resolve(value) }
+                }
+            };
+            let entry = packed::Entry {
+                kind,
+                pc: resolve(c.pc),
+                next: (c.next != Place::NONE).then(|| resolve(c.next)),
+                cycles: c.cycles,
+                done: c.done,
+                faults: c.faults,
+                resume: c.resume,
+            };
+            (entry, &resolved_map[c.map as usize..][..c.n as usize])
+        }));
+        Self { setup, exits, code, extra, calls: calls.into_boxed_slice() }
+    }
+
     /// Memory used, in bytes.
     pub fn size(&self) -> usize {
-        size_of_val(self)
-            + size_of_val(&*self.cold)
-            + size_of_val(&*self.map)
-            + size_of_val(&*self.constants)
-            + size_of_val(&*self.calls)
+        size_of_val(self) + self.exits.heap_size() + size_of_val(&*self.calls)
     }
 }
 
@@ -179,25 +233,29 @@ struct Frame {
 
 impl Frame {
     /// # Safety
-    /// This must be the frame of an exit of the region `t` belongs to.
-    unsafe fn get(&self, t: &Tables, Place(p): Place) -> u64 {
-        match p {
-            0..16 => self.int[p as usize],
-            16..32 => self.float[p as usize - 16] as u64,
-            Place::CONST.. => t.constants[(p & !Place::CONST) as usize],
-            _ => unsafe { *(&raw const *self).add(1).cast::<u64>().add(p as usize - 32) },
+    /// This must be the frame of an exit of the region this location belongs to.
+    unsafe fn get(&self, loc: Loc) -> u64 {
+        match loc {
+            Loc::Slot(p @ 0..16) => self.int[p as usize],
+            Loc::Slot(p @ 16..32) => self.float[p as usize - 16] as u64,
+            Loc::Slot(p) => unsafe { *(&raw const *self).add(1).cast::<u64>().add(p as usize - 32) },
+            Loc::Const64(x) => x,
+            Loc::Const128(x) => x as u64,
         }
     }
 
     /// The same for a vector.
-    unsafe fn get_wide(&self, t: &Tables, place: Place) -> u128 {
-        let Place(p) = place;
-        if let 16..32 = p {
-            return self.float[p as usize - 16];
+    unsafe fn get_wide(&self, loc: Loc) -> u128 {
+        match loc {
+            Loc::Slot(p @ 16..32) => self.float[p as usize - 16],
+            Loc::Slot(p) => {
+                // The upper half is in the next slot.
+                let [low, high] = [Loc::Slot(p), Loc::Slot(p + 1)].map(|p| u128::from(unsafe { self.get(p) }));
+                high << 64 | low
+            }
+            Loc::Const128(x) => x,
+            Loc::Const64(x) => u128::from(x),
         }
-        // The upper half is in the next slot, or the next constant.
-        let [low, high] = [place, Place(p + 1)].map(|p| u128::from(unsafe { self.get(t, p) }));
-        high << 64 | low
     }
 
     fn set(&mut self, Place(p): Place, x: u64) {
@@ -210,18 +268,17 @@ unsafe extern "sysv64" fn slow(frame: *mut Frame) -> usize {
     let f = unsafe { &mut *frame };
     let t = unsafe { &*(f.int[TEMP as usize] as *const Tables) };
     let Setup { guest, layout, handlers } = &**t.setup;
-    let c = &t.cold[f.exit];
     let state = (f.int[STATE as usize] as *mut u8).wrapping_offset(-(STATE_BIAS as isize));
     let at = |offset: i32| unsafe { state.offset(offset as isize) };
-    let get = |p| unsafe { f.get(t, p) };
+    let get = |p| unsafe { f.get(p) };
 
-    for &(r, p) in &t.map[c.map as usize..][..c.n as usize] {
+    let c = t.exits.decode(f.exit, |r, p| {
         let (d, part) = (&guest.regs[r as usize % EXTENDED[0] as usize], r / EXTENDED[0]);
         let (to, x) = (at(d.offset as i32), get(p));
         match d.ty {
             Type::V128 => {
                 let x = match part {
-                    0 => unsafe { f.get_wide(t, p) },
+                    0 => unsafe { f.get_wide(p) },
                     1 => (x as u32).into(),
                     _ => x.into(),
                 };
@@ -238,22 +295,25 @@ unsafe extern "sysv64" fn slow(frame: *mut Frame) -> usize {
             Type::I32 => unsafe { *to.cast() = x as u32 },
             Type::I1 => unsafe { *to = x as u8 },
         }
-    }
+    });
     let (cycles, deadline) = (at(layout.cycles).cast::<u64>(), at(layout.deadline).cast::<u64>());
     if layout.counts {
         unsafe { *cycles = f.int[COUNT as usize].wrapping_add(*deadline) };
     }
     let why = match c.kind {
-        Kind::Jump => Why::Left(Leave::Jump),
-        Kind::Call(p) => Why::Left(Leave::Call(get(p))),
-        Kind::Return => Why::Left(Leave::Return),
-        Kind::Stop(n) => Why::Left(Leave::Stop(n)),
-        Kind::Deadline => Why::Deadline,
-        Kind::Guard => Why::Guard,
-        Kind::Check => Why::Check,
-        Kind::Load { acc, .. } | Kind::Store { acc, .. } => Why::Slow(acc),
+        packed::Kind::Jump => Why::Left(Leave::Jump),
+        packed::Kind::Call(p) => Why::Left(Leave::Call(get(p))),
+        packed::Kind::Return => Why::Left(Leave::Return),
+        packed::Kind::Stop(n) => Why::Left(Leave::Stop(n)),
+        packed::Kind::Deadline => Why::Deadline,
+        packed::Kind::Guard => Why::Guard,
+        packed::Kind::Check => Why::Check,
+        packed::Kind::Load { acc, .. } | packed::Kind::Store { acc, .. } => Why::Slow(acc),
     };
-    let next = if c.next == Place::NONE { NO_NEXT } else { get(c.next) };
+    let next = match c.next {
+        None => NO_NEXT,
+        Some(p) => get(p),
+    };
     // The stack as `entry` left it, where the pointer to the caller's exit is. Writing that one directly matters: a copy
     // would read several fields at once right after they were written one by one, which stalls.
     let (stack, exit) = match calls(&t.setup) {
@@ -283,14 +343,14 @@ unsafe extern "sysv64" fn slow(frame: *mut Frame) -> usize {
     };
     // The result, if the region goes on.
     let result = match c.kind {
-        Kind::Load { acc, to, base, offset, result } => {
+        packed::Kind::Load { acc, to, base, offset, result } => {
             let r = unsafe { (handlers.load)(state, exit, address(acc, base, offset)) };
             let shift = 64 - u32::from(acc.bytes) * 8;
             let x = r.value << shift;
             let x = if acc.signed { ((x as i64) >> shift) as u64 } else { x >> shift };
-            (r.leave == 0).then_some(Some((result, to.cut(x))))
+            (r.leave == 0).then_some(Some((Place(result), to.cut(x))))
         }
-        Kind::Store { acc, base, offset, value, .. } => {
+        packed::Kind::Store { acc, base, offset, value } => {
             if t.setup.quick.store.is_some() && !c.faults {
                 // The region has called the quick store, which asked to leave.
                 unsafe { exit.apply(state, layout) };
