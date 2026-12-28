@@ -368,3 +368,91 @@ fn unwidened_and_float_bit_ops() {
         }
     }
 }
+
+/// A computed jump through a `whole()` direct table (`start = 0, shift = 2, count = 1 << 30`) must still check alignment
+/// when the pc value is not known to be aligned; otherwise an unaligned pc reads a misaligned straddling pointer.
+#[test]
+fn whole_table_unaligned_computed_pc() {
+    use dragoon_ir::guest::*;
+    use dragoon_ir::ir::*;
+    use dragoon_ir::{Builder, Guest};
+    use dragoon_runtime::{Backend, Direct, Handlers, Layout, Links, Memory, Setup, Why};
+    use std::mem::offset_of;
+
+    #[repr(C)]
+    struct S {
+        pc: u64,
+        next: u64,
+        cycles: u64,
+        deadline: u64,
+        table: *mut u64,
+        target: u32,
+        out: u32,
+    }
+    let guest = Guest {
+        regs: vec![
+            RegDesc { name: "target".into(), ty: Type::I32, offset: offset_of!(S, target) as u32 },
+            RegDesc { name: "out".into(), ty: Type::I32, offset: offset_of!(S, out) as u32 },
+        ],
+        ..Default::default()
+    };
+    let layout = Layout {
+        pc: offset_of!(S, pc) as i32,
+        next: offset_of!(S, next) as i32,
+        cycles: offset_of!(S, cycles) as i32,
+        deadline: offset_of!(S, deadline) as i32,
+        counts: true,
+        stop: None,
+        calls: None,
+        bases: vec![],
+        links: Some(Links::Direct(Direct {
+            start: 0,
+            count: 1 << 30,
+            shift: 2,
+            table: offset_of!(S, table) as i32,
+            twice: false,
+        })),
+        patch: false,
+    };
+    unsafe extern "C" fn load(_: *mut u8, _: *const dragoon_runtime::Exit, _: u64) -> dragoon_runtime::Loaded {
+        unreachable!()
+    }
+    unsafe extern "C" fn store(_: *mut u8, _: *const dragoon_runtime::Exit, _: u64, _: u64) -> u64 {
+        unreachable!()
+    }
+    let setup =
+        Setup { guest: guest.clone(), layout: layout.clone(), handlers: Handlers { load, store, helpers: vec![] } };
+    let mut memory = Memory::new(2 << 20);
+    let mut compiler = Compiler::new(setup, Tuning { thorough_registers: false });
+    let entry = compiler.entry(&mut memory);
+
+    // Trap region: sets `out = 0xbad` and returns. If an unaligned lookup jumps here, the test fails.
+    let mut tb = Builder::new(&guest, 0x2000);
+    tb.at(0x2000);
+    let bad_val = tb.iconst(Type::I32, 0xbad);
+    tb.write(Reg(1), bad_val);
+    tb.leave(Leave::Return);
+    let trap = compiler.compile(&tb.finish(), &mut memory);
+    let trap_addr = trap.entries[0].1 as u64;
+
+    // Main region: reads `target` (unmasked, not proven aligned) and jumps to it.
+    let mut b = Builder::new(&guest, 0x1000);
+    b.at(0x1000);
+    let pc = b.read(Reg(0));
+    b.leave_to(Leave::Jump, pc);
+    let main = compiler.compile(&b.finish(), &mut memory);
+
+    // Table covering pc 0..0x8000 (entries 0..0x2000). Place `trap_addr` straddling byte offset 0x2004
+    // (which `table[0x1002 * 2]` reads if the alignment check is omitted!):
+    //   table[0x400] at +0x2000 has low 32 bits of `trap_addr` in its upper half;
+    //   table[0x401] at +0x2008 has high 32 bits of `trap_addr` in its lower half.
+    let mut table = vec![0u64; 0x2000];
+    table[0x1000 / 4] = trap_addr << 32;
+    table[0x1004 / 4] = trap_addr >> 32;
+
+    let mut s = S { pc: 0x1000, next: 0, cycles: 0, deadline: 1000, table: table.as_mut_ptr(), target: 0x1002, out: 0 };
+    let why = unsafe { entry.run(&main, (&raw mut s).cast(), &layout) };
+    assert_eq!(why, Why::Left(Leave::Jump));
+    assert_eq!(s.pc, 0x1002);
+    assert_eq!(s.out, 0, "unaligned computed pc must not read a straddling table entry");
+}
