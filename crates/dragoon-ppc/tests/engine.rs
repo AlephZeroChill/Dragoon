@@ -1160,3 +1160,43 @@ fn compile_hook_respects_stop_flag() {
     assert_eq!(ev, Event::Interpret);
     assert_eq!((s.pc, s.gpr[3], seen.into_inner()), (HALT, 43, 1));
 }
+
+#[test]
+fn direct_hook_works_with_seen_marks() {
+    let mut w = Window::new(PLAN);
+    let mut s = w.core();
+    // START: addi r3, r3, 10; blr
+    s.store(START, 4, 14u64 << 26 | 3 << 21 | 3 << 16 | 10);
+    s.store(START + 4, 4, BLR.into());
+    let code = Code { core: &raw const *s, range: START..START + 8 };
+    let engine = engine_with(Box::new(Decode), &code, Shape::BEST, None, 8 << 20, 1, layout(false));
+    let seen_ptr = engine.seen(START.into(), 16);
+    s.use_links(engine.table());
+
+    unsafe extern "C" fn mode_hook(mode: *mut c_void, state: *mut u8, _: u64) -> u64 {
+        let s = unsafe { &mut *state.cast::<State>() };
+        if unsafe { &*mode.cast::<AtomicU64>() }.load(Relaxed) == 0 {
+            s.gpr[3] += 1;
+            u64::from(s.lr)
+        } else {
+            ORIGINAL
+        }
+    }
+    let mode = AtomicU64::new(0);
+    engine.hook(START.into(), Some(Hook::Call(mode_hook, (&raw const mode).cast_mut().cast())));
+    (s.pc, s.lr, s.gpr[3], s.deadline) = (START.into(), HALT as u32, 5, s.cycles + 10_000);
+    assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Interpret);
+    assert_eq!((s.pc, s.gpr[3]), (HALT, 6));
+    assert_eq!(
+        engine.stats().tables,
+        0,
+        "direct compile_hook (0 exit tables) must be used even with seen marks active"
+    );
+
+    // Returning ORIGINAL must still run original guest code and set its seen mark.
+    mode.store(1, Relaxed);
+    (s.pc, s.lr, s.deadline) = (START.into(), HALT as u32, s.cycles + 10_000);
+    assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Interpret);
+    assert_eq!((s.pc, s.gpr[3]), (HALT, 16));
+    assert_ne!(unsafe { *seen_ptr } & 1, 0, "ORIGINAL body must mark its seen byte");
+}

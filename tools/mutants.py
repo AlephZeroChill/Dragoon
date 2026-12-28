@@ -765,6 +765,7 @@ BUGS = [
     ("x64: no jump is short", "x64/emit", "to - (at + 4) <= 127 - 12", "to == at"),
     ("x64: short jump one off", "x64/emit", "a.code[at - 1] = distance as u8;", "a.code[at - 1] = distance as u8 + 1;"),
     ("engine: marks of what runs are ignored", "engine/seen", ">> spot.side & 1 == 0", ">> spot.side & 1 < 2"),
+    ("engine: direct hooks disabled when seen marks active", "engine/regions", "if let Some(region) = try_fast {", "if let Some(region) = try_fast.filter(|_| self.seen.get().is_none()) {"),
     ("engine: marks of one side stand for both", "engine/seen", ">> spot.side & 1 == 0", "& 7 == 0"),
     ("engine: marks for the instruction after", "engine/seen", "let byte = self.bytes().wrapping_add(i as usize);", "let byte = self.bytes().wrapping_add(i as usize + 1);"),
     ("engine: whole table at twice the wrong address", "engine/table", "first: first as usize * 2 };", "first: first as usize };"),
