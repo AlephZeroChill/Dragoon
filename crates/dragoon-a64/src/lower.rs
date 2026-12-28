@@ -381,6 +381,7 @@ pub(crate) struct MBlock {
     args: [(u32, u32); 2],
     pub edge: bool,
     pub note: Option<Note>,
+    pub weight: u32,
 }
 
 #[derive(Default, Debug)]
@@ -872,7 +873,8 @@ impl Lower<'_> {
             }
             let first = self.c.lists.len() as u32;
             let note = |b: usize| f.notes.get(b).copied().flatten();
-            let mut block = MBlock { params, note: note(b), ..MBlock::default() };
+            let weight = |b: usize| f.weights.get(b).copied().unwrap_or(0);
+            let mut block = MBlock { params, note: note(b), weight: weight(b), ..MBlock::default() };
             match &data.term {
                 Term::Leave(how, s) => {
                     let mut ops = vec![];
@@ -927,7 +929,12 @@ impl Lower<'_> {
                 self.push(M::Jump, &[]);
                 let (insts, succs) = ((from, self.c.insts.len() as u32), (first, first + 1));
                 let note = note(b).or(note(e.to.0 as usize));
-                self.c.blocks.push(MBlock { insts, succs, args, edge: true, note, ..MBlock::default() });
+                let w = match (weight(b), weight(e.to.0 as usize)) {
+                    (0, y) => y,
+                    (x, 0) => x,
+                    (x, y) => x.min(y),
+                };
+                self.c.blocks.push(MBlock { insts, succs, args, edge: true, note, weight: w, ..MBlock::default() });
             }
         }
         let mut lists = vec![vec![]; self.c.blocks.len()];

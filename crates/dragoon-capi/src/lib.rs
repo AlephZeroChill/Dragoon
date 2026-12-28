@@ -402,6 +402,18 @@ pub extern "C" fn dragoon_seen(engine: &Engine, start: u64, count: u64) -> *mut 
     engine.seen(start, count)
 }
 
+/// Optional per-instruction profile weights for intra-region block layout.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_weights(engine: &Engine, start: u64, count: u64) -> *mut u8 {
+    engine.weights(start, count)
+}
+
+/// Optional per-spot 32-bit execution counters for recording a dynamic profile.
+#[unsafe(no_mangle)]
+pub extern "C" fn dragoon_profile_counts(engine: &Engine, start: u64, count: u64) -> *mut u32 {
+    engine.profile_counts(start, count)
+}
+
 /// Runs the guest.
 ///
 /// # Safety

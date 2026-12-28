@@ -9,7 +9,7 @@ use crate::lower::{
 };
 use dragoon_ir::guest::{Base, ByteMap, NanRule, Reg};
 use dragoon_ir::ir::{Access, Ask, Bin, Cast, Function, Leave, Op, Pc, Snap, Type, Value};
-use dragoon_runtime::{Direct, Exit, Hashed, Links, NO_NEXT, Why};
+use dragoon_runtime::{Direct, Exit, Hashed, Links, NO_NEXT, Why, layout};
 use regalloc2::{Allocation, AllocationKind, Block, Edit, Inst, InstOrEdit, Output, ProgPoint, RegClass};
 
 /// Picks one of the pieces of code that all regions share.
@@ -150,6 +150,8 @@ fn once(s: &Own, f: &Function, c: &Code, o: &Output, base: usize, near: Vec<bool
     if bare && s.layout.limit().is_some() {
         e.back = pcs.iter().zip(c.succs(0)).map(|(&pc, to)| (pc, target[to.index()])).collect();
     }
+    let straight = bare && extra == 0;
+    order_hot(&mut kept, c, &target, &e.back, straight);
     let mut block = |b: usize, entry: usize, after: Option<usize>| {
         e.blocks[b] = e.out.asm.here();
         e.ticked = false;
@@ -159,6 +161,9 @@ fn once(s: &Own, f: &Function, c: &Code, o: &Output, base: usize, near: Vec<bool
         }
         if let Some(note) = c.blocks[b].note.filter(|_| !c.blocks[b].edge) {
             e.asm().set_bits(note.byte, 1 << note.bit, TEMP);
+        }
+        if let Some(addr) = c.blocks[b].count.filter(|_| !c.blocks[b].edge) {
+            e.asm().inc_u32(addr, TEMP);
         }
         for x in o.block_insts_and_edits(c, Block::new(b)) {
             match x {
@@ -207,7 +212,6 @@ fn once(s: &Own, f: &Function, c: &Code, o: &Output, base: usize, near: Vec<bool
     };
     // The first block does the same for every entry, up to where it goes. It often does nothing but that. Then the guest can
     // go straight there.
-    let straight = bare && extra == 0;
     let mut entries = vec![];
     if !straight {
         entries.push((pcs[0], block(0, 0, kept.get(1).copied())));
@@ -228,6 +232,103 @@ fn once(s: &Own, f: &Function, c: &Code, o: &Output, base: usize, near: Vec<bool
 
 fn int(a: Allocation) -> u8 {
     a.as_reg().filter(|r| r.class() == RegClass::Int).unwrap().hw_enc() as u8
+}
+
+/// Orders the leading hot blocks in `kept` (keeping cold `note.is_some()` blocks untouched at the tail)
+/// using `dragoon_runtime::layout::order`.
+///
+/// When `straight` is false, block `0` (`kept[0]`) is emitted at the start and falls through into `kept[1]`,
+/// so it is included in the layout problem with `pin_first = true`. When `straight` is true, block `0` is a
+/// bare `M::Enter` that is not emitted, so only `kept[1..]` is ordered.
+fn order_hot(kept: &mut [usize], c: &Code, target: &[usize], back: &[(u64, usize)], straight: bool) {
+    let start = usize::from(straight);
+    let hot_rest = kept[1..].iter().take_while(|&&b| c.blocks[b].note.is_none()).count();
+    let end = 1 + hot_rest;
+    let hot = &mut kept[start..end];
+    if hot.len() <= 2 || !hot.iter().any(|&b| c.blocks[b].weight != 0) {
+        return;
+    }
+    let mut hot_idx = vec![usize::MAX; c.blocks.len()];
+    for (i, &b) in hot.iter().enumerate() {
+        hot_idx[b] = i;
+    }
+
+    let blocks: Vec<layout::Block> = hot
+        .iter()
+        .map(|&b| {
+            let insts = (c.blocks[b].insts.1 - c.blocks[b].insts.0).max(1);
+            layout::Block { size: insts * 4, weight: c.blocks[b].weight }
+        })
+        .collect();
+
+    let mut edges = Vec::with_capacity(hot.len() * 2);
+    for (u_pos, &b) in hot.iter().enumerate() {
+        let end = c.blocks[b].insts.1 as usize;
+        if end == c.blocks[b].insts.0 as usize {
+            continue;
+        }
+        let own_w = c.blocks[b].weight;
+        let base_w = own_w.max(1);
+        match c.insts[end - 1] {
+            M::Jump | M::Enter => {
+                let to = target[c.succs(b)[0].index()];
+                let v = hot_idx[to];
+                if v != usize::MAX {
+                    let w = if own_w > 0 { own_w } else { c.blocks[to].weight.max(1) };
+                    edges.push(layout::Edge { from: u_pos as u32, to: v as u32, weight: w });
+                }
+            }
+            M::Branch(_) => {
+                let [t, u] = [0, 1].map(|i| target[c.succs(b)[i].index()]);
+                let [vt, vu] = [hot_idx[t], hot_idx[u]];
+                match (vt != usize::MAX, vu != usize::MAX) {
+                    (true, false) => {
+                        edges.push(layout::Edge { from: u_pos as u32, to: vt as u32, weight: base_w });
+                    }
+                    (false, true) => {
+                        edges.push(layout::Edge { from: u_pos as u32, to: vu as u32, weight: base_w });
+                    }
+                    (true, true) => {
+                        let [wt_raw, wu_raw] = [c.blocks[t].weight, c.blocks[u].weight];
+                        let (wt, wu) = if wt_raw > 0 || wu_raw > 0 {
+                            if own_w > 0 {
+                                let sum = u64::from(wt_raw) + u64::from(wu_raw);
+                                let wt = ((u64::from(own_w) * u64::from(wt_raw) + sum / 2) / sum).max(1) as u32;
+                                let wu = ((u64::from(own_w) * u64::from(wu_raw) + sum / 2) / sum).max(1) as u32;
+                                (wt, wu)
+                            } else {
+                                (wt_raw.max(1), wu_raw.max(1))
+                            }
+                        } else if vt <= u_pos && vu > u_pos {
+                            ((base_w * 4 / 5).max(1), (base_w / 5).max(1))
+                        } else if vu <= u_pos && vt > u_pos {
+                            ((base_w / 5).max(1), (base_w * 4 / 5).max(1))
+                        } else {
+                            ((base_w * 35 / 100).max(1), (base_w * 65 / 100).max(1))
+                        };
+                        edges.push(layout::Edge { from: u_pos as u32, to: vt as u32, weight: wt });
+                        edges.push(layout::Edge { from: u_pos as u32, to: vu as u32, weight: wu });
+                    }
+                    (false, false) => {}
+                }
+            }
+            M::Leave(Leave::Call(ret_pc), _) if !back.is_empty() => {
+                if let Some(&(_, to)) = back.iter().find(|&&(pc, _)| pc == ret_pc) {
+                    let v = hot_idx[to];
+                    if v != usize::MAX {
+                        edges.push(layout::Edge { from: u_pos as u32, to: v as u32, weight: (base_w * 4 / 5).max(1) });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let perm = layout::order(&blocks, &edges, !straight);
+    let snapshot: Vec<usize> = hot.to_vec();
+    for (dst, src_idx) in hot.iter_mut().zip(perm) {
+        *dst = snapshot[src_idx];
+    }
 }
 
 fn float(a: Allocation) -> u8 {

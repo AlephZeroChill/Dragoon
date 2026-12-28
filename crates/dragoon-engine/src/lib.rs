@@ -20,7 +20,7 @@ use dragoon_ir::ir::{Leave, Type};
 use dragoon_ir::{Around, Function, Guest, Shape};
 use dragoon_runtime::*;
 use regions::{Alone, Compiler, Shared};
-use seen::Seen;
+use seen::{ProfileCounts, Seen, Weights};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::c_void;
@@ -257,6 +257,8 @@ struct Inner {
     /// Monotonically bumped whenever an existing `table` entry is cleared or replaced.
     link_epoch: Arc<AtomicU64>,
     seen: OnceLock<Seen>,
+    weights: OnceLock<Weights>,
+    profile_counts: OnceLock<ProfileCounts>,
     /// The way into compiled code.
     entry: AtomicUsize,
     /// The offset of the stop byte.
@@ -320,6 +322,8 @@ impl Engine {
             table,
             link_epoch,
             seen: OnceLock::new(),
+            weights: OnceLock::new(),
+            profile_counts: OnceLock::new(),
             entry: AtomicUsize::new(0),
             stop,
             alone: RwLock::default(),
@@ -356,6 +360,23 @@ impl Engine {
         let make =
             || Seen::new(start, count, self.inner.table.links().shift, self.inner.shared.lock().unwrap().before());
         self.inner.seen.get_or_init(make).bytes()
+    }
+
+    /// Supplies per-instruction profile weights (1 byte per instruction from `start`) for profile-guided
+    /// intra-region block layout. Low 4 bits encode log-scale hotness (`0` = unprofiled, `1..=15`); high
+    /// 4 bits encode branch taken-side fraction (`0` = unknown, `1..=15` in sixteenths).
+    ///
+    /// Only the first call counts, and bytes must be written before code in that range is compiled.
+    pub fn weights(&self, start: u64, count: u64) -> *mut u8 {
+        let make = || Weights::new(start, count, self.inner.table.links().shift);
+        self.inner.weights.get_or_init(make).bytes()
+    }
+
+    /// Enables dynamic per-spot execution counting into `3 * count` `u32` counters (`[side0, side1, side2]`
+    /// per instruction from `start`) for offline profile recording. Only the first call counts.
+    pub fn profile_counts(&self, start: u64, count: u64) -> *mut u32 {
+        let make = || ProfileCounts::new(start, count, self.inner.table.links().shift);
+        self.inner.profile_counts.get_or_init(make).ptr()
     }
 
     /// Runs the guest until something happens that the emulator has to see to.

@@ -95,6 +95,10 @@ way of the rest. For that, `Function::note` asks about every spot. A block whose
 memory that it sets when it runs. A block that only goes on for the one before it, as in an instruction with several blocks, has
 the note of that one. Notes never change what the guest does.
 
+An emulator may also supply optional per-spot execution weights via `Function::weight` (`Function::weights`) so backends can
+order hot blocks within a region along the hottest fall-through chains, and optional per-spot 32-bit counter addresses via
+`Function::count` (`Function::counts`) when recording a dynamic profile. Neither ever changes what the guest does.
+
 ### An exchange and a computing helper
 
 `r4 = half(r5)`, then `r4` goes to memory if `r5` is there. `r5` gets what was there:

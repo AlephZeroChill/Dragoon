@@ -792,6 +792,13 @@ BUGS = [
     ("runtime: packed exit uses wrong pc delta reference", "runtime/exits", "Loc::Const64(ref_pc.wrapping_add(unzigzag_i64(val) as u64))", "Loc::Const64(ref_pc.wrapping_sub(unzigzag_i64(val) as u64))"),
     ("runtime: packed exit truncates u32 offsets to u16", "runtime/exits", "if offsets.last().copied().unwrap_or(0) <= u32::from(u16::MAX) {", "if true {"),
     ("runtime: packed exit forgets exact base reuse offset", "runtime/exits", "1 => put_uleb(&mut data, exact_back as u64),", "1 => put_uleb(&mut data, 0),"),
+    ("runtime: layout sorts edges ascending instead of descending", "runtime/layout", "b.weight.cmp(&a.weight)", "a.weight.cmp(&b.weight)"),
+    ("runtime: layout ignores pin_first on merge", "runtime/layout", "if pin_first && chains[cv][0] == 0 {", "if false && pin_first && chains[cv][0] == 0 {"),
+    ("runtime: layout reverses chain density order", "runtime/layout", "let lhs = u128::from(b.1) * u128::from(a.2);\n            let rhs = u128::from(a.1) * u128::from(b.2);\n            lhs.cmp(&rhs)", "let lhs = u128::from(b.1) * u128::from(a.2);\n            let rhs = u128::from(a.1) * u128::from(b.2);\n            rhs.cmp(&lhs)"),
+    ("engine: weights swaps branch bias sides", "engine/seen", "1 if bias != 0 => unit * u32::from(bias),", "1 if bias != 0 => unit * u32::from(16 - bias),"),
+    ("engine: profile counter uses wrong side stride", "engine/seen", "let idx = (i as usize) * 3 + usize::from(spot.side);", "let idx = (i as usize) * 3 + usize::from(spot.side ^ 1);"),
+    ("x64: profile counter increment skipped", "x64/emit", "e.asm().inc_u32(addr, TEMP);", "let _ = addr;"),
+    ("x64: weighted layout swaps branch weights", "x64/emit", "let [wt_raw, wu_raw] = [c.blocks[t].weight, c.blocks[u].weight];", "let [wt_raw, wu_raw] = [c.blocks[u].weight, c.blocks[t].weight];"),
     ("engine: Why::Fault not unmerged on first fault", "engine/lib", "self.faulted(at(layout.pc));", ""),
     ("capi: ppc ignores guarded option", "capi/ppc", "guarded: self.guarded,", "guarded: false,"),
     ("capi: ppc ignores low option", "capi/ppc", "let low = (m.low != 0).then(|| i32::try_from(m.low).expect(\"low address must fit below 2 GiB\"));", "let low = None;"),
@@ -937,7 +944,7 @@ def attempt(copy, bug):
         cargo += ["-pdragoon-capi", "--test", "header"]
     if file == "seen":
         cargo += ["-pdragoon-engine", "--lib"]
-    if file in ("os", "faults", "exits"):
+    if file in ("os", "faults", "exits", "layout"):
         cargo += ["-pdragoon-runtime", "--lib"]
     if "others can" in name:
         cargo += ["--test", "cores"]

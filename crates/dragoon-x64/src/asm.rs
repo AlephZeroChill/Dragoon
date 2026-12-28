@@ -412,6 +412,12 @@ impl Asm {
         self.b(bits);
     }
 
+    /// Increments the 32-bit counter at an address. Always uses `temp`.
+    pub fn inc_u32(&mut self, at: usize, temp: u8) {
+        self.imm(temp, at as u64);
+        self.op(NONE, false, NONE, 0xff, 0, M(Mem { base: temp, index: None, disp: 0 }), false);
+    }
+
     /// Loads or stores 2, 4 or 8 bytes in the other byte order. A 2-byte load keeps the rest of the register.
     pub fn movbe(&mut self, bytes: u8, store: bool, reg: u8, mem: Mem) {
         let prefix = if bytes == 2 { 0x66 } else { NONE };

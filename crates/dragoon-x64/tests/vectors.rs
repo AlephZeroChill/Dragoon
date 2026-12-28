@@ -1212,3 +1212,62 @@ fn blocks_that_never_ran() {
         }
     }
 }
+
+/// Profile weights order hot fall-through chains, and profile counters increment on each executed block.
+#[test]
+fn profile_weights_order_hot_blocks_and_counts_increment() {
+    let numbers = [0x1234_5678u64, 0x2345_6789, 0x3456_789a];
+    let pcs = [0x100u64, 0x200, 0x300];
+    for favor in [0usize, 1] {
+        let mut r = Runner::new(true, NanRule::First, false);
+        let g = r.guest.clone();
+        let mut b = Builder::new(&g, 0);
+        let blocks = [0, 1, 2].map(|_| b.block());
+        let which = b.read(Reg(C));
+        b.branch(which, blocks[0], blocks[1]);
+        for (i, block) in blocks.into_iter().enumerate() {
+            b.switch(block);
+            b.at(pcs[i]);
+            let (old, k) = (b.read(Reg(X + 2 + i as u16)), b.iconst(Type::I64, numbers[i]));
+            let v = b.bin(Bin::Xor, old, k);
+            b.write(Reg(X + 2 + i as u16), v);
+            if i < 2 { b.jump(blocks[2]) } else { b.leave(Leave::Jump) }
+        }
+        let mut f = b.finish();
+        let mut counters = Box::new([0u32; 3]);
+        let ptr = counters.as_mut_ptr();
+        f.weight(|spot| match spot.pc {
+            0x100 => {
+                if favor == 0 {
+                    950
+                } else {
+                    50
+                }
+            }
+            0x200 => {
+                if favor == 1 {
+                    950
+                } else {
+                    50
+                }
+            }
+            0x300 => 1000,
+            _ => 1000,
+        });
+        f.count(|spot| pcs.iter().position(|&p| p == spot.pc).map(|i| ptr.wrapping_add(i) as usize));
+        r.check(&f);
+        let region = r.compile(&f);
+        let code = unsafe { std::slice::from_raw_parts(region.address as *const u8, region.cost.bytes) };
+        let place = |i: usize| code.windows(4).position(|w| w == (numbers[i] as u32).to_le_bytes()).unwrap();
+        let (hot, cold) = if favor == 0 { (0, 1) } else { (1, 0) };
+        // The favored branch arm falls through into the merge block (2), with the less-favored arm moved behind.
+        assert!(place(hot) < place(2) && place(2) < place(cold), "favor={favor}: {:?}", [place(0), place(1), place(2)]);
+
+        for &taken in &[true, true, false] {
+            let mut m = r.fresh();
+            m.set(Reg(C), taken.into());
+            r.compare(&f, &region, &m);
+        }
+        assert_eq!(*counters, [2, 1, 3]);
+    }
+}
