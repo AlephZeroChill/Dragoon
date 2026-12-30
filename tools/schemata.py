@@ -103,7 +103,7 @@ def test_plan(name, file_spec):
         crates += ["mips", "ppc"]
     test = {"engine": "engine", "capi": "header"}.get(crate, "random")
     tests = {test}
-    want_lib = rel in ("shape", "heaps", "hash", "asm")
+    want_lib = rel in ("shape", "heaps", "hash", "asm", "icp")
     if "ir" in crates:
         tests |= {"checks", "forward", "rules"}
     if "x64" in crates:

@@ -471,6 +471,8 @@ pub(crate) struct MBlock {
     pub weight: u32,
     /// Optional 32-bit profiling counter address: see [`Function::count`].
     pub count: Option<usize>,
+    /// Guest spot where this block begins (used for indirect-call profiling/promotion).
+    pub spot: Option<Spot>,
 }
 
 /// Machine code before register allocation.
@@ -999,7 +1001,15 @@ impl Lower<'_> {
             let note = |b: usize| f.notes.get(b).copied().flatten();
             let weight = |b: usize| f.weights.get(b).copied().unwrap_or(0);
             let count = |b: usize| f.counts.get(b).copied().flatten();
-            let mut block = MBlock { params, note: note(b), weight: weight(b), count: count(b), ..MBlock::default() };
+            let spot = |b: usize| f.begins.get(b).copied().flatten();
+            let mut block = MBlock {
+                params,
+                note: note(b),
+                weight: weight(b),
+                count: count(b),
+                spot: spot(b),
+                ..MBlock::default()
+            };
             match &data.term {
                 Term::Leave(how, s) => {
                     let mut ops = vec![];

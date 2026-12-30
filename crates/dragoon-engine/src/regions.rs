@@ -288,8 +288,25 @@ impl Inner {
         context: Option<Context>,
         whom: For,
     ) -> Option<Vec<(u64, Kind)>> {
+        let mut local = None;
+        let out = self.build_with(&mut local, pc, kind, wanted, context, whom);
+        if let Some(c) = local {
+            self.return_compiler(c);
+        }
+        out
+    }
+
+    pub(crate) fn build_with(
+        &self,
+        local: &mut Option<Compiler>,
+        pc: u64,
+        kind: Kind,
+        wanted: &[u64],
+        context: Option<Context>,
+        whom: For,
+    ) -> Option<Vec<(u64, Kind)>> {
         let start = Instant::now();
-        let mut compiler = self.compiler();
+        let mut compiler = self.take_compiler(local.take());
         let mut fast_hook: Option<(Region, u64)> = None;
         let built = {
             let alone = self.alone.read().unwrap();
@@ -330,7 +347,7 @@ impl Inner {
                 };
                 if self.table.get(pc).is_none() || fetch(pc).is_none() {
                     drop(alone);
-                    self.compilers.lock().unwrap().push(compiler);
+                    *local = Some(compiler);
                     return None;
                 }
                 let around = Around { taken: &|at| self.table.get(at).is_some_and(|code| code != 0), wanted };
@@ -384,7 +401,7 @@ impl Inner {
             };
             name_hook(&new.region, pc);
             let good = self.install(pc, kind, new, compiler.age, version);
-            self.compilers.lock().unwrap().push(compiler);
+            *local = Some(compiler);
 
             let mut stats = self.stats.lock().unwrap();
             stats.regions += 1;
@@ -419,7 +436,7 @@ impl Inner {
         let new = Compiled { region, source, context, asked: whom != For::Region, _called: called };
         name(&new.region, &function, &self.setup.guest);
         let good = self.install(pc, kind, new, compiler.age, version);
-        self.compilers.lock().unwrap().push(compiler);
+        *local = Some(compiler);
 
         let mut stats = self.stats.lock().unwrap();
         stats.regions += 1;
@@ -495,9 +512,13 @@ impl Inner {
         (b.finish(), Some(called))
     }
 
-    /// A compiler with enough memory.
-    fn compiler(&self) -> Compiler {
-        let mut spare = self.compilers.lock().unwrap().pop();
+    pub(crate) fn return_compiler(&self, compiler: Compiler) {
+        self.compilers.lock().unwrap().push(compiler);
+    }
+
+    /// A compiler with enough memory, reusing `prefer` when still valid so a worker's slice stays contiguous in one slab.
+    fn take_compiler(&self, prefer: Option<Compiler>) -> Compiler {
+        let mut spare = prefer.or_else(|| self.compilers.lock().unwrap().pop());
         loop {
             let mut shared = self.shared.lock().unwrap();
             if let Some(c) = spare.take_if(|c| c.age == shared.age && c.memory.left() >= ROOM) {

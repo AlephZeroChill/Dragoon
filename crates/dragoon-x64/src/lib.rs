@@ -13,6 +13,7 @@
 mod asm;
 mod emit;
 mod exits;
+mod icp;
 mod lower;
 mod shuffle;
 
@@ -55,6 +56,17 @@ pub struct Compiler {
     code: lower::Code,
     scratch: lower::Scratch,
     registers: regalloc2::Ctx,
+}
+
+/// Flushes any active offline ICP recording profile (`DRAGOON_ICP_SAVE`).
+pub fn flush_icp() {
+    icp::flush();
+}
+
+impl Drop for Compiler {
+    fn drop(&mut self) {
+        icp::flush();
+    }
 }
 
 impl Compiler {

@@ -201,6 +201,8 @@ struct Queue {
     next: Vec<Onward>,
     /// What the emulator wants.
     todo: VecDeque<(u64, Context)>,
+    /// Target contiguous slice size per worker when draining `todo`, so clustered precompile lists stay contiguous per slab.
+    todo_batch: usize,
     /// Where those go on. All functions' beginnings come first, as the guest is more likely to need them soon.
     later: VecDeque<Onward>,
     busy: usize,
@@ -415,7 +417,11 @@ impl Engine {
 
     /// Compiles regions at these pcs on other threads, unless there are some already, and those where these go on.
     pub fn precompile(&self, pcs: impl Iterator<Item = u64>, context: Context) {
-        self.inner.queue().todo.extend(pcs.map(|pc| (pc, context)));
+        let mut q = self.inner.queue();
+        q.todo.extend(pcs.map(|pc| (pc, context)));
+        let threads = self.inner.config.threads.max(1);
+        q.todo_batch = (q.todo.len() / threads).clamp(64, 4096);
+        drop(q);
         self.inner.more.notify_all();
     }
 
@@ -473,16 +479,27 @@ impl Inner {
         if let Some(begin) = self.config.begin {
             unsafe { begin(self.config.fetch.1) };
         }
+        let mut local: Option<Compiler> = None;
         let mut queue = self.queue();
         loop {
+            if queue.left() == 0
+                && !queue.end
+                && let Some(c) = local.take()
+            {
+                drop(queue);
+                self.return_compiler(c);
+                queue = self.queue();
+            }
             queue = self.more.wait_while(queue, |q| q.left() == 0 && !q.end).unwrap();
-            // Several at once. The next ones are often near this one, and threads that compile neighbors at the same time do
-            // not see where the other's region begins: both regions would have the same code in them.
+            if queue.end {
+                return;
+            }
+            // Several at once. Coarse contiguous slices keep clustered precompile lists together in one slab per thread.
             let some = |all: usize| (all / (2 * self.config.threads)).clamp(1, 64).min(all);
             let (some, whom): (Vec<Onward>, _) = if let Some(next) = queue.next.pop() {
                 (vec![next], For::Region)
             } else if !queue.todo.is_empty() {
-                let n = some(queue.todo.len());
+                let n = queue.todo_batch.max(64).min(queue.todo.len());
                 let one = |(pc, context)| (vec![(pc, Kind::Usual)], context);
                 (queue.todo.drain(..n).map(one).collect(), For::Emulator)
             } else {
@@ -495,7 +512,7 @@ impl Inner {
                     return;
                 }
                 drop(queue);
-                let left = self.cover(pcs, context, whom);
+                let left = self.cover(&mut local, pcs, context, whom);
                 queue = self.queue();
                 if !left.is_empty() {
                     queue.later.push_back((left, context));
@@ -513,7 +530,13 @@ impl Inner {
 
     /// Compiles these regions if there are none, and those where they go on. That ends, because each pc gets one at most.
     /// But after the first one for the emulator, it gives where that goes on.
-    fn cover(&self, pcs: Vec<(u64, Kind)>, context: Context, whom: For) -> Vec<(u64, Kind)> {
+    fn cover(
+        &self,
+        local: &mut Option<Compiler>,
+        pcs: Vec<(u64, Kind)>,
+        context: Context,
+        whom: For,
+    ) -> Vec<(u64, Kind)> {
         let mut rest: BTreeSet<_> = pcs.into_iter().collect();
         while let Some((pc, kind)) = rest.pop_first() {
             if !self.lacks(pc, kind) {
@@ -524,7 +547,7 @@ impl Inner {
             }
             let near = rest.range(..(pc.saturating_add(REACH), kind)).filter(|r| r.1 == Kind::Usual);
             let near: Vec<u64> = near.map(|r| r.0).filter(|&pc| self.lacks(pc, Kind::Usual)).collect();
-            let onward = self.build(pc, kind, &near, Some(context), whom).unwrap_or_default();
+            let onward = self.build_with(local, pc, kind, &near, Some(context), whom).unwrap_or_default();
             if whom == For::Emulator {
                 return onward;
             }

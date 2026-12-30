@@ -837,6 +837,8 @@ BUGS = [
     ("interp: partial-sync hook skips load_runs after call", "interp/c/interp.c", "if (h->load_run_count != 0) {\n        di_hook_load_runs(h->load_runs, h->load_run_count, state, vregs);\n    }", "if (0 && h->load_run_count != 0) {\n        di_hook_load_runs(h->load_runs, h->load_run_count, state, vregs);\n    }"),
     ("interp: tables2_v_off drops d0 offset", "interp/c/fused.h", "dirty[(rel + (uint32_t)di_b(insn)) >> shift] = 1;\n    dirty[(rel + (uint32_t)(uint16_t)(w >> 32)) >> shift] = 1;", "dirty[rel >> shift] = 1;\n    dirty[(rel + (uint32_t)(uint16_t)(w >> 32)) >> shift] = 1;"),
     ("polls: uncount drops loop polls when ends is true", "ir/polls", "if !keep[i] {\n                    b.insts.retain(|v| !matches!(f.insts[v.0 as usize].op, Op::Poll { .. }));\n                }", "if true {\n                    b.insts.retain(|v| !matches!(f.insts[v.0 as usize].op, Op::Poll { .. }));\n                }"),
+    ("x64: icp parser promotes polymorphic targets", "x64/icp", "if total >= min_total && hits * 100 >= total * min_bm_num && tpc != 0 {", "if total >= min_total && tpc != 0 {"),
+    ("x64: icp parser ignores calls_only", "x64/icp", "if calls_only && ic == 0 {\n            continue;\n        }", "let _ = calls_only;"),
 ]
 
 # The same, for code that only Windows runs.
@@ -910,7 +912,7 @@ def attempt(copy, bug):
         cargo = ["cargo", "test", "-q", "-j2", "--offline", "-pdragoon-arm64", "--test", "known"]
     else:
         cargo = ["cargo", "test", "-q", "-j2", "--offline", *(f"-pdragoon-{c}" for c in crates), "--test", test]
-        if file in ("shape", "heaps", "hash", "asm"):
+        if file in ("shape", "heaps", "hash", "asm", "icp"):
             cargo += ["--lib"]
     if "ir" in crates:
         cargo += ["--test", "checks", "--test", "forward", "--test", "rules"]

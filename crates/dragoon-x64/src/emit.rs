@@ -4,11 +4,12 @@ use crate::Own;
 use crate::asm::*;
 use crate::exits::{COUNT, Cold, DEEP, EXTENDED, FTEMP, Kind, Nan, NanOp, Place, RAM, STATE, STATE_BIAS, Stubs, TEMP};
 use crate::exits::{calls, frame, probe};
+use crate::icp;
 use crate::lower::{
     Code, Cond, M, Plan, RETURN, Range, Stored, Target, Test, bias, fails, host_order, needs, plan, range, simm,
 };
 use dragoon_ir::guest::{Base, ByteMap, NanRule, Reg};
-use dragoon_ir::ir::{Access, Ask, Bin, Cast, Function, Leave, Op, Pc, Snap, Type, Value};
+use dragoon_ir::ir::{Access, Ask, Bin, Cast, Function, Leave, Op, Pc, Snap, Spot, Type, Value};
 use dragoon_runtime::{Direct, Exit, Hashed, Links, NO_NEXT, Why, layout};
 use regalloc2::{Allocation, AllocationKind, Block, Edit, Inst, InstOrEdit, Output, ProgPoint, RegClass};
 
@@ -63,6 +64,8 @@ enum Rare {
     Trunc { wide: bool, double: bool, d: u8, x: u8 },
     /// An instruction whose result is NaN, if the guest's rule is not the processor's.
     Nan(Nan),
+    /// Out-of-line fallback when a promoted indirect call/jump misses its predicted target.
+    IcpMiss { pc_reg: u8, wide: bool, exit: u32, back: Option<u64>, quick: bool },
 }
 
 struct Emit<'a> {
@@ -93,6 +96,8 @@ struct Emit<'a> {
     falls: Option<usize>,
     /// Whether this region allocates any floating-point or vector register.
     uses_floats: bool,
+    /// Guest spot of the block currently being emitted.
+    cur_spot: Option<Spot>,
 }
 
 const UNKNOWN: usize = usize::MAX;
@@ -130,6 +135,7 @@ fn once(s: &Own, f: &Function, c: &Code, o: &Output, base: usize, near: Vec<bool
         back: vec![],
         falls: None,
         uses_floats: false,
+        cur_spot: None,
     };
     // Blocks that only connect two others, and turned out to have no moves, are left out.
     let mut target: Vec<usize> = (0..c.blocks.len()).collect();
@@ -155,6 +161,7 @@ fn once(s: &Own, f: &Function, c: &Code, o: &Output, base: usize, near: Vec<bool
     let mut block = |b: usize, entry: usize, after: Option<usize>| {
         e.blocks[b] = e.out.asm.here();
         e.ticked = false;
+        e.cur_spot = c.blocks[b].spot;
         if b == 0 && extra > 0 {
             probe(e.asm(), extra);
             e.asm().alu_imm(Alu::Sub, true, Rm::R(RSP), extra);
@@ -735,6 +742,102 @@ impl Emit<'_> {
             self.cold(None);
             return self.exit(s, kind, regs);
         };
+        if let (true, Pc::Value(v)) = (self.s.layout.patch && !matches!(how, Leave::Return), snap.pc)
+            && let Some(spot) = self.cur_spot
+        {
+            let is_call = matches!(how, Leave::Call(_));
+            let rec = icp::record_slot(spot.pc, spot.side, is_call);
+            let hot = icp::promoted_target(spot.pc, spot.side, is_call);
+            if rec.is_some() || hot.is_some() {
+                let pc_reg = int(regs[0]);
+                let wide = self.f.inst(v).ty == Some(Type::I64);
+                self.write(s, regs, TEMP, back);
+                self.tick(snap.cycles);
+                give_back(self.asm());
+                if let Some(slot_addr) = rec {
+                    self.emit_icp_record(pc_reg, wide, slot_addr);
+                }
+                if let Some(hot_pc) = hot {
+                    let scratch = if pc_reg == RAX { RCX } else { RAX };
+                    if !wide {
+                        self.asm().alu_imm(Alu::Cmp, false, Rm::R(pc_reg), hot_pc as i32);
+                    } else if let Ok(imm32) = i32::try_from(hot_pc as i64) {
+                        self.asm().alu_imm(Alu::Cmp, true, Rm::R(pc_reg), imm32);
+                    } else {
+                        self.asm().imm(scratch, hot_pc);
+                        self.asm().alu(Alu::Cmp, true, pc_reg, scratch);
+                    }
+                    let miss = self.asm().jcc(Cc::NE);
+                    let fast_at = match back {
+                        Some(back) => {
+                            self.note(TEMP);
+                            let at = self.asm().call_later();
+                            self.come_back(back);
+                            at
+                        }
+                        None => self.asm().jmp_later(),
+                    };
+                    let fast_exit = self.out.cold.len();
+                    self.exits.push((fast_at, fast_exit as u32));
+                    self.out.jumps.push((hot_pc, fast_at, fast_exit));
+                    let hot_place = self.fixed(hot_pc);
+                    self.out.cold.push(Cold {
+                        kind,
+                        map: 0,
+                        n: 0,
+                        pc: hot_place,
+                        next: Place::NONE,
+                        cycles: 0,
+                        done: true,
+                        faults: false,
+                        resume: 0,
+                    });
+                    let slow_exit = self.out.cold.len();
+                    self.out.cold.push(Cold {
+                        kind,
+                        map: 0,
+                        n: 0,
+                        pc: Place::int(pc_reg),
+                        next: Place::NONE,
+                        cycles: 0,
+                        done: true,
+                        faults: false,
+                        resume: 0,
+                    });
+                    let after = self.asm().here();
+                    self.rare.push((
+                        miss,
+                        Rare::IcpMiss { pc_reg, wide, exit: slow_exit as u32, back, quick: false },
+                        after,
+                    ));
+                    return;
+                }
+                if !wide {
+                    self.asm().mov(false, pc_reg, pc_reg);
+                }
+                let slow_exit = self.out.cold.len();
+                self.out.cold.push(Cold {
+                    kind,
+                    map: 0,
+                    n: 0,
+                    pc: Place::int(pc_reg),
+                    next: Place::NONE,
+                    cycles: 0,
+                    done: true,
+                    faults: false,
+                    resume: 0,
+                });
+                let found = self.look_up(pc_reg, slow_exit as u32);
+                if let Some(back) = back {
+                    self.note(TEMP);
+                    self.asm().call_rm(Rm::R(found));
+                    self.come_back(back);
+                } else {
+                    self.asm().jmp_rm(Rm::R(found));
+                }
+                return;
+            }
+        }
         let to = match links {
             Links::Hashed(links) => self.hashed(links, snap.pc, regs),
             Links::Direct(links) => match self.direct(links, snap.pc, regs) {
@@ -813,13 +916,55 @@ impl Emit<'_> {
                 self.out.jumps.push((to, at, exit));
             }
             Ok(to) => {
-                let found = self.look_up(to, exit as u32);
-                let a = &mut self.out.asm;
-                if back.is_some() {
-                    a.push(noted);
-                    a.call_rm(Rm::R(found));
+                let is_call = matches!(kind, Kind::Call(_));
+                let rec = self.cur_spot.and_then(|sp| icp::record_slot(sp.pc, sp.side, is_call));
+                let hot = self.cur_spot.and_then(|sp| icp::promoted_target(sp.pc, sp.side, is_call));
+                if let Some(slot_addr) = rec {
+                    self.emit_icp_record(to, true, slot_addr);
+                }
+                if let Some(hot_pc) = hot {
+                    let scratch = if to == RAX { RCX } else { RAX };
+                    if let Ok(imm32) = i32::try_from(hot_pc as i64) {
+                        self.asm().alu_imm(Alu::Cmp, true, Rm::R(to), imm32);
+                    } else {
+                        self.asm().imm(scratch, hot_pc);
+                        self.asm().alu(Alu::Cmp, true, to, scratch);
+                    }
+                    let miss = self.asm().jcc(Cc::NE);
+                    if back.is_some() {
+                        self.asm().push(noted);
+                    }
+                    let fast_at = if back.is_some() { self.asm().call_later() } else { self.asm().jmp_later() };
+                    let fast_exit = self.out.cold.len();
+                    self.exits.push((fast_at, fast_exit as u32));
+                    self.out.jumps.push((hot_pc, fast_at, fast_exit));
+                    let hot_place = self.fixed(hot_pc);
+                    self.out.cold.push(Cold {
+                        kind,
+                        map: 0,
+                        n: 0,
+                        pc: hot_place,
+                        next: Place::NONE,
+                        cycles: 0,
+                        done: true,
+                        faults: false,
+                        resume: 0,
+                    });
+                    let after = self.asm().here();
+                    self.rare.push((
+                        miss,
+                        Rare::IcpMiss { pc_reg: to, wide: true, exit: exit as u32, back, quick: true },
+                        after,
+                    ));
                 } else {
-                    a.jmp_rm(Rm::R(found));
+                    let found = self.look_up(to, exit as u32);
+                    let a = &mut self.out.asm;
+                    if back.is_some() {
+                        a.push(noted);
+                        a.call_rm(Rm::R(found));
+                    } else {
+                        a.jmp_rm(Rm::R(found));
+                    }
                 }
             }
         }
@@ -839,6 +984,34 @@ impl Emit<'_> {
                 }
             }
         }
+    }
+
+    /// Emits an inline Boyer-Moore majority-target recorder for computed leaves (only when `DRAGOON_ICP_SAVE` is set).
+    fn emit_icp_record(&mut self, pc_reg: u8, wide: bool, slot_addr: u64) {
+        let mut scratch = [RAX, RCX, RDX].into_iter().filter(|&r| r != pc_reg);
+        let r_ptr = scratch.next().unwrap();
+        let r_val = scratch.next().unwrap();
+        let m_target = Mem { base: r_ptr, index: None, disp: 0 };
+        let m_hits = Mem { base: r_ptr, index: None, disp: 8 };
+        let m_total = Mem { base: r_ptr, index: None, disp: 12 };
+        let a = self.asm();
+        a.imm(r_ptr, slot_addr);
+        a.mov(wide, r_val, pc_reg);
+        a.alu_imm(Alu::Add, false, Rm::M(m_total), 1);
+        a.alu_rm(Alu::Cmp, true, r_val, Rm::M(m_target));
+        let hit = a.skip(Some(Cc::E));
+        a.alu_imm(Alu::Cmp, false, Rm::M(m_hits), 0);
+        let dec = a.skip(Some(Cc::NE));
+        a.store(8, m_target, r_val);
+        a.store_imm(4, m_hits, 1);
+        let done1 = a.skip(None);
+        a.land(dec);
+        a.alu_imm(Alu::Sub, false, Rm::M(m_hits), 1);
+        let done2 = a.skip(None);
+        a.land(hit);
+        a.alu_imm(Alu::Add, false, Rm::M(m_hits), 1);
+        a.land(done1);
+        a.land(done2);
     }
 
     /// Finds the code for the pc in a register, which stays as it is, or goes to an exit. Changes any other register but
@@ -1891,8 +2064,8 @@ impl Emit<'_> {
 
     /// Instructions that do rare things.
     fn rare(&mut self) {
-        let a = &mut self.out.asm;
         for (at, rare, next) in std::mem::take(&mut self.rare) {
+            let a = &mut self.out.asm;
             let start = a.here();
             a.patch(at, start);
             match rare {
@@ -1949,8 +2122,32 @@ impl Emit<'_> {
                     a.alu_imm(Alu::Add, true, Rm::R(RSP), 24);
                     a.mov_to_vector(false, to, TEMP);
                 }
+                Rare::IcpMiss { pc_reg, wide, exit, back, quick } => {
+                    if !wide {
+                        a.mov(false, pc_reg, pc_reg);
+                    }
+                    let found = self.look_up(pc_reg, exit);
+                    if quick {
+                        let a = &mut self.out.asm;
+                        if back.is_some() {
+                            a.push(TEMP);
+                            a.call_rm(Rm::R(found));
+                        } else {
+                            a.jmp_rm(Rm::R(found));
+                            continue;
+                        }
+                    } else if let Some(back) = back {
+                        self.note(TEMP);
+                        self.asm().call_rm(Rm::R(found));
+                        self.come_back(back);
+                        continue;
+                    } else {
+                        self.asm().jmp_rm(Rm::R(found));
+                        continue;
+                    }
+                }
             }
-            a.back(None, next);
+            self.out.asm.back(None, next);
         }
     }
 

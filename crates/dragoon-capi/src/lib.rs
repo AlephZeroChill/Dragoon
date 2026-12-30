@@ -546,6 +546,8 @@ pub extern "C" fn dragoon_flush(engine: &Engine) {
 /// What the engine has done so far.
 #[unsafe(no_mangle)]
 pub extern "C" fn dragoon_get_stats(engine: &Engine) -> Stats {
+    #[cfg(target_arch = "x86_64")]
+    dragoon_x64::flush_icp();
     let s = engine.stats();
     Stats {
         regions: s.regions,
