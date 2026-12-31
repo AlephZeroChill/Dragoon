@@ -691,8 +691,8 @@ BUGS = [
     ("marks: only for the first byte of a store", "x64/emit", "disp: to.disp.wrapping_add(byte), ..to", "disp: to.disp.wrapping_add(byte * 0), ..to"),
     ("marks: only for the start of a group", "x64/emit", "for disp in t.points(r.lo, r.hi, r.align) {\n                self.mark", "for disp in t.points(r.lo, r.lo + 1, r.align) {\n                self.mark"),
     ("marks: one entry too far", "x64/emit", "Mem { base: TEMP, index: None, disp: t.offset }, 1", "Mem { base: TEMP, index: None, disp: t.offset + 1 }, 1"),
-    ("marks: an interpreted store has none", "capi/arm64", "self.0.store(addr, bytes, value);\n        self.mark(addr, bytes);", "self.0.store(addr, bytes, value);"),
-    ("marks: an interpreted exchange has none", "capi/arm64", "self.0.exchange(addr, bytes, old, new);\n        self.mark(addr, bytes);", "self.0.exchange(addr, bytes, old, new);"),
+    ("marks: an interpreted store has none", "capi/arm64", "self.mark(addr, bytes);\n        self.0.store(addr, bytes, value);", "self.0.store(addr, bytes, value);"),
+    ("marks: an interpreted exchange has none", "capi/arm64", "self.mark(addr, bytes);\n        self.0.exchange(addr, bytes, old, new)", "self.0.exchange(addr, bytes, old, new)"),
     ("capi: slow load skips resume", "capi/lib", "unsafe { exit.resume(state, &slow.layout) };\n    Loaded { value: r.value, leave: 0 }", "Loaded { value: r.value, leave: 0 }"),
     ("capi: slow store ignores leave", "capi/lib", "if unsafe { store(slow.user, state, address, value, u32::from(acc.bytes), acc.big) } {\n        return 1;\n    }", "let _ = unsafe { store(slow.user, state, address, value, u32::from(acc.bytes), acc.big) };"),
     ("capi: slow load flips endianness", "capi/lib", "load(slow.user, state, address, u32::from(acc.bytes), acc.big)", "load(slow.user, state, address, u32::from(acc.bytes), !acc.big)"),
@@ -800,6 +800,9 @@ BUGS = [
     ("x64: profile counter increment skipped", "x64/emit", "e.asm().inc_u32(addr, TEMP);", "let _ = addr;"),
     ("x64: weighted layout swaps branch weights", "x64/emit", "let [wt_raw, wu_raw] = [c.blocks[t].weight, c.blocks[u].weight];", "let [wt_raw, wu_raw] = [c.blocks[u].weight, c.blocks[t].weight];"),
     ("engine: Why::Fault not unmerged on first fault", "engine/lib", "self.faulted(at(layout.pc));", ""),
+    ("engine: idle compilers are never dropped", "engine/regions", "if compilers.len() < MAX_IDLE_COMPILERS {", "if true {"),
+    ("engine: idle compilers are not shrunk", "engine/regions", "if idle {", "if false {"),
+    ("engine: spare memory slabs are not reused", "engine/regions", "shared.spare.pop().or_else(|| shared.arena.take(piece))", "shared.arena.take(piece)"),
     ("capi: ppc ignores guarded option", "capi/ppc", "guarded: self.guarded,", "guarded: false,"),
     ("capi: ppc ignores low option", "capi/ppc", "let low = (m.low != 0).then(|| i32::try_from(m.low).expect(\"low address must fit below 2 GiB\"));", "let low = None;"),
     ("interp: data arena is mapped executable", "runtime/memory", "let rights = if executable { Rights::Execute } else { Rights::Write };", "let rights = Rights::Execute;"),
@@ -944,7 +947,7 @@ def attempt(copy, bug):
     ):
         crates += ["capi"]
         cargo += ["-pdragoon-capi", "--test", "header"]
-    if file == "seen":
+    if file in ("seen", "regions"):
         cargo += ["-pdragoon-engine", "--lib"]
     if file in ("os", "faults", "exits", "layout"):
         cargo += ["-pdragoon-runtime", "--lib"]

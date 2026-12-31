@@ -22,6 +22,8 @@ use std::time::Instant;
 const PAGE: u8 = 12;
 /// Bytes that must be left in a compiler's memory. No region is larger.
 const ROOM: usize = 512 << 10;
+/// Maximum idle compilers kept warm when workers finish precompiling.
+const MAX_IDLE_COMPILERS: usize = 2;
 /// How often the context may turn out to be wrong at an instruction before that is left to the emulator for good.
 const CHANGES: u32 = 4;
 /// How often a merged check at an instruction may fail before that access is left unmerged when recompiling.
@@ -130,7 +132,7 @@ pub(crate) struct Compiled {
 
 /// All regions. One thread at a time changes them.
 pub(crate) struct Shared {
-    arena: Arc<Arena>,
+    pub(crate) arena: Arc<Arena>,
     /// Whether the arena maps executable pages.
     executable: bool,
     /// How often all regions have gone. Those that belong to an earlier time must not come back.
@@ -145,6 +147,8 @@ pub(crate) struct Shared {
     code: BTreeMap<usize, (usize, u64)>,
     /// Memory without room for more.
     full: Vec<Memory>,
+    /// Partially used memory slabs returned by dropped idle compilers, still reusable for future compiles.
+    pub(crate) spare: Vec<Memory>,
     /// How often the context was wrong at an instruction.
     changes: Map<u64, u32>,
     /// How often a merged memory check failed at an instruction.
@@ -170,6 +174,7 @@ impl Shared {
             old: vec![],
             code: BTreeMap::new(),
             full: vec![],
+            spare: vec![],
             changes: Map::default(),
             check_fails: Map::default(),
         }
@@ -291,7 +296,7 @@ impl Inner {
         let mut local = None;
         let out = self.build_with(&mut local, pc, kind, wanted, context, whom);
         if let Some(c) = local {
-            self.return_compiler(c);
+            self.return_compiler(c, false);
         }
         out
     }
@@ -512,8 +517,24 @@ impl Inner {
         (b.finish(), Some(called))
     }
 
-    pub(crate) fn return_compiler(&self, compiler: Compiler) {
-        self.compilers.lock().unwrap().push(compiler);
+    pub(crate) fn return_compiler(&self, mut compiler: Compiler, idle: bool) {
+        let mut compilers = self.compilers.lock().unwrap();
+        if compilers.len() < MAX_IDLE_COMPILERS {
+            if idle {
+                compiler.backend.shrink();
+            }
+            compilers.push(compiler);
+            return;
+        }
+        drop(compilers);
+        let mut shared = self.shared.lock().unwrap();
+        if compiler.age == shared.age {
+            if compiler.memory.left() >= ROOM + 4096 {
+                shared.spare.push(compiler.memory);
+            } else {
+                shared.full.push(compiler.memory);
+            }
+        }
     }
 
     /// A compiler with enough memory, reusing `prefer` when still valid so a worker's slice stays contiguous in one slab.
@@ -525,7 +546,7 @@ impl Inner {
                 return c;
             }
             let piece = (self.config.memory / 32).clamp(1 << 20, 8 << 20).next_multiple_of(32);
-            let Some(mut memory) = shared.arena.take(piece) else {
+            let Some(mut memory) = shared.spare.pop().or_else(|| shared.arena.take(piece)) else {
                 let age = shared.age;
                 drop(shared);
                 self.flush(Some(age));

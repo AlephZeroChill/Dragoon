@@ -487,7 +487,7 @@ impl Inner {
                 && let Some(c) = local.take()
             {
                 drop(queue);
-                self.return_compiler(c);
+                self.return_compiler(c, true);
                 queue = self.queue();
             }
             queue = self.more.wait_while(queue, |q| q.left() == 0 && !q.end).unwrap();
@@ -675,5 +675,175 @@ impl Inner {
                 Why::Call => unreachable!("no region leaves in a call"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dragoon_ir::Builder;
+    use dragoon_ir::guest::Guest;
+    use std::mem::MaybeUninit;
+    use std::sync::Barrier;
+
+    struct DummyDecoder;
+    impl Decoder for DummyDecoder {
+        fn guest(&self) -> Guest {
+            Guest::default()
+        }
+        unsafe fn context(&self, _state: *const u8) -> Context {
+            Context::default()
+        }
+        fn lift(
+            &self,
+            guest: &Guest,
+            _fetch: &dyn Fn(u64) -> Option<u32>,
+            _around: &Around,
+            _context: Option<&Context>,
+            pc: u64,
+            _shape: Shape,
+        ) -> Function {
+            let mut b = Builder::new(guest, pc);
+            b.at(pc);
+            b.leave(Leave::Stop(INTERPRET));
+            b.finish()
+        }
+    }
+
+    struct TrackingBackend {
+        live: Arc<AtomicUsize>,
+        shrinks: Arc<AtomicUsize>,
+        gate: Arc<Mutex<Option<Arc<Barrier>>>>,
+    }
+
+    impl Drop for TrackingBackend {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, SeqCst);
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe extern "C" fn dummy_enter(_: *mut u8, _: usize, _: *mut MaybeUninit<Exit>) -> usize {
+        0
+    }
+
+    impl Backend for TrackingBackend {
+        fn executable(&self) -> bool {
+            false
+        }
+        fn entry(&mut self, _memory: &mut Memory) -> Entry {
+            #[cfg(target_arch = "x86_64")]
+            unsafe extern "sysv64" fn enter(_: *mut u8, _: usize, _: *mut MaybeUninit<Exit>) -> usize {
+                0
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let enter = dummy_enter;
+            Entry(enter)
+        }
+        fn compile(&mut self, f: &Function, memory: &mut Memory) -> Region {
+            let barrier = self.gate.lock().unwrap().clone();
+            if let Some(b) = barrier {
+                b.wait();
+                *self.gate.lock().unwrap() = None;
+            }
+            let at = memory.add(&[0u8; 32]) as usize;
+            Region {
+                address: at,
+                entries: vec![(f.entry, at)],
+                assumptions: vec![],
+                cost: Cost {
+                    bytes: 32,
+                    tables: 0,
+                    lower: Duration::ZERO,
+                    codegen: Duration::ZERO,
+                    registers: Duration::ZERO,
+                    insts: 1,
+                },
+                jumps: vec![],
+                landings: vec![],
+                tables: Box::new(()),
+            }
+        }
+        fn shrink(&mut self) {
+            self.shrinks.fetch_add(1, SeqCst);
+        }
+    }
+
+    unsafe extern "C" fn fetch_nop(_: *mut c_void, _: u64, word: *mut u32) -> bool {
+        unsafe { *word = 0 };
+        true
+    }
+
+    unsafe extern "C" fn dummy_load(_: *mut u8, _: *const Exit, _: u64) -> Loaded {
+        Loaded { value: 0, leave: 0 }
+    }
+
+    unsafe extern "C" fn dummy_store(_: *mut u8, _: *const Exit, _: u64, _: u64) -> u64 {
+        0
+    }
+
+    #[test]
+    fn idle_compilers_reclaimed_and_spare_slabs_reused() {
+        let live = Arc::new(AtomicUsize::new(0));
+        let shrinks = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Mutex::new(Some(Arc::new(Barrier::new(4)))));
+
+        let (l, s, g) = (live.clone(), shrinks.clone(), gate.clone());
+        let engine = Engine::new(
+            Box::new(DummyDecoder),
+            Config {
+                layout: Layout {
+                    cycles: 0,
+                    deadline: 8,
+                    pc: 16,
+                    next: 24,
+                    bases: vec![],
+                    stop: Some(32),
+                    links: Some(Links::Direct(Direct { table: 40, start: 0, count: 1024, shift: 2, twice: false })),
+                    patch: false,
+                    counts: true,
+                    calls: None,
+                },
+                handlers: Handlers { load: dummy_load, store: dummy_store, helpers: vec![] },
+                fetch: (fetch_nop, std::ptr::null_mut()),
+                shape: Shape::BEST,
+                polls: None,
+                isolated: false,
+                memory: 32 << 20,
+                threads: 4,
+                begin: None,
+                backend: Box::new(move |_| {
+                    l.fetch_add(1, SeqCst);
+                    Box::new(TrackingBackend { live: l.clone(), shrinks: s.clone(), gate: g.clone() })
+                }),
+            },
+        );
+
+        // Wave 1: all 4 workers compile concurrently (synchronized by barrier), then go idle.
+        engine.precompile((0..256u64).map(|i| i * 4), Context::default());
+        engine.wait();
+        // Wait briefly for workers to finish returning their compilers after notify_all.
+        for _ in 0..200 {
+            if live.load(SeqCst) <= 2 && shrinks.load(SeqCst) >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(live.load(SeqCst) <= 2, "expected excess idle compilers dropped, still live: {}", live.load(SeqCst));
+        assert!(shrinks.load(SeqCst) >= 2, "expected kept idle compilers shrunk, got {}", shrinks.load(SeqCst));
+
+        let arena_left_after_wave1 = engine.inner.shared.lock().unwrap().arena.left();
+        let spare_after_wave1 = engine.inner.shared.lock().unwrap().spare.len();
+        assert!(spare_after_wave1 >= 2, "expected spare slabs saved for reuse, got {spare_after_wave1}");
+
+        // Wave 2: all 4 workers run again concurrently; they should reuse the spare slabs instead of allocating new ones.
+        *gate.lock().unwrap() = Some(Arc::new(Barrier::new(4)));
+        engine.precompile((256..512u64).map(|i| i * 4), Context::default());
+        engine.wait();
+        let arena_left_after_wave2 = engine.inner.shared.lock().unwrap().arena.left();
+        assert_eq!(
+            arena_left_after_wave2, arena_left_after_wave1,
+            "expected wave 2 to reuse spare slabs instead of taking fresh arena slabs"
+        );
     }
 }

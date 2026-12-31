@@ -1582,6 +1582,17 @@ impl Emit<'_> {
         let shift = to.index;
         let to = self.host(to, p, base, pointer);
         let to = Mem { index: index.zip(shift).or(to.index), ..to };
+        // For flat non-faulting spaces, mark dirty before the store so copy-on-first-mark handlers observe pre-write bytes.
+        let dirty = if p.flat && !p.faults {
+            if let Some(t) = dirty {
+                for byte in ends(t) {
+                    self.mark(t, Mem { disp: to.disp.wrapping_add(byte), ..to });
+                }
+            }
+            None
+        } else {
+            dirty
+        };
         // The two words of a doubleword change places first.
         match (value, from) {
             (Stored::Int, Some(r)) if p.halves => self.asm().rorx(true, int(*temps.last().unwrap()), Rm::R(int(r)), 32),

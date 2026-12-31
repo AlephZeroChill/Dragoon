@@ -412,6 +412,9 @@ pub trait Backend {
     /// Compiles `f` into `memory`.
     fn compile(&mut self, f: &Function, memory: &mut Memory) -> Region;
 
+    /// Releases reusable working memory when this compiler goes idle.
+    fn shrink(&mut self) {}
+
     /// Optional specialized compilation for a replacement-hook region that calls
     /// `function(user, state, pc) -> next_pc` and only reads/writes the declared
     /// byte ranges of `state` (`None` means the hook may touch any state register).

@@ -150,6 +150,12 @@ impl Backend for Compiler {
         entry
     }
 
+    fn shrink(&mut self) {
+        self.code = Default::default();
+        self.scratch = Default::default();
+        self.registers = Default::default();
+    }
+
     fn compile(&mut self, f: &Function, memory: &mut Memory) -> Region {
         assert_ne!(self.stubs.leave, 0, "the memory has no entry yet");
         let start = Instant::now();

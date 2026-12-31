@@ -149,7 +149,7 @@ def test_plan(name, file_spec):
     ):
         crates.append("capi")
         tests.add("header")
-    if rel == "seen":
+    if rel in ("seen", "regions"):
         crates.append("engine")
         want_lib = True
     if rel in ("os", "faults", "exits", "layout"):

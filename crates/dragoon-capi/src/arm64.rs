@@ -136,14 +136,13 @@ impl Memory for Marked {
     }
 
     fn store(&self, addr: u64, bytes: u32, value: u128) {
-        self.0.store(addr, bytes, value);
         self.mark(addr, bytes);
+        self.0.store(addr, bytes, value);
     }
 
     fn exchange(&self, addr: u64, bytes: u32, old: u128, new: u128) -> u128 {
-        let was = self.0.exchange(addr, bytes, old, new);
         self.mark(addr, bytes);
-        was
+        self.0.exchange(addr, bytes, old, new)
     }
 }
 
