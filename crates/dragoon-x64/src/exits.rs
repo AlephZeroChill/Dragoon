@@ -614,12 +614,15 @@ pub(crate) fn stubs(s: &Own, bias: i64, memory: &mut Memory) -> (Entry, Stubs) {
     a.imm(RAX, 0);
     a.ret();
 
-    // Fast leave when zero guest registers are live (e.g. `Hook::Stop` and `compile_hook` exits).
-    // Inputs: RAX = pc, RCX = tag, RDX = reason. Only used when `calls(s).is_none()`.
+    // Fast leave when zero guest registers are live (e.g. `Hook::Stop`, `Leave::Stop` with empty snap, and `compile_hook` exits).
+    // Inputs: RAX = pc, RCX = tag, RDX = reason.
     a.code.resize(a.code.len().next_multiple_of(32), 0xcc);
     let leave_clean = a.here();
-    if calls(s).is_none() {
+    {
         let st = |offset| Mem { base: STATE, index: None, disp: offset - STATE_BIAS };
+        if let Some(offset) = calls(s) {
+            a.load(true, RSP, st(offset));
+        }
         if s.layout.counts {
             a.mov(true, R8, COUNT);
             a.alu_rm(Alu::Add, true, R8, Rm::M(st(s.layout.deadline)));
@@ -628,18 +631,19 @@ pub(crate) fn stubs(s: &Own, bias: i64, memory: &mut Memory) -> (Entry, Stubs) {
         a.store(8, st(s.layout.pc), RAX);
         a.imm(R8, NO_NEXT);
         a.store(8, st(s.layout.next), R8);
+        let exit_at = if calls(s).is_some() { offset_of!(Base, exit) as i32 } else { FRAME };
         if cfg!(windows) {
             a.mov(true, R9, RAX);
             a.mov(false, R8, RDX);
             a.mov(false, RDX, RCX);
-            a.load(true, RCX, Mem { base: RSP, index: None, disp: FRAME });
+            a.load(true, RCX, Mem { base: RSP, index: None, disp: exit_at });
             a.alu_imm(Alu::Sub, true, Rm::R(RSP), 32);
             a.imm(RAX, write_clean_exit as *const () as u64);
             a.call_rm(Rm::R(RAX));
             a.alu_imm(Alu::Add, true, Rm::R(RSP), 32);
         } else {
             a.mov(true, R8, RAX);
-            a.load(true, RDI, Mem { base: RSP, index: None, disp: FRAME });
+            a.load(true, RDI, Mem { base: RSP, index: None, disp: exit_at });
             a.mov(false, RSI, RCX);
             // RDX already holds `reason`.
             a.mov(true, RCX, R8);

@@ -236,10 +236,18 @@ impl Backend for Compiler {
         use exits::{CLEAN_DEADLINE, CLEAN_ORIG, CLEAN_RETURN, COUNT, STATE, STATE_BIAS, TEMP};
 
         let layout = &self.setup.layout;
-        let Some(Links::Direct(links)) = layout.links else { return None };
-        if exits::calls(&self.setup).is_some() || !layout.patch || links.twice {
+        if !layout.patch {
             return None;
         }
+        let has_calls = exits::calls(&self.setup).is_some();
+        let direct = if has_calls {
+            None
+        } else {
+            match layout.links {
+                Some(Links::Direct(links)) if !links.twice => Some(links),
+                _ => return None,
+            }
+        };
         assert_ne!(self.stubs.leave_clean, 0, "the memory has no entry yet");
         let start = Instant::now();
         let mut a = Asm::default();
@@ -294,26 +302,36 @@ impl Backend for Compiler {
             to_deadline[1] = Some(a.jcc(Cc::NE));
         }
 
-        // Direct link-table dispatch on `RAX` (`to`).
-        if links.start == 0 {
-            a.rorx(true, TEMP, Rm::R(RAX), links.shift);
-        } else {
-            a.imm(TEMP, links.start.wrapping_neg());
-            a.alu(Alu::Add, true, TEMP, RAX);
-            a.rorx(true, TEMP, Rm::R(TEMP), links.shift);
+        // Dispatch on `RAX` (`to`): with `layout.calls`, fast-path matching caller LR via x86 `ret`
+        // to preserve RSB prediction; otherwise dispatch directly through the link table.
+        let mut to_search = None;
+        let mut to_ret = None;
+        if has_calls {
+            a.alu_rm(Alu::Cmp, true, RAX, Rm::M(Mem { base: RSP, index: None, disp: 8 }));
+            to_search = Some(a.jcc(Cc::NE));
+            a.ret();
+        } else if let Some(links) = direct {
+            if links.start == 0 {
+                a.rorx(true, TEMP, Rm::R(RAX), links.shift);
+            } else {
+                a.imm(TEMP, links.start.wrapping_neg());
+                a.alu(Alu::Add, true, TEMP, RAX);
+                a.rorx(true, TEMP, Rm::R(TEMP), links.shift);
+            }
+            if let Ok(c) = i32::try_from(links.count) {
+                a.alu_imm(Alu::Cmp, true, Rm::R(TEMP), c);
+            } else {
+                a.imm(RCX, u64::from(links.count));
+                a.alu(Alu::Cmp, true, TEMP, RCX);
+            }
+            let to_ret0 = a.jcc(Cc::AE);
+            a.load(true, RCX, st(links.table));
+            a.load(true, TEMP, Mem { base: RCX, index: Some((TEMP, 3)), disp: 0 });
+            a.test(true, TEMP, TEMP);
+            let to_ret1 = a.jcc(Cc::E);
+            a.jmp_rm(Rm::R(TEMP));
+            to_ret = Some((to_ret0, to_ret1));
         }
-        if let Ok(c) = i32::try_from(links.count) {
-            a.alu_imm(Alu::Cmp, true, Rm::R(TEMP), c);
-        } else {
-            a.imm(RCX, u64::from(links.count));
-            a.alu(Alu::Cmp, true, TEMP, RCX);
-        }
-        let to_ret0 = a.jcc(Cc::AE);
-        a.load(true, RCX, st(links.table));
-        a.load(true, TEMP, Mem { base: RCX, index: Some((TEMP, 3)), disp: 0 });
-        a.test(true, TEMP, TEMP);
-        let to_ret1 = a.jcc(Cc::E);
-        a.jmp_rm(Rm::R(TEMP));
 
         // Patchable jump to the original guest code when hook returns DRAGOON_ORIGINAL.
         let orig_site = a.here();
@@ -339,12 +357,22 @@ impl Backend for Compiler {
         let j1 = a.jmp();
         a.patch(j1, leave_rel);
 
-        let ret_exit = a.here();
-        a.patch(to_ret0, ret_exit);
-        a.patch(to_ret1, ret_exit);
-        a.imm(RCX, CLEAN_RETURN);
-        let j2 = a.jmp();
-        a.patch(j2, leave_rel);
+        if let Some(miss) = to_search {
+            let search_exit = a.here();
+            a.patch(miss, search_exit);
+            if layout.limit().is_none() {
+                a.mov(true, TEMP, RAX);
+            }
+            let js = a.jmp();
+            a.patch(js, self.stubs.search.wrapping_sub(code));
+        } else if let Some((to_ret0, to_ret1)) = to_ret {
+            let ret_exit = a.here();
+            a.patch(to_ret0, ret_exit);
+            a.patch(to_ret1, ret_exit);
+            a.imm(RCX, CLEAN_RETURN);
+            let j2 = a.jmp();
+            a.patch(j2, leave_rel);
+        }
 
         memory.add(&a.code);
         let cost = Cost { codegen: start.elapsed(), bytes: a.code.len(), ..Cost::default() };

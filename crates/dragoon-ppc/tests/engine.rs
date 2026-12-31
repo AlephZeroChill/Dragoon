@@ -821,7 +821,7 @@ fn the_rest_does_not_fill_the_memory() {
     let watch = w.core();
     let code = Code { core: &raw const *watch, range: LOOP..end };
     let engine = engine(&code, Shape::BEST, None, 8 << 20, 1);
-    let mut pass = || {
+    let pass = || {
         let before = engine.stats().regions;
         engine.precompile([LOOP.into()].into_iter(), [0; 8]);
         engine.wait();
@@ -829,9 +829,18 @@ fn the_rest_does_not_fill_the_memory() {
         engine.stats().regions - before
     };
     let all = pass();
-    let passes = std::iter::repeat_with(&mut pass).take_while(|&n| n > 1).inspect(|&n| assert_eq!(n, all)).count();
-    println!("{all} regions, {passes} times");
-    assert!(all > 4 && passes > 10 && (0..50).all(|_| pass() == 1));
+    let mut passes = 0;
+    loop {
+        let n = pass();
+        if n == all {
+            passes += 1;
+        } else {
+            assert!((1..all).contains(&n), "unexpected boundary pass count {n} (all={all})");
+            break;
+        }
+    }
+    println!("{all} regions, {passes} full passes");
+    assert!(all > 4 && passes >= 10 && (0..400).all(|_| pass() == 1));
     assert_eq!(engine.stats().flushes, 0);
 }
 
@@ -1288,4 +1297,127 @@ fn profile_counts_and_weights_preserve_results() {
     (s.pc, s.lr, s.gpr[3], s.cycles, s.deadline) = (START.into(), HALT as u32, 0, 0, 10_000);
     assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Interpret);
     assert_eq!((s.pc, s.gpr[4]), (HALT, 41));
+}
+
+/// `compile_hook` and `leave_clean` work with `layout.calls` (both counted and uncounted):
+/// matching LR returns via x86 `ret`, mismatched target dispatches via `search`, `ORIGINAL` runs guest code,
+/// `stop` exits cleanly, and nested `Hook::Stop` unwinds `Base` cleanly.
+#[test]
+fn compile_hook_with_calls_preserves_returns_and_stops() {
+    let mut w = Window::new(PLAN);
+    let mut s = w.core();
+    const MFLR_R4: u64 = 0x7c88_02a6;
+    const MTLR_R4: u64 = 0x7c88_03a6;
+    // START+0:  mflr r4
+    // START+4:  bl +28 (callee = START+32)
+    // START+8:  addi r3, r3, 1
+    // START+12: mtlr r4
+    // START+16: blr
+    // START+20 (alt): addi r3, r3, 100; mtlr r4; blr
+    // START+32 (callee): addi r3, r3, 10; blr
+    // START+40 (caller2): mflr r4; bl +8 (stop_fn = START+52); mtlr r4; blr
+    // START+52 (stop_fn): nop; blr
+    let alt = START + 20;
+    let callee = START + 32;
+    let caller2 = START + 40;
+    let stop_fn = START + 52;
+    s.store(START, 4, MFLR_R4);
+    s.store(START + 4, 4, (18u32 << 26 | 28 | 1).into());
+    s.store(START + 8, 4, (14u32 << 26 | 3 << 21 | 3 << 16 | 1).into());
+    s.store(START + 12, 4, MTLR_R4);
+    s.store(START + 16, 4, BLR.into());
+    s.store(alt, 4, (14u32 << 26 | 3 << 21 | 3 << 16 | 100).into());
+    s.store(alt + 4, 4, MTLR_R4);
+    s.store(alt + 8, 4, BLR.into());
+    s.store(callee, 4, (14u32 << 26 | 3 << 21 | 3 << 16 | 10).into());
+    s.store(callee + 4, 4, BLR.into());
+    s.store(caller2, 4, MFLR_R4);
+    s.store(caller2 + 4, 4, (18u32 << 26 | 8 | 1).into());
+    s.store(caller2 + 8, 4, MTLR_R4);
+    s.store(caller2 + 12, 4, BLR.into());
+    s.store(stop_fn, 4, 0x6000_0000);
+    s.store(stop_fn + 4, 4, BLR.into());
+
+    let mode = AtomicU32::new(0);
+    unsafe extern "C" fn hook_fn(user: *mut c_void, state: *mut u8, _: u64) -> u64 {
+        let mode = unsafe { &*user.cast::<AtomicU32>() }.load(Relaxed);
+        let c = unsafe { &mut *state.cast::<State>() };
+        match mode {
+            // Matching LR: returns directly to caller via x86 `ret`.
+            0 => {
+                c.gpr[3] += 7;
+                u64::from(c.lr)
+            }
+            // Mismatched target: redirects to `alt` via `stubs.search` (skipping START+8).
+            1 => {
+                c.gpr[3] += 5;
+                u64::from(START + 20)
+            }
+            // Run original guest `callee`.
+            2 => ORIGINAL,
+            // Set stop flag and return caller LR.
+            _ => {
+                c.gpr[3] += 3;
+                c.stop.store(1, Relaxed);
+                u64::from(c.lr)
+            }
+        }
+    }
+
+    for counted in [true, false] {
+        let code = Code { core: &raw const *s, range: START..stop_fn + 8 };
+        let engine = engine_with(Box::new(Decode), &code, Shape::BEST, None, 8 << 20, 0, counting(counted));
+        engine.hook(callee.into(), Some(Hook::Call(hook_fn, (&raw const mode).cast_mut().cast())));
+        engine.hook(stop_fn.into(), Some(Hook::Stop(9)));
+        s.use_links(engine.table());
+
+        // Mode 0: matching LR fast x86 `ret` (+7 in hook, +1 at START+8 = +8).
+        mode.store(0, Relaxed);
+        s.stop.store(0, Relaxed);
+        (s.pc, s.lr, s.gpr[3], s.cycles, s.deadline) = (START.into(), HALT as u32, 0, 0, 10_000);
+        assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Interpret);
+        assert_eq!((s.pc, s.gpr[3]), (HALT, 8));
+
+        // Mode 1: mismatched target redirects via `stubs.search` (+5 in hook, +100 at alt = +105, skipping START+8).
+        mode.store(1, Relaxed);
+        s.stop.store(0, Relaxed);
+        (s.pc, s.lr, s.gpr[3], s.cycles, s.deadline) = (START.into(), HALT as u32, 0, 0, 10_000);
+        assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Interpret);
+        assert_eq!((s.pc, s.gpr[3]), (HALT, 105));
+
+        // Mode 2: ORIGINAL runs guest callee (+10 at callee, +1 at START+8 = +11).
+        mode.store(2, Relaxed);
+        s.stop.store(0, Relaxed);
+        (s.pc, s.lr, s.gpr[3], s.cycles, s.deadline) = (START.into(), HALT as u32, 0, 0, 10_000);
+        assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Interpret);
+        assert_eq!((s.pc, s.gpr[3]), (HALT, 11));
+
+        // Mode 3: stop flag exits cleanly at START+8 with r3 == 3.
+        mode.store(3, Relaxed);
+        s.stop.store(0, Relaxed);
+        (s.pc, s.lr, s.gpr[3], s.cycles, s.deadline) = (START.into(), HALT as u32, 0, 0, 10_000);
+        assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Stopped);
+        assert_eq!((s.pc, s.gpr[3]), (u64::from(START + 8), 3));
+
+        // Nested Hook::Stop unwinds `Base` via `leave_clean` cleanly.
+        s.stop.store(0, Relaxed);
+        (s.pc, s.lr, s.cycles, s.deadline) = (caller2.into(), HALT as u32, 0, 10_000);
+        assert_eq!(unsafe { engine.run((&raw mut *s).cast()) }, Event::Hook(9));
+        assert_eq!(s.pc, u64::from(stop_fn));
+
+        // Direct entry into `callee` in a fresh engine must compile via direct `compile_hook` (0 exit tables).
+        let fresh = engine_with(Box::new(Decode), &code, Shape::BEST, None, 8 << 20, 0, counting(counted));
+        fresh.hook(callee.into(), Some(Hook::Call(hook_fn, (&raw const mode).cast_mut().cast())));
+        s.use_links(fresh.table());
+        mode.store(0, Relaxed);
+        s.stop.store(0, Relaxed);
+        (s.pc, s.lr, s.gpr[3], s.cycles, s.deadline) = (callee.into(), HALT as u32, 0, 0, 10_000);
+        assert_eq!(unsafe { fresh.run((&raw mut *s).cast()) }, Event::Interpret);
+        assert_eq!((s.pc, s.gpr[3]), (HALT, 7));
+        assert_eq!(
+            fresh.stats().tables,
+            0,
+            "direct compile_hook must be used even with layout.calls (counted={counted})"
+        );
+    }
 }

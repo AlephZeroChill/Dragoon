@@ -780,6 +780,38 @@ fn arm_modules_and_switches() {
             dragoon_free(made);
         }
     }
+
+    // Direct `compile_hook` must work on a `twice` whole-address-space link table with `layout.calls`.
+    unsafe extern "C" fn twice_hook(_: *mut c_void, state: *mut u8, _: u64) -> u64 {
+        let s = unsafe { &mut *state.cast::<Arm>() };
+        s.x[0] = 99;
+        s.x[30]
+    }
+    let options = Options {
+        layout: ARM_LAYOUT,
+        user: (&raw mut user).cast(),
+        fetch,
+        memory: 8 << 20,
+        threads: 0,
+        margin: false,
+        uncounted: true,
+        begin: None,
+        isolated: false,
+        liveness: 0,
+    };
+    let mut s = unsafe { std::mem::zeroed::<Arm>() };
+    (s.next, s.exclusive) = (u64::MAX, u64::MAX);
+    (s.pc, s.x[30]) = (WINDOW + PLACE + 0x2100, WINDOW + PLACE + 0x9000);
+    unsafe {
+        let made = dragoon_arm64_new(&options, &ARM_REGISTERS, std::ptr::null(), WINDOW + PLACE, None, None);
+        let e = &*made;
+        s.table = dragoon_table(e);
+        dragoon_hook_call(e, WINDOW + PLACE + 0x2100, twice_hook, std::ptr::null_mut());
+        assert_eq!(dragoon_run(e, (&raw mut s).cast()), Happened { kind: 2, reason: 0 });
+        assert_eq!((s.pc, s.x[0]), (WINDOW + PLACE + 0x9000, 99));
+        assert_eq!(dragoon_get_stats(e).tables, 0, "compile_hook must be used on twice link tables");
+        dragoon_free(made);
+    }
 }
 
 /// A checked 32-bit PowerPC memory window routes out-of-window accesses to slow handlers and marks fast stores.

@@ -694,7 +694,7 @@ impl Emit<'_> {
         if let (Some(limit), None, false) = (self.s.layout.limit(), snap.next, stop) {
             return self.quick(kind, back, state(limit), s, regs);
         }
-        if let (Leave::Stop(reason), false, Pc::Const(pc), None) = (how, calls, snap.pc, snap.next)
+        if let (Leave::Stop(reason), Pc::Const(pc), None) = (how, snap.pc, snap.next)
             && self.f.snap(s).1.is_empty()
             && snap.cycles == 0
         {
